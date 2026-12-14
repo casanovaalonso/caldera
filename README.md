@@ -88,20 +88,33 @@ bin/caldera doctor
 
 ## Download a model
 
-Caldera uses standard `.basalt` packs from Hugging Face. Download Qwen4-35B-A3B into `models/`:
+Caldera uses standard `.basalt` packs from Hugging Face. Verified packs are hosted in the [Caldera Models](https://huggingface.co/collections/yassinsolim/caldera-models-6b207be73ce4a32cf3c4767b) collection across four family repositories:
+
+- [yassinsolim/Gemma-4-Caldera](https://huggingface.co/yassinsolim/Gemma-4-Caldera) (`Gemma-4-12B-it-F8.basalt`, `Gemma-4-26B-A4B-it-NVFP4-F8.basalt`)
+- [yassinsolim/Qwen4-35B-A3B-Caldera](https://huggingface.co/yassinsolim/Qwen4-35B-A3B-Caldera) (`Qwen4-35B-A3B-NVFP4.basalt`, `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt`)
+- [yassinsolim/Qwen3.8-27B-Caldera](https://huggingface.co/yassinsolim/Qwen3.8-27B-Caldera) (`Qwen3.8-27B-QUASAR-NVFP4.basalt`)
+- [yassinsolim/Inkling-2-Mini-Caldera](https://huggingface.co/yassinsolim/Inkling-2-Mini-Caldera) (`Inkling-2-Mini-NVFP4-MX8.basalt`)
+
+Download Qwen4-35B-A3B into `models/`:
 
 ```sh
-uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
+uv tool run --from huggingface-hub hf download yassinsolim/Qwen4-35B-A3B-Caldera Qwen4-35B-A3B-NVFP4.basalt --local-dir models
 ```
 
 Other recommended packs:
 
 ```sh
 # Gemma 4 26B A4B (MoE, vision)
-uv tool run --from huggingface-hub hf download jesdga/Gemma-4-Basalt Gemma-4-26B-A4B-it-NVFP4-F8.basalt --local-dir models
+uv tool run --from huggingface-hub hf download yassinsolim/Gemma-4-Caldera Gemma-4-26B-A4B-it-NVFP4-F8.basalt --local-dir models
+
+# Gemma 4 12B (dense)
+uv tool run --from huggingface-hub hf download yassinsolim/Gemma-4-Caldera Gemma-4-12B-it-F8.basalt --local-dir models
 
 # Qwen3.8 27B (dense, vision)
-uv tool run --from huggingface-hub hf download jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt --local-dir models
+uv tool run --from huggingface-hub hf download yassinsolim/Qwen3.8-27B-Caldera Qwen3.8-27B-QUASAR-NVFP4.basalt --local-dir models
+
+# Inkling 2 Mini (MoE, vision)
+uv tool run --from huggingface-hub hf download yassinsolim/Inkling-2-Mini-Caldera Inkling-2-Mini-NVFP4-MX8.basalt --local-dir models
 
 # Qwen3.8 Flash-Next (MoE, vision)
 uv tool run --from huggingface-hub hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
@@ -165,13 +178,13 @@ Interactive API docs are served at `http://127.0.0.1:8080/docs` (Swagger UI) and
 
 | Model | Type | Context | Drafter | Images | Pack |
 | --- | --- | --- | --- | --- | --- |
-| Qwen4-35B-A3B | MoE | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) |
-| Gemma 4 (26B A4B, 31B, 12B) | MoE / Dense | 262K | Assistant | 26B A4B, 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) |
-| Qwen3.8-27B | Dense | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) |
+| Qwen4-35B-A3B | MoE | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/yassinsolim/Qwen4-35B-A3B-Caldera) |
+| Gemma 4 (26B A4B, 31B, 12B) | MoE / Dense | 262K | Assistant | 26B A4B, 31B | [Hugging Face](https://huggingface.co/yassinsolim/Gemma-4-Caldera) |
+| Qwen3.8-27B | Dense | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/yassinsolim/Qwen3.8-27B-Caldera) |
 | Qwen3.8-Flash-Next | MoE | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) |
 | DeepSeek-V4.1-Flash | MoE | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) |
 | Qwen3.6-35B-A3B | MoE | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) |
-| Inkling 2 Mini | MoE | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) |
+| Inkling 2 Mini | MoE | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/yassinsolim/Inkling-2-Mini-Caldera) |
 | Hy4-flash | MoE | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) |
 | ERNIE-5.5-Flash | MoE | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) |
 | GLM-5.3-Flash | MoE | Pack native | next-n (off) | no | Convert from GGUF |
