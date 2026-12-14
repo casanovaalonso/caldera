@@ -571,6 +571,43 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
             } else {
                 qf_k = qf[ks];
             }
+#if defined(BASALT_HIP_GFX103)
+            using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+            v2f16 qf_v[8], ql_v[8];
+            __builtin_memcpy(qf_v, &qf_k, 32);
+            if constexpr (DEC) __builtin_memcpy(ql_v, &ql_k, 32);
+#pragma unroll
+            for (int sb = 0; sb < C::kSub; ++sb) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int k_row = sb * 16 + half + 2 * i;
+                    const __half* kp = Kt + (size_t) k_row * C::kLd + ds * C::SW + ks * 16;
+                    const uint4 kv0 = *reinterpret_cast<const uint4*>(kp);
+                    const uint4 kv1 = *reinterpret_cast<const uint4*>(kp + 8);
+                    v2f16 kv[8];
+                    __builtin_memcpy(&kv[0], &kv0, 16);
+                    __builtin_memcpy(&kv[4], &kv1, 16);
+                    float acc_s = s[sb][i];
+#pragma unroll
+                    for (int kk = 0; kk < 8; ++kk) acc_s = __builtin_amdgcn_fdot2(kv[kk], qf_v[kk], acc_s, false);
+                    if constexpr (DEC) {
+#pragma unroll
+                        for (int kk = 0; kk < 8; ++kk) acc_s = __builtin_amdgcn_fdot2(kv[kk], ql_v[kk], acc_s, false);
+                        if (klo) {
+                            const __half* klp = Kl + (size_t) k_row * C::kLd + ds * C::SW + ks * 16;
+                            const uint4 kl0 = *reinterpret_cast<const uint4*>(klp);
+                            const uint4 kl1 = *reinterpret_cast<const uint4*>(klp + 8);
+                            v2f16 klv[8];
+                            __builtin_memcpy(&klv[0], &kl0, 16);
+                            __builtin_memcpy(&klv[4], &kl1, 16);
+#pragma unroll
+                            for (int kk = 0; kk < 8; ++kk) acc_s = __builtin_amdgcn_fdot2(klv[kk], qf_v[kk], acc_s, false);
+                        }
+                    }
+                    s[sb][i] = acc_s;
+                }
+            }
+#else
 #pragma unroll
             for (int sb = 0; sb < C::kSub; ++sb) {
                 const __half* kp = Kt + (size_t) (sb * 16 + l_row) * C::kLd + ds * C::SW + ks * 16;
@@ -593,6 +630,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                     }
                 }
             }
+#endif
 #endif
         }
 
@@ -779,6 +817,43 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
         const bool partial = !DEC && active && (tile * C::kK < rlo || tile * C::kK + C::kK - 1 > rhi);
         const bool any_full = __any_sync(0xffffffffu, active && !partial);
         if (any_full) {
+#if defined(BASALT_HIP_GFX103)
+            using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+#pragma unroll
+            for (int dt = 0; dt < KS; ++dt) {
+                v8f32 o_next = o[dt];
+#pragma unroll
+                for (int sb = 0; sb < C::kSub; ++sb) {
+                    v2f16 pf_v[8];
+                    __builtin_memcpy(pf_v, &pf[sb], 32);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int d_i = ds * C::SW + dt * 16 + half + 2 * i;
+                        const __half* vp = Vt + (size_t) d_i * C::kVLd + sb * 16;
+                        uint4 vv0, vv1;
+                        if constexpr (C::kVLd % 8 == 0) {
+                            vv0 = *reinterpret_cast<const uint4*>(vp);
+                            vv1 = *reinterpret_cast<const uint4*>(vp + 8);
+                        } else {
+                            const uint2 a0 = *reinterpret_cast<const uint2*>(vp);
+                            const uint2 a1 = *reinterpret_cast<const uint2*>(vp + 4);
+                            const uint2 b0 = *reinterpret_cast<const uint2*>(vp + 8);
+                            const uint2 b1 = *reinterpret_cast<const uint2*>(vp + 12);
+                            vv0 = make_uint4(a0.x, a0.y, a1.x, a1.y);
+                            vv1 = make_uint4(b0.x, b0.y, b1.x, b1.y);
+                        }
+                        v2f16 vv[8];
+                        __builtin_memcpy(&vv[0], &vv0, 16);
+                        __builtin_memcpy(&vv[4], &vv1, 16);
+                        float acc_o = o_next[i];
+#pragma unroll
+                        for (int kk = 0; kk < 8; ++kk) acc_o = __builtin_amdgcn_fdot2(vv[kk], pf_v[kk], acc_o, false);
+                        o_next[i] = acc_o;
+                    }
+                }
+                if (active && !partial) o[dt] = o_next;
+            }
+#else
 #pragma unroll
             for (int dt = 0; dt < KS; ++dt) {
                 const int d_row = ds * C::SW + dt * 16 + l_row;
@@ -805,6 +880,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                 }
                 if (active && !partial) o[dt] = o_next;
             }
+#endif
         }
         if (__any_sync(0xffffffffu, partial)) {
             if (partial) {

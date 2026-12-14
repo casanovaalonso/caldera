@@ -183,6 +183,160 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
             }
         }
     }
+#elif defined(BASALT_HIP_GFX103)
+    // Native RDNA 2 coalesced FP8xBF16 GEMV/small-T path:
+    // - 4 lanes per weight row (64-byte coalesced cache line per row, 2 passes cover all 16 rows)
+    // - Zero LDS LUT, zero emulated WMMA, zero __shfl inside K-loop, zero wasted columns for T < 16
+    // - Bit-exact E4M3 -> 2^-8 * FP16 -> F32 unpack (scale 2^8 folded once after K-reduction)
+    const int r0 = lane >> 2;
+    const int r1 = r0 + 8;
+    const int k_sub = (lane & 3) * 16;
+    const uint8_t* W0 = W + min(row0 + r0, rows - 1) * K;
+    const uint8_t* W1 = W + min(row0 + r1, rows - 1) * K;
+
+    auto e4m3x2_to_f16x2 = [](uint32_t word, uint32_t sel) -> uint32_t {
+        const uint32_t p = __builtin_amdgcn_perm(0u, word, sel);
+        return (p & 0x80008000u) | ((p >> 1) & 0x3F803F80u);
+    };
+    auto dot_u4_bf16 = [e4m3x2_to_f16x2](uint4 wq, uint4 xa, uint4 xb, float acc) -> float {
+        const uint32_t wu[4] = {wq.x, wq.y, wq.z, wq.w};
+        const uint32_t xu[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t f0 = e4m3x2_to_f16x2(wu[u], 0x010C000Cu);
+            const uint32_t f1 = e4m3x2_to_f16x2(wu[u], 0x030C020Cu);
+            _Float16 h00, h01, h10, h11;
+            const uint16_t lo0 = static_cast<uint16_t>(f0 & 0xFFFFu);
+            const uint16_t hi0 = static_cast<uint16_t>(f0 >> 16);
+            const uint16_t lo1 = static_cast<uint16_t>(f1 & 0xFFFFu);
+            const uint16_t hi1 = static_cast<uint16_t>(f1 >> 16);
+            __builtin_memcpy(&h00, &lo0, 2);
+            __builtin_memcpy(&h01, &hi0, 2);
+            __builtin_memcpy(&h10, &lo1, 2);
+            __builtin_memcpy(&h11, &hi1, 2);
+            const uint32_t x0 = xu[2 * u + 0];
+            const uint32_t x1 = xu[2 * u + 1];
+            acc = fmaf(static_cast<float>(h00), __uint_as_float(x0 << 16), acc);
+            acc = fmaf(static_cast<float>(h01), __uint_as_float(x0 & 0xFFFF0000u), acc);
+            acc = fmaf(static_cast<float>(h10), __uint_as_float(x1 << 16), acc);
+            acc = fmaf(static_cast<float>(h11), __uint_as_float(x1 & 0xFFFF0000u), acc);
+        }
+        return acc;
+    };
+
+    if (T == 1) {
+        float acc0 = 0.0f, acc1 = 0.0f;
+        const uint16_t* act0 = a.act;
+        if (groups > 0) {
+            const int64_t k_first = (int64_t) warp * C::kTileK + k_sub;
+            uint4 w0_cur = *reinterpret_cast<const uint4*>(W0 + k_first);
+            uint4 w1_cur = *reinterpret_cast<const uint4*>(W1 + k_first);
+            uint4 xa_cur = *reinterpret_cast<const uint4*>(act0 + k_first);
+            uint4 xb_cur = *reinterpret_cast<const uint4*>(act0 + k_first + 8);
+#pragma unroll 1
+            for (int grp = 0; grp < groups; ++grp) {
+                const int64_t k_base = (int64_t) grp * C::kGroupK + (int64_t) warp * C::kTileK + k_sub;
+#pragma unroll
+                for (int b = 0; b < KB; ++b) {
+                    const bool has_nxt = (b + 1 < KB) || (grp + 1 < groups);
+                    const int64_t k_nxt = (b + 1 < KB)
+                        ? (k_base + (b + 1) * 64)
+                        : ((int64_t) (grp + 1) * C::kGroupK + (int64_t) warp * C::kTileK + k_sub);
+                    uint4 w0_nxt, w1_nxt, xa_nxt, xb_nxt;
+                    if (has_nxt) {
+                        w0_nxt = *reinterpret_cast<const uint4*>(W0 + k_nxt);
+                        w1_nxt = *reinterpret_cast<const uint4*>(W1 + k_nxt);
+                        xa_nxt = *reinterpret_cast<const uint4*>(act0 + k_nxt);
+                        xb_nxt = *reinterpret_cast<const uint4*>(act0 + k_nxt + 8);
+                    }
+                    acc0 = dot_u4_bf16(w0_cur, xa_cur, xb_cur, acc0);
+                    acc1 = dot_u4_bf16(w1_cur, xa_cur, xb_cur, acc1);
+                    w0_cur = w0_nxt;
+                    w1_cur = w1_nxt;
+                    xa_cur = xa_nxt;
+                    xb_cur = xb_nxt;
+                }
+            }
+        }
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1);
+        if ((lane & 3) == 0) {
+            part[(warp * C::kCols + 0) * C::kPartStride + r0] = acc0 * 256.0f;
+            part[(warp * C::kCols + 0) * C::kPartStride + r1] = acc1 * 256.0f;
+        }
+    } else {
+        float acc0[C::kCols];
+        float acc1[C::kCols];
+#pragma unroll
+        for (int col = 0; col < C::kCols; ++col) {
+            acc0[col] = 0.0f;
+            acc1[col] = 0.0f;
+        }
+        auto unpack_w_f32 = [e4m3x2_to_f16x2](uint4 wq, float (&wf)[16]) {
+            const uint32_t wu[4] = {wq.x, wq.y, wq.z, wq.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t f0 = e4m3x2_to_f16x2(wu[u], 0x010C000Cu);
+                const uint32_t f1 = e4m3x2_to_f16x2(wu[u], 0x030C020Cu);
+                _Float16 h00, h01, h10, h11;
+                const uint16_t lo0 = static_cast<uint16_t>(f0 & 0xFFFFu);
+                const uint16_t hi0 = static_cast<uint16_t>(f0 >> 16);
+                const uint16_t lo1 = static_cast<uint16_t>(f1 & 0xFFFFu);
+                const uint16_t hi1 = static_cast<uint16_t>(f1 >> 16);
+                __builtin_memcpy(&h00, &lo0, 2);
+                __builtin_memcpy(&h01, &hi0, 2);
+                __builtin_memcpy(&h10, &lo1, 2);
+                __builtin_memcpy(&h11, &hi1, 2);
+                wf[4 * u + 0] = static_cast<float>(h00);
+                wf[4 * u + 1] = static_cast<float>(h01);
+                wf[4 * u + 2] = static_cast<float>(h10);
+                wf[4 * u + 3] = static_cast<float>(h11);
+            }
+        };
+#pragma unroll 1
+        for (int grp = 0; grp < groups; ++grp) {
+            const int64_t k_base = (int64_t) grp * C::kGroupK + (int64_t) warp * C::kTileK + k_sub;
+#pragma unroll
+            for (int b = 0; b < KB; ++b) {
+                const int64_t k_off = k_base + b * 64;
+                const uint4 w0 = *reinterpret_cast<const uint4*>(W0 + k_off);
+                const uint4 w1 = *reinterpret_cast<const uint4*>(W1 + k_off);
+                float wf0[16], wf1[16];
+                unpack_w_f32(w0, wf0);
+                unpack_w_f32(w1, wf1);
+                for (int col = 0; col < T; ++col) {
+                    const uint16_t* act_c = a.act + (int64_t) col * K + k_off;
+                    const uint4 xa = *reinterpret_cast<const uint4*>(act_c);
+                    const uint4 xb = *reinterpret_cast<const uint4*>(act_c + 8);
+                    const uint32_t xu[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                    float s0 = acc0[col], s1 = acc1[col];
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const float x_lo = __uint_as_float(xu[u] << 16);
+                        const float x_hi = __uint_as_float(xu[u] & 0xFFFF0000u);
+                        s0 = fmaf(wf0[2 * u + 0], x_lo, fmaf(wf0[2 * u + 1], x_hi, s0));
+                        s1 = fmaf(wf1[2 * u + 0], x_lo, fmaf(wf1[2 * u + 1], x_hi, s1));
+                    }
+                    acc0[col] = s0;
+                    acc1[col] = s1;
+                }
+            }
+        }
+        for (int col = 0; col < T; ++col) {
+            float s0 = acc0[col];
+            float s1 = acc1[col];
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+            if ((lane & 3) == 0) {
+                part[(warp * C::kCols + col) * C::kPartStride + r0] = s0 * 256.0f;
+                part[(warp * C::kCols + col) * C::kPartStride + r1] = s1 * 256.0f;
+            }
+        }
+    }
 #else
     __shared__ uint32_t e4m3_bf16_lut[256];
     for (int i = threadIdx.x; i < 256; i += C::kThreads) {

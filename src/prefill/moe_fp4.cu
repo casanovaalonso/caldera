@@ -1813,14 +1813,22 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
     const auto* base_a = static_cast<const uint8_t*>(p.a4);
     const size_t base_as_off = tiled_src ? 0u : tok_scale_off(p.tokens, eff_cols);
 
-    // Exact 32 KiB XOR-8 swizzled LDS (2 WG/CU on gfx11/gfx12, 0 bank conflicts).
+    // Exact 32 KiB XOR-swizzled LDS (2 WG/CU, 0 bank conflicts).
+#if defined(BASALT_HIP_GFX103)
+    using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+    __shared__ __align__(16) uint32_t sa_t[32][128];
+    __shared__ __align__(16) uint32_t sw_t[32][128];
+#else
     __shared__ __align__(16) uint4 sa[128][8];
     __shared__ __align__(16) uint4 sw[128][8];
+#endif
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+#if !defined(BASALT_HIP_GFX103)
     const int l_row = lane & 15;
+#endif
     const int l_row0 = tid >> 2;          // 0..63 (4 consecutive threads/row = 32B/64B coalesced)
     const int l_row1 = l_row0 + 64;       // 64..127
     const int l_sub  = tid & 3;           // 0..3 (16-elem scale group within BK=64)
@@ -1832,7 +1840,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
         __builtin_memcpy(&f, &v, 16);
         return f;
     };
-#else
+#elif !defined(BASALT_HIP_GFX103)
     auto load_frag = [](const uint4* row_u4, int ks, int row_id) -> v16f16 {
         const int swz = row_id & 7;
         uint4 v[2];
@@ -1928,6 +1936,205 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
             wr.w0 = *reinterpret_cast<GPtr32>(wq);
             wr.w1 = *reinterpret_cast<GPtr32>(wq + 4);
         };
+#if defined(BASALT_HIP_GFX103)
+        auto store_a_row = [l_sub](const ActRawMin& ar, bool valid, uint32_t (&s)[32][128], int row_id) {
+            const int col = row_id ^ (l_sub << 3);
+            const int base_k = l_sub * 8;
+            if (valid) {
+                v8f16 q0, q1;
+                dequant_e2m1_16(ar.packed0, ar.sc0, q0, q1);
+                if constexpr (Two) {
+                    v8f16 r0, r1;
+                    dequant_e2m1_16(ar.packed1, ar.sc1, r0, r1);
+                    q0 = q0 + r0;
+                    q1 = q1 + r1;
+                }
+                uint32_t u[8];
+                __builtin_memcpy(&u[0], &q0, 16);
+                __builtin_memcpy(&u[4], &q1, 16);
+#pragma unroll
+                for (int p = 0; p < 8; ++p) s[base_k + p][col] = u[p];
+            } else {
+#pragma unroll
+                for (int p = 0; p < 8; ++p) s[base_k + p][col] = 0u;
+            }
+        };
+        auto store_w_row = [l_sub](const WRawMin& wr, bool valid, uint32_t (&s)[32][128], int row_id) {
+            const int col = row_id ^ (l_sub << 3);
+            const int base_k = l_sub * 8;
+            if (valid) {
+                v8f16 q0, q1;
+                dequant_w_e2m1_16(wr.w0, wr.w1, wr.sc, q0, q1);
+                uint32_t u[8];
+                __builtin_memcpy(&u[0], &q0, 16);
+                __builtin_memcpy(&u[4], &q1, 16);
+#pragma unroll
+                for (int p = 0; p < 8; ++p) s[base_k + p][col] = u[p];
+            } else {
+#pragma unroll
+                for (int p = 0; p < 8; ++p) s[base_k + p][col] = 0u;
+            }
+        };
+
+        const uint32_t nblk_u = (uint32_t) nblk;
+        ActRawMin ar0, ar1;
+        WRawMin wr0, wr1;
+        if (nblk_u > 0u) {
+            load_a1(ar0, av0, 0, tok0, 0u);
+            load_a1(ar1, av1, 1, tok1, 0u);
+            load_w1(wr0, wv0, 0, 0u);
+            load_w1(wr1, wv1, 1, 0u);
+            store_a_row(ar0, av0, sa_t, l_row0);
+            store_a_row(ar1, av1, sa_t, l_row1);
+            store_w_row(wr0, wv0, sw_t, l_row0);
+            store_w_row(wr1, wv1, sw_t, l_row1);
+            __syncthreads();
+        }
+
+        const int wm = warp >> 1;
+        const int wn = warp & 1;
+        const int tm = lane >> 3;
+        const int tn = lane & 7;
+        const int m_base0 = wm * 32 + tm * 4;
+        const int m_base1 = m_base0 + 16;
+
+        if constexpr (Swiglu) {
+            const int ng_base = wn * 32 + tn * 4;
+            const int nu_base = 64 + ng_base;
+            float acc_g[8][4];
+            float acc_u[8][4];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { acc_g[i][j] = 0.0f; acc_u[i][j] = 0.0f; }
+#pragma unroll 1
+            for (uint32_t blk = 0u; blk < nblk_u; ++blk) {
+                if (blk + 1u < nblk_u) {
+                    load_a1(ar0, av0, 0, tok0, blk + 1u);
+                    load_a1(ar1, av1, 1, tok1, blk + 1u);
+                    load_w1(wr0, wv0, 0, blk + 1u);
+                    load_w1(wr1, wv1, 1, blk + 1u);
+                }
+                if (wm * 32 < tile_rows) {
+#pragma unroll 1
+                    for (int kp = 0; kp < 32; ++kp) {
+                        const int swz = (kp >> 3) << 3;
+                        const uint4 au0 = *reinterpret_cast<const uint4*>(&sa_t[kp][m_base0 ^ swz]);
+                        const uint4 au1 = *reinterpret_cast<const uint4*>(&sa_t[kp][m_base1 ^ swz]);
+                        const uint4 bg_u = *reinterpret_cast<const uint4*>(&sw_t[kp][ng_base ^ swz]);
+                        const uint4 bu_u = *reinterpret_cast<const uint4*>(&sw_t[kp][nu_base ^ swz]);
+                        v2f16 va[8], vbg[4], vbu[4];
+                        __builtin_memcpy(&va[0], &au0, 16);
+                        __builtin_memcpy(&va[4], &au1, 16);
+                        __builtin_memcpy(&vbg[0], &bg_u, 16);
+                        __builtin_memcpy(&vbu[0], &bu_u, 16);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                acc_g[i][j] = __builtin_amdgcn_fdot2(va[i], vbg[j], acc_g[i][j], false);
+                                acc_u[i][j] = __builtin_amdgcn_fdot2(va[i], vbu[j], acc_u[i][j], false);
+                            }
+                        }
+                    }
+                }
+                if (blk + 1u < nblk_u) {
+                    __syncthreads();
+                    store_a_row(ar0, av0, sa_t, l_row0);
+                    store_a_row(ar1, av1, sa_t, l_row1);
+                    store_w_row(wr0, wv0, sw_t, l_row0);
+                    store_w_row(wr1, wv1, sw_t, l_row1);
+                    __syncthreads();
+                }
+            }
+            const float* tail = reinterpret_cast<const float*>(blob + p.tail_off);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int lr_out = (i < 4) ? (m_base0 + i) : (m_base1 + (i - 4));
+                if (lr_out >= tile_rows) continue;
+                const int32_t row = row_base + lr_out;
+                const float gscale = tiled_src
+                    ? p.gs[(int64_t)((lr_out < 64) ? gtile0 : gtile1) * kTileTokens + (lr_out & 63)]
+                    : p.gs[p.ids[row]];
+                const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int64_t o = n0 + ng_base + j;
+                    if (o < out_cols) {
+                        const float v = eval_act(acc_g[i][j] * gscale, acc_u[i][j] * gscale, p.gelu, p.gate_softcap, p.up_softcap, p.swiglu_limit, tail);
+                        if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v);
+                        else p.dst[dst_row * p.ld_dst + o] = v;
+                    }
+                }
+            }
+        } else {
+            const int n_base0 = wn * 64 + tn * 4;
+            const int n_base1 = n_base0 + 32;
+            float acc[8][8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+#pragma unroll 1
+            for (uint32_t blk = 0u; blk < nblk_u; ++blk) {
+                if (blk + 1u < nblk_u) {
+                    load_a1(ar0, av0, 0, tok0, blk + 1u);
+                    load_a1(ar1, av1, 1, tok1, blk + 1u);
+                    load_w1(wr0, wv0, 0, blk + 1u);
+                    load_w1(wr1, wv1, 1, blk + 1u);
+                }
+                if (wm * 32 < tile_rows) {
+#pragma unroll 1
+                    for (int kp = 0; kp < 32; ++kp) {
+                        const int swz = (kp >> 3) << 3;
+                        const uint4 au0 = *reinterpret_cast<const uint4*>(&sa_t[kp][m_base0 ^ swz]);
+                        const uint4 au1 = *reinterpret_cast<const uint4*>(&sa_t[kp][m_base1 ^ swz]);
+                        const uint4 bu0 = *reinterpret_cast<const uint4*>(&sw_t[kp][n_base0 ^ swz]);
+                        const uint4 bu1 = *reinterpret_cast<const uint4*>(&sw_t[kp][n_base1 ^ swz]);
+                        v2f16 va[8], vb[8];
+                        __builtin_memcpy(&va[0], &au0, 16);
+                        __builtin_memcpy(&va[4], &au1, 16);
+                        __builtin_memcpy(&vb[0], &bu0, 16);
+                        __builtin_memcpy(&vb[4], &bu1, 16);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                acc[i][j] = __builtin_amdgcn_fdot2(va[i], vb[j], acc[i][j], false);
+                            }
+                        }
+                    }
+                }
+                if (blk + 1u < nblk_u) {
+                    __syncthreads();
+                    store_a_row(ar0, av0, sa_t, l_row0);
+                    store_a_row(ar1, av1, sa_t, l_row1);
+                    store_w_row(wr0, wv0, sw_t, l_row0);
+                    store_w_row(wr1, wv1, sw_t, l_row1);
+                    __syncthreads();
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int lr_out = (i < 4) ? (m_base0 + i) : (m_base1 + (i - 4));
+                if (lr_out >= tile_rows) continue;
+                const int32_t row = row_base + lr_out;
+                const float gscale = tiled_src
+                    ? p.gs[(int64_t)((lr_out < 64) ? gtile0 : gtile1) * kTileTokens + (lr_out & 63)]
+                    : p.gs[p.ids[row]];
+                const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int64_t o = n0 + (j < 4 ? (n_base0 + j) : (n_base1 + (j - 4)));
+                    if (o < out_cols) {
+                        const float v = acc[i][j] * gscale;
+                        if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v);
+                        else p.dst[dst_row * p.ld_dst + o] = v;
+                    }
+                }
+            }
+        }
+#else
         auto store_a_row = [l_sub](const ActRawMin& ar, bool valid, uint4* row_u4, int row_id) {
             const int swz = row_id & 7;
             if (valid) {
@@ -2177,6 +2384,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                 }
             }
         }
+#endif
         __syncthreads();
     }
 #endif

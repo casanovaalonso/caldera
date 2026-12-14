@@ -264,12 +264,12 @@ bin/caldera-bench models/Qwen4-35B-A3B-NVFP4.basalt
 
 ### RDNA 2 (`gfx1030`) - AMD Radeon PRO V620 32 GB (Linux, ROCm 7.0.1)
 
-Same RDNA 2 ISA as Radeon RX 6700 XT, RX 6800, RX 6800 XT, and RX 6900 XT.
+Same RDNA 2 ISA as Radeon RX 6700 XT, RX 6800, RX 6800 XT, and RX 6900 XT. Uses native `v_dot2_f32_f16` register-tiled prefill GEMMs, NVFP4 MoE, direct LDS FlashAttention, and coalesced 4-lane FP8 decode kernels.
 
 | Model | pp4096 (tok/s) | pp16384 (tok/s) | tg conv (tok/s) | tg struct (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
-| Gemma-4-12B-it-F8 | 224 | 243 | 16 | 19 |
-| Gemma-4-26B-A4B-it-NVFP4-F8 | 704 | 633 | 37 | 45 |
+| Gemma-4-12B-it-F8 | 944 | - | 41.8 | 53.2 |
+| Gemma-4-26B-A4B-it-NVFP4-F8 | 1,703 | 1,298 | - | 84.1 |
 | Inkling-2-Mini-NVFP4-MX8 | - | - | 43.4 | - |
 
 ### Comparison vs llama.cpp (ROCm/HIP)
@@ -311,8 +311,8 @@ Measured against `llama.cpp` (`2b4e7f6`, `-DGGML_HIP=ON`, `-ngl 99 -fa 1 -ctk q8
 | GPU | Model | llama.cpp (pp4096 / pp16384 / tg) | Caldera (pp4096 / pp16384 / tg conv-struct) | Speedup / Notes |
 | --- | --- | --- | --- | --- |
 | Ryzen AI 9 HX 370 / Radeon 890M | Gemma-4-12B | 243 / 200 / 7.05 | 369 / 313 / 12.2-11.3 | 1.52x / 1.56x / 1.73x |
-| Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-12B | 1,141 / 976 / 27.9 | 224 / 243 / 16-19 | Initial non-WMMA fallback; optimization in progress |
-| Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-26B-A4B | 2,005 / 1,756 / 80.4 | 704 / 633 / 37-45 | Initial non-WMMA fallback; optimization in progress |
+| Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-12B | 1,141 / 976 / 27.9 | 944 / - / 41.8-53.2 | 0.83x / - / 1.50x-1.91x (`v_dot2_f32_f16` + LDS FlashAttention + coalesced FP8 decode) |
+| Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-26B-A4B | 2,005 / 1,756 / 80.4 | 1,703 / 1,298 / 84.1 (struct) | 0.85x / 0.74x / 1.05x (`v_dot2_f32_f16` + NVFP4 MoE + coalesced FP8 decode) |
 
 ## Credits
 
