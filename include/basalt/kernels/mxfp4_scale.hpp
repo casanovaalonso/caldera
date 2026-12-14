@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 /// MXFP4's E8M0 scale as ggml decodes it (half the value, kvalues_mxfp4 being doubled; the byte is the fp32
 /// exponent): the same float as the CPU tier's GGML_E8M0_TO_FP32_HALF, built from its bits.

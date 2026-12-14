@@ -8,8 +8,11 @@
 #include "smem_opt_in.cuh"
 #include "basalt/kernels/q80p_dot.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/gpu/hip_mma.cuh"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -57,9 +60,13 @@ constexpr unsigned kLinkFail = 0x80000000u;
 constexpr unsigned long long kPubWaitNs = 2000000ull;     // a share waits this long for CUDA0's thresholds
 constexpr unsigned long long kLinkWaitNs = 200000000ull;  // either card waits this long for the other's input or list
 __device__ __forceinline__ unsigned long long dm_now_ns() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return (unsigned long long) wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 // q80p_vhead_list's host block: the columns' counts, then per column n_out (row, logit bits) pairs
@@ -235,9 +242,14 @@ constexpr size_t kWideSmem = (size_t) kWideMt * 16 * (kTileStride<NB> + 4 * NB);
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    d[0] = d[1] = d[2] = d[3] = 0;
+    basalt::gpu::mma_m16n8k32_s32_s8(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+#endif
 }
 
 // x is the launch before's output: plain loads (no __restrict__, no __ldg), so none moves above pdl_wait.

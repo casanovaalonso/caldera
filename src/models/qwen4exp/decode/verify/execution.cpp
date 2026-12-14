@@ -170,9 +170,89 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
+    const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
+    const bool biased = sampling_.logit_bias != nullptr;
+    const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
+    const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
+    top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
+                 sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
+    if (probe)
+        for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
+    SamplerParams sp_early{};
+    if (early_sample) {
+        sp_early = sampling_;
+        if (phase_.active()) { sp_early.temperature = phase_.think_temperature; sp_early.greedy = false; }
+        sp_early.counter = (uint64_t) pos0;
+        if (sampled) { sp_early.top_ids = m_top_; sp_early.n_top = kTopIds; }
+        if (sampler_list_len(sp_early.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled &&
+            !exact_head_rows(T, err)) {
+            release_gpu_waits(5000);
+            (void) peer_released();
+            return false;
+        }
+    }
+#if defined(BASALT_BACKEND_HIP)
+    if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
+    hip_launch_err_.store(0, std::memory_order_relaxed);
+    hip_launch_done_.store(true, std::memory_order_release);
+    const cudaGraphExec_t g_ex = ar_off_ ? exec_nr_[T] : exec_[T];
+    cudaError_t le = cudaSuccess;
+    const bool hip_async_launch = !ar_on();
+    if (!hip_async_launch) {
+        // Zero-doorbell graph: gather PLE and raise ar_handoff() BEFORE hipGraphLaunch so
+        // layer 1's wait_flag_ge never blocks hipGraphLaunch, and run hipGraphLaunch directly
+        // on this thread so taps_hook_ / early_sample / commit_early never race with it.
+        if (do_ple) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
+            ms_host += ms_since(tp);
+        }
+        ar_handoff();
+        le = cudaGraphLaunch(g_ex, cs_);
+    } else {
+        // Run post-graph stream operations on the same thread right after hipGraphLaunch
+        // so kVerifyPost / early_sample / cudaStreamQuery / taps_hook_ never race on cs_
+        // or flush WDDM mid-graph.
+        std::function<void()> taps_fn;
+        if (taps_hook_) {
+            taps_fn = std::move(taps_hook_);
+            taps_hook_ = nullptr;
+            if (df_taps_event() == nullptr) taps_fn = nullptr;
+        }
+        hip_launch_done_.store(false, std::memory_order_release);
+        const cudaStream_t g_cs = cs_;
+        const int g_dev = device_;
+        const bool rec_post = (next_ == nullptr);
+        const int n_vocab_i = (int) n_vocab_;
+        hip_launch_thr_ = std::thread([this, g_ex, g_cs, g_dev, rec_post, early_sample, probe, T, n_vocab_i,
+                                       sp_early, taps_fn = std::move(taps_fn)]() mutable {
+            (void) cudaSetDevice(g_dev);
+            const cudaError_t e = cudaGraphLaunch(g_ex, g_cs);
+            if (e != cudaSuccess) {
+                hip_launch_err_.store((int) e, std::memory_order_release);
+            } else {
+                if (rec_post) decode_events().record(DecodeEvents::kVerifyPost, g_cs);
+                if (early_sample) {
+                    sample_tokens_probe(head_logits_, T, n_vocab_i, hist_d_, hist_len_, sp_early, m_out_,
+                                        probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, g_cs);
+                }
+                (void) cudaStreamQuery(g_cs);
+                if (taps_fn) taps_fn();
+            }
+            hip_launch_done_.store(true, std::memory_order_release);
+        });
+    }
+#else
+    const bool hip_async_launch = false;
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+#endif
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
-    if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
+    if (!hip_async_launch && next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
@@ -180,36 +260,17 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
-    // a sampled or penalized request's head sampling queued behind the window now, not after a sync
-    const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
-    const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
-    const bool biased = sampling_.logit_bias != nullptr;
-    const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
-    // the draft probe: row t asks for the probability of the window's token t + 1
-    const bool probe = draft_probe_ && head_sampling_ && sampled && T > 1 && le_ >= g.n_layers;
-    // the sampled rows' kept lists; the wide path keeps none
-    top_valid_ = head_sampling_ && sampled && le_ >= g.n_layers &&
-                 sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
-    if (probe)
-        for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
-    if (early_sample) {
-        SamplerParams sp = sampling_;
-        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
-        sp.counter = (uint64_t) pos0;
-        if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
-            release_gpu_waits(5000);
-            (void) peer_released();
-            return false;
+    if (!hip_async_launch) {
+        if (early_sample) {
+            sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp_early, m_out_,
+                                probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
         }
-        sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
-                            probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
-    }
-    (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
+        (void) cudaStreamQuery(cs_);
+        if (taps_hook_) {
+            const std::function<void()> f = std::move(taps_hook_);
+            taps_hook_ = nullptr;
+            if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
+        }
     }
     if (auto f = take_post_launch()) f();
     gm.mark(15);
@@ -223,6 +284,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.early_sample = early_sample;
     fl_.probe = probe;
     if (ar_on()) {
+#if !defined(BASALT_BACKEND_HIP)
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
@@ -233,6 +295,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             ms_host += ms_since(tp);
         }
         ar_handoff();
+#endif
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
@@ -289,7 +352,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             const auto now = Clock::now();
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
+#if defined(BASALT_BACKEND_HIP)
+                const cudaError_t q = hip_launch_done_.load(std::memory_order_acquire) ? cudaStreamQuery(cs_) : cudaErrorNotReady;
+#else
                 const cudaError_t q = cudaStreamQuery(cs_);
+#endif
                 if (q != cudaErrorNotReady && *seq < want) {
                     const bool drained = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
@@ -407,6 +474,14 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const int T = fl_.T;
     const int64_t pos0 = fl_.pos0;
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
+#if defined(BASALT_BACKEND_HIP)
+    if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
+    const cudaError_t hip_le = (cudaError_t) hip_launch_err_.load(std::memory_order_acquire);
+    if (hip_le != cudaSuccess) {
+        err = std::string("verify: launch: ") + cudaGetErrorString(hip_le);
+        return false;
+    }
+#endif
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel

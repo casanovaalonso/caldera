@@ -3,7 +3,7 @@
 
 #include "basalt/kernels/bf16_bits.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdio>
 #include <cstdlib>

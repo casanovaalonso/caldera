@@ -19,8 +19,11 @@
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/gpu/hip_mma.cuh"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -167,7 +170,20 @@ __global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, 
 }
 
 // ---- the expert products
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIPCC__)
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+}
+__device__ __forceinline__ void cp4(void* dst, const void* src) {
+    *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<const uint32_t*>(src);
+}
+__device__ __forceinline__ void cp_commit() {}
+template <int N> __device__ __forceinline__ void cp_wait() {}
+__device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    d[0] = d[1] = d[2] = d[3] = 0;
+    basalt::gpu::mma_m16n8k32_s32_s8(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
+}
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
@@ -196,7 +212,7 @@ template <bool GU>
 __global__ void __launch_bounds__(THREADS, 1)
 expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
               uint8_t* __restrict__ out, float* __restrict__ dm) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(__HIPCC__)
     constexpr int NKB = GU ? 40 : 10;                 // 64-weight blocks along K
     constexpr int NFB = GU ? 5 : 10;                  // weight-row blocks per tile
     constexpr int CODE_LD = GU ? 640 : 160;           // code bytes per weight row

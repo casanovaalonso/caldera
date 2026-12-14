@@ -114,6 +114,22 @@ __global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* __restr
     out[r * ld + i] = i < n ? gelu_tanh(g[r * ld_gu + i]) * u[r * ld_gu + i] : 0.f;
 }
 
+__global__ void __launch_bounds__(kThreads) gelu_mul_vec4_kernel(const float* __restrict__ g, const float* __restrict__ u, int n4,
+                                                                  int64_t ld_gu4, int64_t ld4, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.y;
+    const int64_t i4 = (int64_t) blockIdx.x * kThreads + threadIdx.x;
+    if (i4 >= ld4) return;
+    float4 o = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (i4 < n4) {
+        const float4 gv = reinterpret_cast<const float4*>(g)[r * ld_gu4 + i4];
+        const float4 uv = reinterpret_cast<const float4*>(u)[r * ld_gu4 + i4];
+        o = make_float4(gelu_tanh(gv.x) * uv.x, gelu_tanh(gv.y) * uv.y, gelu_tanh(gv.z) * uv.z, gelu_tanh(gv.w) * uv.w);
+    }
+    reinterpret_cast<float4*>(out)[r * ld4 + i4] = o;
+}
+
 // One row: the experts' sum (slot order) and the MLP output normed and added, the sum normed, the residual and the scalar.
 // `buf` holds the row's experts' sum while the norms read it.
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
@@ -256,8 +272,15 @@ void gelu_pack(const float* g, const float* u, int rows, int n, int64_t ld_gu, i
 
 void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, float* out, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(gelu_mul_kernel, dim3((unsigned) ((ld + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
-                   (cudaStream_t) stream, g, u, n, ld_gu, ld, out);
+    if (((n & 3) == 0) && ((ld_gu & 3) == 0) && ((ld & 3) == 0) &&
+        ((((uintptr_t) g | (uintptr_t) u | (uintptr_t) out) & 15u) == 0u)) {
+        const int64_t ld4 = ld >> 2;
+        bk::launch_pdl(gelu_mul_vec4_kernel, dim3((unsigned) ((ld4 + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
+                       (cudaStream_t) stream, g, u, n >> 2, ld_gu >> 2, ld4, out);
+    } else {
+        bk::launch_pdl(gelu_mul_kernel, dim3((unsigned) ((ld + kThreads - 1) / kThreads), (unsigned) rows), dim3(kThreads), 0,
+                       (cudaStream_t) stream, g, u, n, ld_gu, ld, out);
+    }
     check("gelu_mul");
 }
 

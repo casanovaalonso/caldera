@@ -1,0 +1,53 @@
+{
+  "version": 2,
+  "engine": {
+    "resident-experts": true,
+    "vram-reserve-mib": 768
+  },
+  "models": [
+    {
+      "alias": "qwen4",
+      "model": "../models/Qwen4-35B-A3B-NVFP4.basalt",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 65536,
+      "vision": "dynamic"
+    },
+    {
+      "alias": "gemma4-26b",
+      "model": "../models/Gemma-4-26B-A4B-it-NVFP4-F8.basalt",
+      "gpu": "0",
+      "kv": "fp8",
+      "max-context": 65536,
+      "vision": "dynamic"
+    },
+    {
+      "alias": "qwen38-27b",
+      "model": "../models/Qwen3.8-27B-QUASAR-NVFP4.basalt",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 32768,
+      "vision": "dynamic"
+    },
+    {
+      "alias": "flash-next",
+      "model": "../models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 65536,
+      "vision": "dynamic"
+    },
+    {
+      "alias": "deepseek",
+      "model": "../models/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt",
+      "gpu": "0",
+      "kv": "fp8",
+      "max-context": 65536,
+      "vision": "dynamic"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

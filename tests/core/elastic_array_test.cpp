@@ -3,7 +3,7 @@
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/vmm.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdint>
 #include <cstdio>

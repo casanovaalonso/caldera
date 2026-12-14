@@ -6,7 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdint>
 #include <mutex>

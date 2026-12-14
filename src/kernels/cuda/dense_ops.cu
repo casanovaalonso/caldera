@@ -8,11 +8,15 @@
 #include "basalt/ggml/ggml_common.h"
 #include "philox.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#elif !defined(BASALT_BACKEND_HIP)
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <type_traits>
 
@@ -142,9 +146,14 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).
 constexpr int RD_T = 16, RD_N = 48;
 __device__ __forceinline__ unsigned tf32_of(float f) {
+#if defined(__HIPCC__)
+    uint32_t u = __float_as_uint(f);
+    return (u + 0x1000u) & 0xFFFFE000u;
+#else
     unsigned r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
     return r;
+#endif
 }
 __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -165,12 +174,19 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 #pragma unroll
         for (int j = 0; j < RD_N / 8; ++j) {
             const unsigned wv = *reinterpret_cast<const unsigned*>(wr[j] + k);
+#if defined(__HIPCC__)
+            basalt::gpu::mma_m16n8k8_f32_tf32(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                              l0, l1, l2, l3, wv << 16, wv & 0xFFFF0000u);
+            basalt::gpu::mma_m16n8k8_f32_tf32(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                              a0, a1, a2, a3, wv << 16, wv & 0xFFFF0000u);
+#else
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
                          : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
                          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+#endif
         }
     }
 #pragma unroll
@@ -188,7 +204,11 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 // Each output runs the kernel above's chain (the same tf32 terms and mma steps in k order), so the results are the same bits.
 constexpr int RT_W = 4, RT_KC = 128, RT_XS = RT_KC + 8, RT_WS = RT_KC + 8;
 __device__ __forceinline__ void rt_cp16(void* dst, const void* src) {
+#if defined(__HIPCC__)
+    basalt::gpu::cp_sync_16(dst, src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#endif
 }
 __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                                         float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -209,16 +229,22 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
             const int r = q / (RT_KC / 8), k8 = (q % (RT_KC / 8)) * 8;
             rt_cp16(&ws[buf][r][k8], w + min(nb + r, N - 1) * K + k0 + k8);
         }
+#if !defined(__HIPCC__)
         asm volatile("cp.async.commit_group;\n" ::);
+#endif
     };
     float acc[4] = {};
     load(0, 0);
     for (int kc = 0; kc < nkc; ++kc) {
         if (kc + 1 < nkc) {
             load((kc + 1) & 1, kc + 1);
+#if !defined(__HIPCC__)
             asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
         } else {
+#if !defined(__HIPCC__)
             asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
         }
         __syncthreads();
         const int buf = kc & 1;
@@ -233,12 +259,19 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
                 const unsigned a0 = tf32_of(fa.x), a1 = tf32_of(fb.x), a2 = tf32_of(fa.y), a3 = tf32_of(fb.y);
                 const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
                 const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
+#if defined(__HIPCC__)
+                basalt::gpu::mma_m16n8k8_f32_tf32(acc[0], acc[1], acc[2], acc[3],
+                                                  l0, l1, l2, l3, wv << 16, wv & 0xFFFF0000u);
+                basalt::gpu::mma_m16n8k8_f32_tf32(acc[0], acc[1], acc[2], acc[3],
+                                                  a0, a1, a2, a3, wv << 16, wv & 0xFFFF0000u);
+#else
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                              : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+#endif
             }
         }
         __syncthreads();
@@ -288,22 +321,28 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
+#if !defined(__HIPCC__)
         asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
     }
 
     float acc[RT][RN] = {};
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
+#if !defined(__HIPCC__)
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
         if (rem_after == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
         else if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
+#if !defined(__HIPCC__)
             asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
         }
 
 #pragma unroll
@@ -399,17 +438,28 @@ constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(128)
+#else
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+#endif
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
+#if !defined(__HIPCC__)
     namespace cg = cooperative_groups;
+#endif
     constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
     __shared__ __align__(16) float part[GP_TT * GP_LD];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+#if defined(__HIPCC__)
+    const int64_t tile0 = (int64_t) blockIdx.x * GP_TT, t0 = tile0 + warp * 16;
+    const int64_t kslice = K, kbeg = 0;
+#else
     const int rank = blockIdx.z;
     const int64_t tile0 = (int64_t) blockIdx.x * GP_TT, t0 = tile0 + warp * 16;
     const int64_t kslice = K / GP_S, kbeg = rank * kslice;
+#endif
     const int64_t ta = min(t0 + g, T - 1), tb = min(t0 + g + 8, T - 1);
     // thread c reads 8 consecutive k per 32 (an mma step takes them as the pairs 0,1 and 2,3: the k order inside a step is
     // free), so the four lanes of a row read 128 contiguous bytes of x and 64 of w, one wide load each
@@ -417,6 +467,56 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     const In* xb = x + tb * K + kbeg + 8 * c;
     const uint16_t* wp = w + (int64_t) g * K + kbeg + 8 * c;   // row 8 j + g of the 96
     float acc[GP_NF][4] = {};
+    auto bf2 = [](float lo, float hi) { return __floats2bfloat162_rn(lo, hi); };
+    auto bits = [](__nv_bfloat162 v) { return *reinterpret_cast<unsigned*>(&v); };
+#if defined(__HIPCC__)
+    // Stream w directly per j with unrolled j so acc[GP_NF][4] stays in VGPRs (priv=0 B instead of 592 B scratch).
+    for (int64_t k = 0; k < kslice; k += 32) {
+        if constexpr (sizeof(In) == 2) {
+            const uint4 ua = *reinterpret_cast<const uint4*>(xa + k);
+            const uint4 ub = *reinterpret_cast<const uint4*>(xb + k);
+#pragma unroll
+            for (int j = 0; j < GP_NF; ++j) {
+                const uint4 wv = *reinterpret_cast<const uint4*>(wp + (int64_t) 8 * j * K + k);
+                basalt::gpu::mma_m16n8k16_f32_bf16(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                                   ua.x, ub.x, ua.y, ub.y, wv.x, wv.y);
+                basalt::gpu::mma_m16n8k16_f32_bf16(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                                   ua.z, ub.z, ua.w, ub.w, wv.z, wv.w);
+            }
+        } else {
+            const float4 fx0 = *reinterpret_cast<const float4*>(xa + k);
+            const float4 fx1 = *reinterpret_cast<const float4*>(xa + k + 4);
+            const float4 fx2 = *reinterpret_cast<const float4*>(xb + k);
+            const float4 fx3 = *reinterpret_cast<const float4*>(xb + k + 4);
+            const __nv_bfloat162 ha0 = bf2(fx0.x, fx0.y), ha1 = bf2(fx0.z, fx0.w);
+            const __nv_bfloat162 hb0 = bf2(fx2.x, fx2.y), hb1 = bf2(fx2.z, fx2.w);
+            const unsigned hi0a = bits(ha0), hi1a = bits(hb0), hi2a = bits(ha1), hi3a = bits(hb1);
+            const unsigned lo0a = bits(bf2(fx0.x - __low2float(ha0), fx0.y - __high2float(ha0)));
+            const unsigned lo1a = bits(bf2(fx2.x - __low2float(hb0), fx2.y - __high2float(hb0)));
+            const unsigned lo2a = bits(bf2(fx0.z - __low2float(ha1), fx0.w - __high2float(ha1)));
+            const unsigned lo3a = bits(bf2(fx2.z - __low2float(hb1), fx2.w - __high2float(hb1)));
+            const __nv_bfloat162 ha2 = bf2(fx1.x, fx1.y), ha3 = bf2(fx1.z, fx1.w);
+            const __nv_bfloat162 hb2 = bf2(fx3.x, fx3.y), hb3 = bf2(fx3.z, fx3.w);
+            const unsigned hi0b = bits(ha2), hi1b = bits(hb2), hi2b = bits(ha3), hi3b = bits(hb3);
+            const unsigned lo0b = bits(bf2(fx1.x - __low2float(ha2), fx1.y - __high2float(ha2)));
+            const unsigned lo1b = bits(bf2(fx3.x - __low2float(hb2), fx3.y - __high2float(hb2)));
+            const unsigned lo2b = bits(bf2(fx1.z - __low2float(ha3), fx1.w - __high2float(ha3)));
+            const unsigned lo3b = bits(bf2(fx3.z - __low2float(hb3), fx3.w - __high2float(hb3)));
+#pragma unroll
+            for (int j = 0; j < GP_NF; ++j) {
+                const uint4 wv = *reinterpret_cast<const uint4*>(wp + (int64_t) 8 * j * K + k);
+                basalt::gpu::mma_m16n8k16_f32_bf16(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                                   lo0a, lo1a, lo2a, lo3a, wv.x, wv.y);
+                basalt::gpu::mma_m16n8k16_f32_bf16(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                                   hi0a, hi1a, hi2a, hi3a, wv.x, wv.y);
+                basalt::gpu::mma_m16n8k16_f32_bf16(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                                   lo0b, lo1b, lo2b, lo3b, wv.z, wv.w);
+                basalt::gpu::mma_m16n8k16_f32_bf16(acc[j][0], acc[j][1], acc[j][2], acc[j][3],
+                                                   hi0b, hi1b, hi2b, hi3b, wv.z, wv.w);
+            }
+        }
+    }
+#else
     float4 qx[GP_AHEAD][4];   // the loads run GP_AHEAD steps of 32 k ahead of the products (a register queue)
     uint4 qw[GP_AHEAD][GP_NF];
     auto fetch = [&](int d, int64_t k) {
@@ -433,8 +533,6 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
 #pragma unroll
         for (int j = 0; j < GP_NF; ++j) qw[d][j] = *reinterpret_cast<const uint4*>(wp + (int64_t) 8 * j * K + k);
     };
-    auto bf2 = [](float lo, float hi) { return __floats2bfloat162_rn(lo, hi); };
-    auto bits = [](__nv_bfloat162 v) { return *reinterpret_cast<unsigned*>(&v); };
 #pragma unroll
     for (int d = 0; d < GP_AHEAD; ++d) fetch(d, 32 * d);
     for (int64_t k = 0; k < kslice; k += 32 * GP_AHEAD) {
@@ -482,11 +580,25 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
             }
         }
     }
+#endif
 #pragma unroll
     for (int j = 0; j < GP_NF; ++j) {
         *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][0], acc[j][1]);
         *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][2], acc[j][3]);
     }
+#if defined(__HIPCC__)
+    __syncthreads();
+    for (int idx = tid; idx < GP_TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const float a = part[tl * GP_LD + h];
+        const float b = part[tl * GP_LD + GP_HV + h];
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+#else
     cg::cluster_group cluster = cg::this_cluster();
     cluster.sync();
     const float* remote[GP_S];
@@ -504,6 +616,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
+#endif
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
@@ -1083,7 +1196,11 @@ void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, cons
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
+#if defined(BASALT_BACKEND_HIP)
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, 1);
+#else
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+#endif
     if (HV == 32) gdn_gating_proj_kernel<float, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<float, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(x, w_ab, dt, ssm_a, gate, beta, T, K);
     check("gdn_gating_proj");
@@ -1095,7 +1212,11 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
+#if defined(BASALT_BACKEND_HIP)
+    const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, 1);
+#else
     const dim3 grid((unsigned) ((T + GP_TT - 1) / GP_TT), 1, GP_S);
+#endif
     const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
     if (HV == 32) gdn_gating_proj_kernel<__nv_bfloat16, 32><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);
     else gdn_gating_proj_kernel<__nv_bfloat16, 48><<<grid, 128, 0, (cudaStream_t) stream>>>(xb, w_ab, dt, ssm_a, gate, beta, T, K);

@@ -4,8 +4,7 @@
 // 2048 rows, and the segmented products.  Exit 77 without a GPU.
 #include "basalt/prefill/fp8_gemm.hpp"
 
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,9 +24,10 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 float e4m3(uint8_t b) {
-    __nv_fp8_e4m3 v;
-    std::memcpy(&v, &b, 1);
-    return (float) v;
+    int e = (b >> 3) & 0xF, m = b & 0x7;
+    if (e == 15 && m == 7) return 0.0f;
+    float v = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.0f + (float) m * 0.125f, e - 7);
+    return (b & 0x80) ? -v : v;
 }
 // Random E4M3 weight codes (no NaN) and random activations: constant data draws less power and flatters the clocks.
 void fill_w(uint8_t* d, size_t n, uint64_t seed) {

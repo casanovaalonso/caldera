@@ -2,7 +2,7 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <atomic>
 #include <cstdio>

@@ -3,7 +3,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>

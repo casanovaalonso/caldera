@@ -4,7 +4,10 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/q80p.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
+#endif
 #include <cstdint>
 
 namespace basalt::kernels::q80p {

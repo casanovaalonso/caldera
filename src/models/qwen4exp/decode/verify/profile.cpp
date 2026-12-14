@@ -252,8 +252,21 @@ void Verifier::collect_profile() {
     auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
     // the derived columns read stamps the hc-read kernels write themselves or the next layer's first; a slot no kernel
     // stamped is 0, so a missing or out-of-order stamp contributes nothing instead of an unsigned wrap
-    const auto gap = [](unsigned long long to, unsigned long long from) {
-        return (from != 0 && to != 0 && to >= from) ? (double) (to - from) : 0.0;
+#if defined(BASALT_BACKEND_HIP)
+    static double hip_ns_per_tick = 0.0;
+    if (hip_ns_per_tick == 0.0) {
+        int khz = 0;
+        if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device_) == hipSuccess && khz > 0)
+            hip_ns_per_tick = 1e6 / (double) khz;
+        else
+            hip_ns_per_tick = 10.0;
+    }
+    const double tick_ns = hip_ns_per_tick;
+#else
+    const double tick_ns = 1.0;
+#endif
+    const auto gap = [tick_ns](unsigned long long to, unsigned long long from) {
+        return (from != 0 && to != 0 && to >= from) ? (double) (to - from) * tick_ns : 0.0;
     };
     for (int64_t l = 0; l < L; ++l) {
         const int kind = is_qsa_layer(g, l) ? 1 : 0;
@@ -261,7 +274,7 @@ void Verifier::collect_profile() {
         for (int i = 1; i <= 24; ++i) {
             const unsigned long long x = at(l, i);
             if (x == 0 || x < prev) continue;
-            prof_sum_[kind][i] += (double) (x - prev);
+            prof_sum_[kind][i] += (double) (x - prev) * tick_ns;
             prev = x;
         }
         if (l + 1 < L) prof_sum_[kind][25] += gap(at(l + 1, 0), at(l, 24));
@@ -277,7 +290,7 @@ void Verifier::collect_profile() {
     prof_graph0_ += gap(at(0, 0), at(L, 2));
     DecodeGaps& dg = decode_gaps();
     if (dg.draft_end != 0 && at(0, 0) > dg.draft_end) {
-        dg.d2v += (double) (at(0, 0) - dg.draft_end);
+        dg.d2v += (double) (at(0, 0) - dg.draft_end) * tick_ns;
         ++dg.n_d2v;
         dg.hms[28] += gap(at(L, 4), at(L, 3)) / 1e6;          // the commit's GPU span
         dg.hms[29] += gap(at(L, 4), dg.draft_end) / 1e6;      // the commit still running after the draft

@@ -9,7 +9,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>

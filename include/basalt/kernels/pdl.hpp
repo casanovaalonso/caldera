@@ -6,18 +6,24 @@
 // kernels before it on the stream have completed and their writes are visible, so the results are those of the plain
 // launch.  Only the launch overlaps.
 //
-// launch_pdl is the plain <<<>>> launch outside a PdlScope, before CUDA 12.3, and on a device or a kernel build below
-// compute capability 9.0 (where pdl_wait() compiles to nothing).  pdl_wait() in a
-// kernel launched the plain way returns at once.
+// launch_pdl is the plain <<<>>> launch outside a PdlScope, on HIP, before CUDA 12.3, and on a device or a kernel
+// build below compute capability 9.0 (where pdl_wait() compiles to nothing).  pdl_wait() in a kernel launched the
+// plain way returns at once.
 #pragma once
 
 namespace basalt::kernels {
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIP_PLATFORM_AMD__)
+inline constexpr bool pdl_requested() { return false; }
+inline constexpr bool pdl2_requested() { return false; }
+#else
 inline constexpr bool pdl_requested() { return true; }
 
 /// The decode chain's kernels start their dependents early (pdl_launch_dependents) and stage their first weights
 /// before pdl_wait, so each stage's weight reads begin during the previous stage's tail.
 inline constexpr bool pdl2_requested() { return true; }
+#endif
+
 struct PdlState {
     bool on = false;
     int plain = 0;   // launches still to go the plain way
@@ -50,7 +56,29 @@ private:
 
 }  // namespace basalt::kernels
 
-#if defined(__CUDACC__)
+#if defined(__HIPCC__) || (defined(BASALT_BACKEND_HIP) && defined(__HIP_PLATFORM_AMD__))
+#include "basalt/gpu/runtime.hpp"
+
+namespace basalt::kernels {
+
+#if defined(__HIPCC__)
+__device__ __forceinline__ void pdl_wait() {}
+__device__ __forceinline__ void pdl_launch_dependents() {}
+#endif
+
+inline bool pdl_launch_wanted() { return false; }
+
+#if defined(__HIPCC__)
+template <typename... KArgs, typename... Args>
+inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+                       Args... args) {
+    kernel<<<grid, block, smem, stream>>>(args...);
+}
+#endif
+
+}  // namespace basalt::kernels
+
+#elif defined(__CUDACC__)
 #include <cuda_runtime.h>
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12030

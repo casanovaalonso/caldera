@@ -16,7 +16,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cmath>
 #include <cstdio>

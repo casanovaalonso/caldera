@@ -35,7 +35,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>

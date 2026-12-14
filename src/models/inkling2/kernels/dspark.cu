@@ -9,6 +9,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#endif
 
 #include <climits>
 #include <stdexcept>
@@ -418,9 +421,15 @@ __global__ void __launch_bounds__(128) head_base_kernel(const uint4* __restrict_
     pdl_wait();
     for (int r = 0; r < rows; ++r) screen_x(x + (size_t) r * kHeadNb, kHeadNb, xi[r], xs[r], xdd[r], tid, 128);
     __syncthreads();
+#if defined(__HIPCC__)
+#pragma unroll 1
+    for (int r = 0; r < rows; ++r)
+        red[r][warp][lane] = screen_acc<NW>(w, s, warp * NW, xi[r], xs[r], xdd[r]);
+#else
 #pragma unroll
     for (int r = 0; r < kDsDrafts; ++r)
         if (r < rows) red[r][warp][lane] = screen_acc<NW>(w, s, warp * NW, xi[r], xs[r], xdd[r]);
+#endif
     __syncthreads();
     const int64_t row = tile * 32 + lane;
     for (int r = warp; r < rows; r += 4)
@@ -626,6 +635,7 @@ __device__ __forceinline__ void pick_or_draw_block(px::Final& f, int n, int n_ti
     const int tid = threadIdx.x;
     __shared__ int s_id[kDsQMax];
     __shared__ float s_ex[kDsQMax];
+    __shared__ double s_e2[kDsQMax];
     if (tid < n) {
         const int my_id = f.list[tid];
         const float my_ex = f.ex[tid];
@@ -666,11 +676,10 @@ __device__ __forceinline__ void pick_or_draw_block(px::Final& f, int n, int n_ti
         }
         const float inv_t = 1.0f / temp;
         const double smx = (double) (mx * inv_t);
-        double e2[kDsQMax];
         double z2 = 0.0;
         for (int j = 0; j < m; ++j) {
-            e2[j] = exp((double) (s_ex[j] * inv_t) - smx);
-            z2 += e2[j];
+            s_e2[j] = exp((double) (s_ex[j] * inv_t) - smx);
+            z2 += s_e2[j];
         }
         const float u = basalt::kernels::philox_uniform(dm->seed, (uint64_t) ((int64_t) dm->pos + 1 + step_i),
                                                         basalt::kernels::kPhiloxDraft);
@@ -678,7 +687,7 @@ __device__ __forceinline__ void pick_or_draw_block(px::Final& f, int n, int n_ti
         int pick_idx = m - 1;
         bool found = false;
         for (int j = 0; j < m; ++j) {
-            const double qj = z2 > 0.0 ? e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
+            const double qj = z2 > 0.0 ? s_e2[j] / z2 : (j == 0 ? 1.0 : 0.0);
             q_ids_row[j] = s_id[j];
             q_p_row[j] = (float) qj;
             cum += qj;
@@ -1154,14 +1163,23 @@ __global__ void __launch_bounds__(256) screen_cols_kernel(const Q81* __restrict_
 }
 
 __device__ __forceinline__ void screen_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIPCC__)
+    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
+    basalt::gpu::mma_m16n8k32_s32_s8_s8(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+#endif
 }
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#if defined(__HIPCC__)
+    basalt::gpu::cp_sync_16(dst, src);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
                  : "memory");
+#endif
 }
 
 // head_base_kernel's scores for any number of columns on int8 tensor cores, bit for bit: a group's integer dot (its 32 2-bit levels times the
@@ -1232,7 +1250,9 @@ __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uin
                 if (tid + k * kMmaThreads < kMmaPieces)
                     cp16(dst + (tid + k * kMmaThreads) * 16, src[k] + w4 * w_step[k] + c * c_step[k]);
         }
+#if !defined(__HIPCC__)
         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     };
     pdl_wait();
 #pragma unroll
@@ -1243,7 +1263,9 @@ __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uin
     float acc[kMmaCols / 8][4], tot[kMmaCols / 8][4];
     for (int s = 0; s < steps; ++s) {
         const int w4 = s % kNw4;
+#if !defined(__HIPCC__)
         asm volatile("cp.async.wait_group %0;\n" ::"n"(kMmaStages - 2) : "memory");
+#endif
         __syncthreads();
         stage(s + kMmaStages - 1);
         if (w4 == 0) {

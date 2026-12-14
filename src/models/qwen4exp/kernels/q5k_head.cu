@@ -8,8 +8,10 @@
 #include "basalt/kernels/head_proxy.cuh"
 #include "smem_opt_in.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -287,8 +289,12 @@ __global__ void __launch_bounds__(WPB * WARP) q5k_head_top1_kernel(const Q5KBloc
             const int row = r0 + k * st;
             if (row >= n_out) break;
             const char* base = reinterpret_cast<const char*>(w + (size_t) row * 10);
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
             if (lane0 < 14) asm volatile("prefetch.global.L2 [%0];" ::"l"(base + 128 * lane0));
             else if (lane0 == 14) asm volatile("prefetch.global.L2 [%0];" ::"l"(base + 1759));
+#else
+            (void) base; (void) lane0;
+#endif
         }
     }
     pdl_wait();

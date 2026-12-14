@@ -8,7 +8,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <cuda_runtime_api.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cstddef>

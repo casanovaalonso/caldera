@@ -4,7 +4,7 @@
 // barrier at all: every line of it touches only one (j, h) column, so one thread owns a column end to end.
 #include "basalt/models/qwen4exp/kernels/gdn.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cmath>
 #include <cstdio>

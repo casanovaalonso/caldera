@@ -24,13 +24,18 @@
 namespace basalt::models::inkling2 {
 namespace {
 
+#if defined(__HIPCC__)
+constexpr int kPos = 32;                  // positions a block (keeps Smem <= 64 KiB on RDNA3/4 LDS)
+constexpr int kBand = 64;                 // band rows: >= kPos + kKeys - 1 (63)
+#else
 constexpr int kPos = 64;                  // positions a block
+constexpr int kBand = 96;                 // band rows: the distances a tile spans for the block (kPos + kKeys - 1)
+#endif
 constexpr int kWarpsPerHead = kPos / 16;  // 16 positions a warp
 constexpr int kWarps = 3 * kWarpsPerHead;
 constexpr int kThreads = kWarps * 32;
 constexpr int kKeys = 32;                 // keys a tile
 constexpr int kLd = kHeadDim + 8;         // padded fp16 row of a key tile (halves): ldmatrix without bank conflicts
-constexpr int kBand = 96;                 // band rows: the distances a tile spans for the block (kPos + kKeys - 1)
 constexpr int kBandLd = kRel + 8;         // padded band row (halves)
 constexpr int kGCols = 48;                // distances a warp's rows span against a tile (16 + kKeys - 1), whole n-tiles
 constexpr int kGLd = 55;                  // padded row of the exchanged bias (floats): two-way bank conflicts at most
@@ -53,6 +58,21 @@ struct RawKvTile {
 
 // Keep K/V ping-pong tiles separate from the relative-bias exchange so every tile (including sliding-window and near
 // tiles within kExtent) overlaps its cp.async transfer with tensor-core compute.
+#if defined(__HIPCC__)
+// Compact <= 32 KiB LDS layout for RDNA3/4 (2 WGs/CU): k and gx share memory (separated by a uniform
+// barrier on near tiles), and vt[kHeadDim][kKeys] is transposed + XOR-swizzled for bank-conflict-free
+// 128-bit ds_read_b128 in O += P * V.
+template <KvKind K>
+struct Smem {
+    union {
+        alignas(16) __half k[kKeys][kLd];
+        alignas(16) float gx[kWarps][16][kGLd];
+    } kg;
+    alignas(16) __half vt[kHeadDim][kKeys];
+    alignas(16) __half band[kBand][kBandLd];
+};
+static_assert(sizeof(Smem<KvKind::Fp8>) <= 32768, "HIP Smem must stay <= 32 KiB for 2 WGs/CU");
+#else
 constexpr int kFarStages = 4;
 template <KvKind K>
 union Smem {
@@ -78,6 +98,7 @@ union Smem<KvKind::F16> {
         float gx[kWarps][16][kGLd];
     } near;
 };
+#endif
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -88,10 +109,27 @@ using attn_mma::ldsm_x2;
 using attn_mma::ldsm_x4;
 using attn_mma::ldsm_x4_t;
 using attn_mma::mma16816;
+#if !defined(__HIPCC__)
 using attn_mma::smem_u32;
+#endif
 
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+#if defined(__HIPCC__)
+    basalt::gpu::cp_sync_masked_16(dst, src, ok ? 16 : 0);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#endif
+}
+__device__ __forceinline__ void cp_commit_grp() {
+#if !defined(__HIPCC__)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int N>
+__device__ __forceinline__ void cp_wait_grp() {
+#if !defined(__HIPCC__)
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -107,8 +145,16 @@ __device__ __forceinline__ float quad_sum(float v) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint16_t u) {
+#if defined(__HIPCC__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    using f32x2 = float __attribute__((ext_vector_type(2)));
+    const f32x2 f = __builtin_amdgcn_cvt_pk_f32_fp8((uint32_t) u, false);
+    return pack_h2(f[0], f[1]);
+#elif defined(__HIPCC__)
+    return basalt::gpu::e4m3x2_to_f16x2_bits(u);
+#else
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) u, __NV_E4M3);
     return (uint32_t) h.x | ((uint32_t) h.y << 16);
+#endif
 }
 
 __device__ __forceinline__ int64_t wrap_key(int64_t key, int64_t cap, bool pow2) {
@@ -280,8 +326,177 @@ __device__ __forceinline__ void unpack_raw_tile(const RawKvTile<K>& rt, KvTile& 
     }
 }
 
+#if defined(__HIPCC__)
+__device__ __forceinline__ int vt_swz_col(int d, int j) {
+    const int c = (j >> 3) ^ ((d >> 1) & 3);
+    return (c << 3) | (j & 7);
+}
+
+__device__ __forceinline__ void store_vt_8(__half (&vt)[kHeadDim][kKeys], int col, int j, uint4 u) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&w[i]);
+        const int d0 = col + 2 * i;
+        const int d1 = d0 + 1;
+        vt[d0][vt_swz_col(d0, j)] = __low2half(h2);
+        vt[d1][vt_swz_col(d1, j)] = __high2half(h2);
+    }
+}
+
 template <KvKind K>
+__device__ __forceinline__ void load_kv_tile_hip(const AttnPromptArgs& a, Smem<K>& sm, int kvh, int64_t k0, int64_t lo,
+                                                 int64_t hi, int tid, bool cap_pow2, bool chunk_pow2) {
+    const bool fast_tile = (k0 >= lo && k0 + kKeys - 1 <= hi && (k0 + kKeys <= a.pos0 || k0 >= a.pos0));
+    if constexpr (K == KvKind::F16) {
+        constexpr int kPieces = kKeys * kHeadDim / 8;
+        if (fast_tile) {
+            const bool fresh = k0 >= a.pos0;
+            const int64_t cap = fresh ? a.chunk_cap : a.cap;
+            const uint32_t cap32 = (uint32_t) cap;
+            const uint32_t s0 = tile_slot0(k0, cap, fresh ? chunk_pow2 : cap_pow2);
+            const __half* kc = static_cast<const __half*>(fresh ? a.k_chunk : a.k_cache) + (size_t) kvh * kHeadDim;
+            const __half* vc = static_cast<const __half*>(fresh ? a.v_chunk : a.v_cache) + (size_t) kvh * kHeadDim;
+            const bool no_wrap = (s0 + kKeys <= cap32);
+#pragma unroll 1
+            for (int c = tid; c < 2 * kPieces; c += kThreads) {
+                const bool isv = c >= kPieces;
+                const int rem = isv ? c - kPieces : c;
+                const int j = rem >> 4, col = (rem & 15) * 8;
+                uint32_t sl = s0 + (uint32_t) j;
+                if (!no_wrap && sl >= cap32) sl -= cap32;
+                const size_t off = (size_t) sl * (kKvHeads * kHeadDim) + col;
+                const uint4 u = *reinterpret_cast<const uint4*>((isv ? vc : kc) + off);
+                if (isv) store_vt_8(sm.vt, col, j, u);
+                else *reinterpret_cast<uint4*>(&sm.kg.k[j][col]) = u;
+            }
+            return;
+        }
+        for (int c = tid; c < 2 * kPieces; c += kThreads) {
+            const bool isv = c >= kPieces;
+            const int rem = isv ? c - kPieces : c;
+            const int j = rem >> 4, col = (rem & 15) * 8;
+            const int64_t key = k0 + j;
+            const bool ok = key >= lo && key <= hi;
+            uint4 u = make_uint4(0u, 0u, 0u, 0u);
+            if (ok) {
+                const bool fresh = key >= a.pos0;
+                const int64_t cap = fresh ? a.chunk_cap : a.cap;
+                const int64_t slot = wrap_key(key, cap, fresh ? chunk_pow2 : cap_pow2);
+                const __half* base = static_cast<const __half*>(fresh ? (isv ? a.v_chunk : a.k_chunk) : (isv ? a.v_cache : a.k_cache));
+                u = *reinterpret_cast<const uint4*>(base + ((size_t) slot * kKvHeads + kvh) * kHeadDim + col);
+            }
+            if (isv) store_vt_8(sm.vt, col, j, u);
+            else *reinterpret_cast<uint4*>(&sm.kg.k[j][col]) = u;
+        }
+    } else {
+        constexpr int kRowB = RawKvTile<K>::kRowB;
+        constexpr int kPieces = kKeys * kHeadDim / 16;
+        auto decode_store = [&](const uint8_t* rptr, bool ok, bool isv, int j, int col) {
+            uint4 out0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 out1 = make_uint4(0u, 0u, 0u, 0u);
+            if (ok) {
+                if constexpr (K == KvKind::Nvfp4) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(rptr + col / 2);
+                    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) rptr[kHeadDim / 2 + col / 16], __NV_E4M3);
+                    const unsigned sc_u = __byte_perm(*reinterpret_cast<const unsigned*>(&sh), *reinterpret_cast<const unsigned*>(&sh), 0x1010u);
+                    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
+                    const __half2 sc = *reinterpret_cast<const __half2*>(&sc_u);
+                    auto dec8 = [&](uint32_t codes) {
+                        uint32_t r[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const uint32_t b = (codes >> (8 * e)) & 0xffu;
+                            const uint32_t h14 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
+                                                 ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
+                            const __half2 v = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&h14), k16384), sc);
+                            r[e] = *reinterpret_cast<const uint32_t*>(&v);
+                        }
+                        return make_uint4(r[0], r[1], r[2], r[3]);
+                    };
+                    out0 = dec8(u.x);
+                    out1 = dec8(u.y);
+                } else {
+                    const uint4 u = *reinterpret_cast<const uint4*>(rptr + col);
+                    uint32_t h[8];
+                    if constexpr (K == KvKind::Fp8) {
+                        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            h[2 * i] = e4m3x2_to_h2((uint16_t) (w[i] & 0xFFFFu));
+                            h[2 * i + 1] = e4m3x2_to_h2((uint16_t) (w[i] >> 16));
+                        }
+                    } else {
+                        const __half sc = reinterpret_cast<const __half*>(rptr + kHeadDim)[col / 64];
+                        const uint32_t w[4] = {u.x ^ 0x80808080u, u.y ^ 0x80808080u, u.z ^ 0x80808080u, u.w ^ 0x80808080u};
+                        const __half2 bias = __half2half2(__ushort_as_half(0x6480u)), s2 = __half2half2(sc);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+#pragma unroll
+                            for (int j2 = 0; j2 < 2; ++j2) {
+                                const uint32_t b = __byte_perm(w[i], 0x64646464u, j2 ? 0x7362u : 0x5140u);
+                                const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b), bias), s2);
+                                h[2 * i + j2] = *reinterpret_cast<const uint32_t*>(&v);
+                            }
+                    }
+                    out0 = make_uint4(h[0], h[1], h[2], h[3]);
+                    out1 = make_uint4(h[4], h[5], h[6], h[7]);
+                }
+            }
+            if (isv) {
+                store_vt_8(sm.vt, col, j, out0);
+                store_vt_8(sm.vt, col + 8, j, out1);
+            } else {
+                *reinterpret_cast<uint4*>(&sm.kg.k[j][col]) = out0;
+                *reinterpret_cast<uint4*>(&sm.kg.k[j][col + 8]) = out1;
+            }
+        };
+        if (fast_tile) {
+            const bool fresh = k0 >= a.pos0;
+            const int64_t cap = fresh ? a.chunk_cap : a.cap;
+            const uint32_t cap32 = (uint32_t) cap;
+            const uint32_t s0 = tile_slot0(k0, cap, fresh ? chunk_pow2 : cap_pow2);
+            const uint8_t* kc = static_cast<const uint8_t*>(fresh ? a.k_chunk : a.k_cache) + (size_t) kvh * kRowB;
+            const uint8_t* vc = static_cast<const uint8_t*>(fresh ? a.v_chunk : a.v_cache) + (size_t) kvh * kRowB;
+            const bool no_wrap = (s0 + kKeys <= cap32);
+#pragma unroll 1
+            for (int c = tid; c < 2 * kPieces; c += kThreads) {
+                const bool isv = c >= kPieces;
+                const int rem = isv ? c - kPieces : c;
+                const int j = rem >> 3, col = (rem & 7) * 16;
+                uint32_t sl = s0 + (uint32_t) j;
+                if (!no_wrap && sl >= cap32) sl -= cap32;
+                const uint8_t* rptr = (isv ? vc : kc) + (size_t) sl * (kKvHeads * kRowB);
+                decode_store(rptr, true, isv, j, col);
+            }
+            return;
+        }
+        for (int c = tid; c < 2 * kPieces; c += kThreads) {
+            const bool isv = c >= kPieces;
+            const int rem = isv ? c - kPieces : c;
+            const int j = rem >> 3, col = (rem & 7) * 16;
+            const int64_t key = k0 + j;
+            const bool ok = key >= lo && key <= hi;
+            const uint8_t* rptr = nullptr;
+            if (ok) {
+                const bool fresh = key >= a.pos0;
+                const int64_t cap = fresh ? a.chunk_cap : a.cap;
+                const int64_t slot = wrap_key(key, cap, fresh ? chunk_pow2 : cap_pow2);
+                const uint8_t* base = static_cast<const uint8_t*>(fresh ? (isv ? a.v_chunk : a.k_chunk) : (isv ? a.v_cache : a.k_cache));
+                rptr = base + ((size_t) slot * kKvHeads + kvh) * kRowB;
+            }
+            decode_store(rptr, ok, isv, j, col);
+        }
+    }
+}
+#endif
+
+template <KvKind K>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(kThreads, 2) attn_prompt_kernel(const AttnPromptArgs a, const int rows, float* __restrict__ out) {
+#else
 __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnPromptArgs a, const int rows, float* __restrict__ out) {
+#endif
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem<K>& sm = *reinterpret_cast<Smem<K>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -299,10 +514,278 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const int head = kvh * 3 + w / kWarpsPerHead;
     const int jw = (w % kWarpsPerHead) * 16;
     const int64_t pw = q0 + jw;
-    const int ia = i0 + jw + g, ib = ia + 8;
-    const bool va = ia < rows, vb = ib < rows;
     const int64_t hi = a.pos0 + min(rows, i0 + kPos) - 1;
     const int64_t lo = a.window > 0 ? max((int64_t) 0, q0 - a.window + 1) : 0;
+
+#if defined(__HIPCC__)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
+    (void) g;
+    (void) tq;
+    const int l_r = lane & 15;
+    const int l_h = lane >> 4;
+    const int iq = i0 + jw + l_r;
+    const bool vq = iq < rows;
+    const int64_t pq = pw + l_r;
+    auto row_of = [&](int i) -> int {
+#if defined(BASALT_HIP_GFX11)
+        return l_h + 2 * i;
+#else
+        return l_h * 8 + i;
+#endif
+    };
+#if defined(BASALT_HIP_GFX11)
+    using wmma_f16_t = basalt::gpu::wmma_v16f16;
+#else
+    using wmma_f16_t = basalt::gpu::wmma_v8f16;
+#endif
+    wmma_f16_t q_frag[kHeadDim / 16];
+    {
+        const float* qp = a.q + ((size_t) (vq ? iq : 0) * kHeads + head) * kHeadDim;
+#pragma unroll
+        for (int kk = 0; kk < kHeadDim / 16; ++kk) {
+#if defined(BASALT_HIP_GFX11)
+            uint32_t qu[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float2 x = *reinterpret_cast<const float2*>(qp + 16 * kk + 2 * e);
+                qu[e] = pack_h2(x.x, x.y);
+            }
+            __builtin_memcpy(&q_frag[kk], qu, 32);
+#else
+            uint32_t qu[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 x = *reinterpret_cast<const float2*>(qp + 16 * kk + l_h * 8 + 2 * e);
+                qu[e] = pack_h2(x.x, x.y);
+            }
+            __builtin_memcpy(&q_frag[kk], qu, 16);
+#endif
+        }
+    }
+    wmma_f16_t r_frag;
+    {
+        const float* rp = a.r + ((size_t) (vq ? iq : 0) * kHeads + head) * kRel;
+#if defined(BASALT_HIP_GFX11)
+        uint32_t ru[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float2 x = *reinterpret_cast<const float2*>(rp + 2 * e);
+            ru[e] = pack_h2(x.x, x.y);
+        }
+        __builtin_memcpy(&r_frag, ru, 32);
+#else
+        uint32_t ru[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float2 x = *reinterpret_cast<const float2*>(rp + l_h * 8 + 2 * e);
+            ru[e] = pack_h2(x.x, x.y);
+        }
+        __builtin_memcpy(&r_frag, ru, 16);
+#endif
+    }
+
+    basalt::gpu::wmma_v8f32 o[kHeadDim / 16];
+#pragma unroll
+    for (int dn = 0; dn < kHeadDim / 16; ++dn) o[dn] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m_q = -INFINITY, l_q = 0.f;
+    const float scale2 = a.scale * kLog2e;
+    const bool cap_pow2 = a.cap > 0 && (a.cap & (a.cap - 1)) == 0;
+    const bool chunk_pow2 = a.chunk_cap > 0 && (a.chunk_cap & (a.chunk_cap - 1)) == 0;
+    const int64_t k_first = (lo / kKeys) * kKeys;
+    const auto far = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
+
+    __half (*band)[kBandLd] = sm.band;
+    float (*gx)[kGLd] = sm.kg.gx[w];
+
+    for (int64_t k0 = k_first; k0 <= hi; k0 += kKeys) {
+        load_kv_tile_hip<K>(a, sm, kvh, k0, lo, hi, tid, cap_pow2, chunk_pow2);
+        const bool tile_near = !far(k0);
+        if (tile_near) {
+            for (int idx = tid; idx < kRel * kBand; idx += kThreads) {
+                const int bt = idx / kBand;
+                const int b = idx - bt * kBand;
+                const int64_t d = q0 - k0 - (kKeys - 1) + b;
+                band[b][bt] = __float2half_rn(d >= 0 && d < kExtent ? a.rel_table[(size_t) bt * kExtent + d] : 0.f);
+            }
+        }
+        __syncthreads();
+
+        const int64_t p_first = pw, p_last = pw + 15;
+        const bool active = !(k0 > p_last || (a.window > 0 && k0 + kKeys - 1 <= p_first - a.window));
+        basalt::gpu::wmma_v8f32 s[kKeys / 16];
+        if (active) {
+#pragma unroll
+            for (int kn = 0; kn < kKeys / 16; ++kn) s[kn] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#pragma unroll
+            for (int kk = 0; kk < kHeadDim / 16; ++kk) {
+#pragma unroll
+                for (int kn = 0; kn < kKeys / 16; ++kn) {
+                    wmma_f16_t k_frag;
+#if defined(BASALT_HIP_GFX11)
+                    const uint4* kp = reinterpret_cast<const uint4*>(&sm.kg.k[kn * 16 + l_r][kk * 16]);
+                    const uint4 k0v = kp[0], k1v = kp[1];
+                    const uint32_t ku[8] = {k0v.x, k0v.y, k0v.z, k0v.w, k1v.x, k1v.y, k1v.z, k1v.w};
+                    __builtin_memcpy(&k_frag, ku, 32);
+                    s[kn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(k_frag, q_frag[kk], s[kn]);
+#else
+                    const uint4 kv = *reinterpret_cast<const uint4*>(&sm.kg.k[kn * 16 + l_r][kk * 16 + l_h * 8]);
+                    const uint32_t ku[4] = {kv.x, kv.y, kv.z, kv.w};
+                    __builtin_memcpy(&k_frag, ku, 16);
+                    s[kn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(k_frag, q_frag[kk], s[kn]);
+#endif
+                }
+            }
+        }
+        // On near tiles, kg.gx aliases kg.k: wait for all warps to finish Q*K^T before writing gx.
+        if (tile_near) __syncthreads();
+        if (active) {
+            const bool whole = k0 + kKeys - 1 <= p_first && (a.window <= 0 || k0 > p_last - a.window);
+            if (p_first - (k0 + kKeys - 1) < kExtent) {
+#pragma unroll
+                for (int nt = 0; nt < kGCols / 16; ++nt) {
+                    wmma_f16_t b_frag;
+                    basalt::gpu::wmma_v8f32 ga = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(BASALT_HIP_GFX11)
+                    const uint4* bp = reinterpret_cast<const uint4*>(&band[jw + nt * 16 + l_r][0]);
+                    const uint4 b0v = bp[0], b1v = bp[1];
+                    const uint32_t bu[8] = {b0v.x, b0v.y, b0v.z, b0v.w, b1v.x, b1v.y, b1v.z, b1v.w};
+                    __builtin_memcpy(&b_frag, bu, 32);
+                    ga = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b_frag, r_frag, ga);
+#else
+                    const uint4 bv = *reinterpret_cast<const uint4*>(&band[jw + nt * 16 + l_r][l_h * 8]);
+                    const uint32_t bu[4] = {bv.x, bv.y, bv.z, bv.w};
+                    __builtin_memcpy(&b_frag, bu, 16);
+                    ga = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(b_frag, r_frag, ga);
+#endif
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) gx[l_r][nt * 16 + row_of(i)] = ga[i];
+                }
+                __syncwarp();
+#pragma unroll
+                for (int kn = 0; kn < kKeys / 16; ++kn)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int kk_local = kn * 16 + row_of(i);
+                        s[kn][i] = fmaf(s[kn][i], scale2, gx[l_r][l_r - kk_local + kKeys - 1] * kLog2e);
+                    }
+                __syncwarp();
+            } else {
+#pragma unroll
+                for (int kn = 0; kn < kKeys / 16; ++kn)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) s[kn][i] *= scale2;
+            }
+
+            if (!whole) {
+#pragma unroll
+                for (int kn = 0; kn < kKeys / 16; ++kn)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int64_t key = k0 + kn * 16 + row_of(i);
+                        if (key > pq || (a.window > 0 && key <= pq - a.window)) s[kn][i] = -INFINITY;
+                    }
+            }
+
+            float mx = m_q;
+#pragma unroll
+            for (int kn = 0; kn < kKeys / 16; ++kn)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) mx = fmaxf(mx, s[kn][i]);
+            mx = fmaxf(mx, __shfl_xor(mx, 16, 32));
+
+            float cq, ps = 0.f;
+            if (whole) {
+                cq = exp2f(m_q - mx);
+                m_q = mx;
+#pragma unroll
+                for (int kn = 0; kn < kKeys / 16; ++kn)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        s[kn][i] = exp2f(s[kn][i] - m_q);
+                        ps += s[kn][i];
+                    }
+            } else {
+                cq = mx == -INFINITY ? 1.f : exp2f(m_q - mx);
+                m_q = mx;
+#pragma unroll
+                for (int kn = 0; kn < kKeys / 16; ++kn)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        s[kn][i] = s[kn][i] == -INFINITY ? 0.f : exp2f(s[kn][i] - m_q);
+                        ps += s[kn][i];
+                    }
+            }
+            l_q = l_q * cq + ps;
+#pragma unroll
+            for (int dn = 0; dn < kHeadDim / 16; ++dn)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[dn][i] *= cq;
+
+            wmma_f16_t p_frag[kKeys / 16];
+#pragma unroll
+            for (int kn = 0; kn < kKeys / 16; ++kn) {
+#if defined(BASALT_HIP_GFX11)
+                uint32_t pu[8];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const uint32_t self_h = pack_h2(s[kn][2 * e], s[kn][2 * e + 1]);
+                    const uint32_t peer_h = __shfl_xor(self_h, 16, 32);
+                    const uint32_t ev = l_h ? peer_h : self_h;
+                    const uint32_t od = l_h ? self_h : peer_h;
+                    pu[2 * e] = __byte_perm(ev, od, 0x5410u);
+                    pu[2 * e + 1] = __byte_perm(ev, od, 0x7632u);
+                }
+                __builtin_memcpy(&p_frag[kn], pu, 32);
+#else
+                uint32_t pu[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) pu[e] = pack_h2(s[kn][2 * e], s[kn][2 * e + 1]);
+                __builtin_memcpy(&p_frag[kn], pu, 16);
+#endif
+            }
+
+#pragma unroll
+            for (int dn = 0; dn < kHeadDim / 16; ++dn) {
+                const int dcol = dn * 16 + l_r;
+                const int swz = (dcol >> 1) & 3;
+#pragma unroll
+                for (int kn = 0; kn < kKeys / 16; ++kn) {
+                    wmma_f16_t v_frag;
+#if defined(BASALT_HIP_GFX11)
+                    const uint4 v0 = *reinterpret_cast<const uint4*>(&sm.vt[dcol][((kn * 2) ^ swz) << 3]);
+                    const uint4 v1 = *reinterpret_cast<const uint4*>(&sm.vt[dcol][((kn * 2 + 1) ^ swz) << 3]);
+                    const uint32_t vu[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                    __builtin_memcpy(&v_frag, vu, 32);
+                    o[dn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(v_frag, p_frag[kn], o[dn]);
+#else
+                    const uint4 vv = *reinterpret_cast<const uint4*>(&sm.vt[dcol][((kn * 2 + l_h) ^ swz) << 3]);
+                    const uint32_t vu[4] = {vv.x, vv.y, vv.z, vv.w};
+                    __builtin_memcpy(&v_frag, vu, 16);
+                    o[dn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v_frag, p_frag[kn], o[dn]);
+#endif
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    l_q += __shfl_xor(l_q, 16, 32);
+    const float sq = vq ? a.sink[(size_t) iq * kHeads + head] * kLog2e : 0.f;
+    const float mq = fmaxf(m_q, sq);
+    const float fq = exp2f(m_q - mq);
+    const float inv = fq / (l_q * fq + exp2f(sq - mq));
+    if (vq) {
+        float* op = out + ((size_t) iq * kHeads + head) * kHeadDim;
+#pragma unroll
+        for (int dn = 0; dn < kHeadDim / 16; ++dn)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) op[dn * 16 + row_of(i)] = o[dn][i] * inv;
+    }
+#endif
+#else
+    const int ia = i0 + jw + g, ib = ia + 8;
+    const bool va = ia < rows, vb = ib < rows;
 
     uint32_t qf[kHeadDim / 16][4];
     {
@@ -330,6 +813,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const bool chunk_pow2 = a.chunk_cap > 0 && (a.chunk_cap & (a.chunk_cap - 1)) == 0;
 
     int64_t k_first = (lo / kKeys) * kKeys;
+#if !defined(__HIPCC__)
     if (a.window == 0) {
         const int64_t k_fast_end = min(a.pos0 - kKeys, q0 - kExtent - (kKeys - 1));
         const int n_fast = (k_fast_end >= k_first) ? (int) ((k_fast_end - k_first) / kKeys + 1) : 0;
@@ -338,43 +822,43 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 #pragma unroll
                 for (int s = 0; s < kFarStages - 1; ++s) {
                     load_tile_f16(a, sm.tf[s], kvh, k_first + (int64_t) s * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                    cp_commit_grp();
                 }
             } else {
 #pragma unroll
                 for (int s = 0; s < kFarStages - 1; ++s) {
                     load_raw_tile<K>(a, sm.far_q.raw[s], kvh, k_first + (int64_t) s * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                    cp_commit_grp();
                 }
-                asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+                cp_wait_grp<2>();
                 __syncthreads();
                 unpack_raw_tile<K>(sm.far_q.raw[0], sm.far_q.kt[0], tid);
                 load_raw_tile<K>(a, sm.far_q.raw[3], kvh, k_first + 3 * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                asm volatile("cp.async.commit_group;\n" ::: "memory");
+                cp_commit_grp();
             }
             for (int ti = 0; ti < n_fast; ++ti) {
                 if constexpr (K == KvKind::F16) {
                     const int rem_after = min(kFarStages - 2, (n_fast - 1) - ti);
-                    if (rem_after == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-                    else if (rem_after == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-                    else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                    if (rem_after == 2) cp_wait_grp<2>();
+                    else if (rem_after == 1) cp_wait_grp<1>();
+                    else cp_wait_grp<0>();
                     __syncthreads();
                     if (ti + 3 < n_fast) {
                         load_tile_f16(a, sm.tf[(ti + 3) & 3], kvh, k_first + (int64_t) (ti + 3) * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                        asm volatile("cp.async.commit_group;\n" ::: "memory");
+                        cp_commit_grp();
                     }
                 } else {
                     if (ti + 1 < n_fast) {
                         const int last_issued = min(n_fast - 1, ti + 3);
                         const int rem_after = last_issued - (ti + 1);
-                        if (rem_after == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
-                        else if (rem_after == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-                        else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                        if (rem_after == 2) cp_wait_grp<2>();
+                        else if (rem_after == 1) cp_wait_grp<1>();
+                        else cp_wait_grp<0>();
                     }
                     __syncthreads();
                     if (ti + 4 < n_fast) {
                         load_raw_tile<K>(a, sm.far_q.raw[ti & 3], kvh, k_first + (int64_t) (ti + 4) * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-                        asm volatile("cp.async.commit_group;\n" ::: "memory");
+                        cp_commit_grp();
                     }
                     if (ti + 1 < n_fast) {
                         unpack_raw_tile<K>(sm.far_q.raw[(ti + 1) & 3], sm.far_q.kt[(ti + 1) & 1], tid);
@@ -447,6 +931,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
             k_first += (int64_t) n_fast * kKeys;
         }
     }
+#endif
 
     uint32_t rf[4];
     {
@@ -457,8 +942,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         rf[2] = pack_h2(ra[8], ra[9]);
         rf[3] = pack_h2(rb[8], rb[9]);
     }
+#if !defined(__HIPCC__)
     const int bt = tid / 24, bb = (tid % 24) * 4;
     static_assert(kThreads == kRel * 24 && kBand == 24 * 4, "band tile thread map");
+#endif
     const auto far = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
 
     __half (*band)[kBandLd] = [&]() -> __half (*)[kBandLd] {
@@ -476,7 +963,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
             load_tile_f16(a, sm.near.t0, kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
         else
             load_raw_tile<K>(a, sm.near_q.raw[0], kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        cp_commit_grp();
     }
     for (int64_t k0 = k_first; k0 <= hi; k0 += kKeys) {
         const bool has_next = k0 + kKeys <= hi;
@@ -485,9 +972,17 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 load_tile_f16(a, cur ? sm.near.t0 : sm.near.t1, kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
             else
                 load_raw_tile<K>(a, sm.near_q.raw[cur ^ 1], kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
-            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            cp_commit_grp();
         }
         if (!far(k0)) {
+#if defined(__HIPCC__)
+            for (int idx = tid; idx < kRel * kBand; idx += kThreads) {
+                const int bt = idx / kBand;
+                const int b = idx - bt * kBand;
+                const int64_t d = q0 - k0 - (kKeys - 1) + b;
+                band[b][bt] = __float2half_rn(d >= 0 && d < kExtent ? a.rel_table[(size_t) bt * kExtent + d] : 0.f);
+            }
+#else
             const int64_t d0 = q0 - k0 - (kKeys - 1) + bb;
             const float* row = a.rel_table + (size_t) bt * kExtent;
 #pragma unroll
@@ -495,9 +990,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 const int64_t d = d0 + u;
                 band[bb + u][bt] = __float2half_rn(d >= 0 && d < kExtent ? row[d] : 0.f);
             }
+#endif
         }
-        if (has_next) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        if (has_next) cp_wait_grp<1>();
+        else cp_wait_grp<0>();
         __syncthreads();
         if constexpr (K != KvKind::F16) {
             unpack_raw_tile<K>(sm.near_q.raw[cur], sm.near_q.kt, tid);
@@ -647,6 +1143,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         if (va) *reinterpret_cast<float2*>(out + ((size_t) ia * kHeads + head) * kHeadDim + col) = make_float2(o[n][0] * inv_a, o[n][1] * inv_a);
         if (vb) *reinterpret_cast<float2*>(out + ((size_t) ib * kHeads + head) * kHeadDim + col) = make_float2(o[n][2] * inv_b, o[n][3] * inv_b);
     }
+#endif
 }
 
 }  // namespace

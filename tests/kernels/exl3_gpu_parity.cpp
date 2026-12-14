@@ -20,7 +20,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "exl3_reference.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
 #include <cmath>

@@ -6,7 +6,10 @@
 // 16h + j, 16h + 4 + j, 16h + 8 + j, 16h + 12 + j from its low bits up).
 #pragma once
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
+#endif
 #include <cstdint>
 
 namespace basalt::kernels::q80p {

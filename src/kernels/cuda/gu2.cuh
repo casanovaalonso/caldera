@@ -32,9 +32,18 @@ __device__ __forceinline__ void int2_at(const uint8_t* p, uint32_t& v0, uint32_t
 
 // each byte's top bit over the whole byte (__byte_perm takes 3-bit selectors only)
 __device__ __forceinline__ uint32_t prmt_sign(uint32_t x) {
+#if defined(__HIPCC__)
+    uint32_t r = 0;
+    if (x & 0x00000080u) r |= 0x000000FFu;
+    if (x & 0x00008000u) r |= 0x0000FF00u;
+    if (x & 0x00800000u) r |= 0x00FF0000u;
+    if (x & 0x80000000u) r |= 0xFF000000u;
+    return r;
+#else
     uint32_t r;
     asm("prmt.b32 %0, %1, 0, 0xba98;" : "=r"(r) : "r"(x));
     return r;
+#endif
 }
 // sign byte s (bit j: value j negative): byte j of m0 all ones for bits 0..3, of m1 for bits 4..7
 __device__ __forceinline__ void masks(uint32_t s, uint32_t& m0, uint32_t& m1) {
@@ -429,7 +438,7 @@ template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG !=
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
-__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+__global__ void __launch_bounds__(256, (kGu2MinBlocks<TG, KC>))
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups,
@@ -441,7 +450,7 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
     pdl_launch_dependents();   // the down kernel may start (it waits for this grid; a no-op on a build below sm_90)
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    alignas(16) __shared__ uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
     const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, threadIdx.x);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU2_ROWS + 2 * warp;          // rows row, row + 1: both gate or both up
@@ -469,7 +478,11 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
 
 __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
+#if defined(__HIPCC__)
+    (void) p; (void) bytes; (void) tid;
+#else
     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
 }
 
 // swiglu_q8_1_entries_kernel's body after the wait
@@ -491,6 +504,9 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
 
 template<typename... KArgs, typename... Args>
 void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
+#if defined(BASALT_BACKEND_HIP)
+    kernel<<<grid, dim3(256), smem, s>>>(args...);
+#else
     cudaLaunchAttribute at[1];
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
@@ -502,6 +518,7 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     cfg.attrs = at;
     cfg.numAttrs = 1;
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
+#endif
 }
 
 template<typename... KArgs, typename... Args>

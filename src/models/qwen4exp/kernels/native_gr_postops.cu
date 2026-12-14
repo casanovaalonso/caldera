@@ -23,7 +23,7 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <limits>

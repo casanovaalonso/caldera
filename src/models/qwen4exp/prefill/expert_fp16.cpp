@@ -22,6 +22,8 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::resident_blob(size_t j) {
 bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* blob_dev, int slot) {
     const int32_t e = order[j];
     const int q = (int) (j % DQ);
+    if (m.dq_of[q] == -(int) j - 2) return true;   // already computed by a grouped batch
+    int grouped_run = 0;
     if (m.dq_of[q] != (int) j) {
         // The ring buffer holds another expert: dequantize this one, and the resident experts after it whose ring
         // buffers are free, in one launch per matrix kind.  One expert's gate and up are 200 tiles, about one per SM,
@@ -69,6 +71,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 }
                 if (slot >= 0) { cudaEventRecord(m.used[slot], m.dq_s); m.used_of[slot] = slot; }
                 slot = -1;   // the blob is released by the dequantizer's stream, above
+                grouped_run = run;
             } else {
                 // NVFP4: the tail's FP32 scales {s_gate, s_up, s_down} go into the fp16 weights
                 const float* tail = f.tail ? (const float*) (blob_dev + f.bytes - f.tail) : nullptr;
@@ -81,6 +84,33 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
             blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
         }
         m.dq_of[q] = (int) j;
+    }
+    if (grouped_run > 1) {
+        const int q_last = (int) ((j + (size_t) (grouped_run - 1)) % DQ);
+        cudaStreamWaitEvent(m.cs, m.dq_done[q_last], 0);
+        Gemm::F16GroupItem gu_items[DQB], dn_items[DQB];
+        for (int i = 0; i < grouped_run; ++i) {
+            const int32_t ei = order[j + (size_t) i];
+            const int qi = (int) ((j + (size_t) i) % DQ);
+            const int64_t o0 = m.off[(size_t) ei], ne = m.cnt[(size_t) ei];
+            gu_items[i] = {m.Xs + o0 * N, m.dq_gu[qi], m.GU + o0 * 2 * FF, ne};
+            dn_items[i] = {m.Hh + o0 * FF, m.dq_d[qi], m.Dm + o0 * N, ne};
+        }
+        m.gemm.f16_grouped(gu_items, grouped_run, 2 * FF, N);
+        SwigluGroupItem sg_items[DQB];
+        for (int i = 0; i < grouped_run; ++i) {
+            const int32_t ei = order[j + (size_t) i];
+            const int64_t o0 = m.off[(size_t) ei], ne = m.cnt[(size_t) ei];
+            sg_items[i] = {m.GU + o0 * 2 * FF, m.Hh + o0 * FF, ne};
+        }
+        swiglu_interleaved_grouped(sg_items, grouped_run, m.cs);
+        m.gemm.f16_grouped(dn_items, grouped_run, N, FF);
+        for (int i = 0; i < grouped_run; ++i) {
+            const int qi = (int) ((j + (size_t) i) % DQ);
+            cudaEventRecord(m.dq_free[qi], m.cs);
+            m.dq_of[qi] = -(int) (j + (size_t) i) - 2;
+        }
+        return true;
     }
     if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made

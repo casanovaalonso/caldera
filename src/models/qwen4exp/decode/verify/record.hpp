@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include <string>
@@ -31,7 +32,10 @@ struct Verifier::WindowRecorder {
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t l, int i) const {
-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
+        if (v_.prof_on_) {
+            kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
+            if (v_.m_flag_ != nullptr && !v_.batch_rec_) kernels::signal_flag(v_.m_flag_ + 15, (uint32_t) ((l << 8) | i), cs);
+        }
     }
     bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
 

@@ -3,7 +3,7 @@
 // values a thread multiplies sits in one word beside the NVFP4 code byte holding the same two positions.
 #pragma once
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define BASALT_XH_HD __host__ __device__
 #else
 #define BASALT_XH_HD

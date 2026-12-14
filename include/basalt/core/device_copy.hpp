@@ -3,7 +3,7 @@
 // Header-only, so the vision libraries and the test programs that do not link `core` use it too.
 #pragma once
 
-#include <cuda_runtime_api.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include "basalt/log.hpp"
 

@@ -41,7 +41,7 @@
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "smem_opt_in.cuh"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <atomic>
 #include <cmath>

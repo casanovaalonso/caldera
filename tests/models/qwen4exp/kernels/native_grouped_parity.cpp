@@ -22,7 +22,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
 #include <cmath>

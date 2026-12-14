@@ -81,7 +81,6 @@ private:
     void *mxx_ = nullptr, *mxh_ = nullptr;                                    // MXFP8 activation planes: tokens, H
     uint16_t* h16_ = nullptr;                                                 // H as fp16 [C k][n_ff_exp rounded up to 128]
     int32_t* mx_blk_ = nullptr;
-    float* h_ = nullptr;                                                      // the experts' H [C k][n_ff_exp]
     float* ex_ = nullptr;                                                     // the experts' outputs [C k][E]
     void *k16_ = nullptr, *v16_ = nullptr;   // a full layer's keys (and an E4M3 cache's values) as fp16, [context][n_kv][hd]
     unsigned long long* tabs_ = nullptr;    // [layer][n_expert] each expert's blob for the products: its card slot or its staging

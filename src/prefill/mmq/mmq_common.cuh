@@ -8,9 +8,14 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/log.hpp"
 
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#elif !defined(BASALT_BACKEND_HIP)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cassert>
@@ -53,6 +58,9 @@ int ggml_cuda_get_device();
 // Loads kernel `symbol` into the current context now (the driver's cuFuncLoad).
 void ggml_cuda_func_load(const void * symbol);
 
+#if defined(BASALT_BACKEND_HIP)
+#define CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes) do { (void)(kernel); (void)(nbytes); } while (0)
+#else
 #define CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes)                                                       \
     do {                                                                                                   \
         static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = { false };                         \
@@ -62,6 +70,7 @@ void ggml_cuda_func_load(const void * symbol);
             shared_memory_limit_raised[id] = true;                                                         \
         }                                                                                                  \
     } while (0)
+#endif
 
 static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
     return 32;
@@ -72,21 +81,22 @@ static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
     return 16;
 }
 
+#include "basalt/kernels/dp4a.hpp"
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
-    return __dp4a(a, b, c);
+    return DP4A(a, b, c);
 }
 
 // Programmatic dependent launch: a kernel waits for its predecessor, or signals that the next may start.
 // Below sm_90 (an Ada peer tier) the intrinsics lower to griddepcontrol, which does not exist there: both
 // become no-ops and the host side launches these kernels the plain way.
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#if !defined(BASALT_BACKEND_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
 }
 
 static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#if !defined(BASALT_BACKEND_HIP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }

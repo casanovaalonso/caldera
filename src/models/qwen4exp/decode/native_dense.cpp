@@ -7,7 +7,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/memory.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <algorithm>
 #include <climits>
 #include <cstdlib>

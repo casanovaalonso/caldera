@@ -7,7 +7,7 @@
 // page-locked memory at each step as without the hold.
 #pragma once
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>

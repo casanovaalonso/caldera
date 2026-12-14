@@ -2,8 +2,11 @@
 // normalized 256-point Hadamard transform the keys are turned by.  Device inlines only.
 #pragma once
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#endif
 
 #include <cstdint>
 

@@ -12,7 +12,7 @@
 // then the whole story.
 #include "basalt/kernels/row_norm.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -1,7 +1,7 @@
 // src/vision/encoder_region.cpp - see basalt/vision/encoder_region.hpp.
 #include "basalt/vision/encoder_region.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 namespace basalt::vision {
 

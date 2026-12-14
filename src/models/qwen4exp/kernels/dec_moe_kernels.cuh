@@ -1,3 +1,4 @@
+#include "basalt/kernels/doorbell.cuh"
 // src/models/qwen4exp/kernels/dec_moe_kernels.cuh - the decode MoE tail's route, stage, wait and test kernels (one TU: dec_moe.cu), on dec_moe.cuh's device code.
 #pragma once
 
@@ -150,7 +151,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         }
     }
     if (!pub) return;
-    __threadfence_system();
+    if (blockIdx.x == 0 || s_ncpu > 0 || npeers > 0 || a.rows) __threadfence_system();
     __syncthreads();
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;
@@ -178,8 +179,8 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
         dm_stat_record(stats, plan, layer);
         return;
     }
-    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (*peer_done < ring) spin_pause();
-    if (plan->counts[3] > 0) while (*host_flag < ring) spin_pause();
+    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (basalt::kernels::doorbell_load_acquire((const uint32_t*) peer_done) < ring) spin_pause();
+    if (plan->counts[3] > 0) while (basalt::kernels::doorbell_load_acquire((const uint32_t*) host_flag) < ring) spin_pause();
     __threadfence_system();
     pdl_wait();   // started during the down kernel: its rows are complete once this returns
 }
@@ -190,7 +191,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_test_kernel(NativeExpertLayout 
                                                               const int32_t* dst, const block_q8_1* xq, float* gate,
                                                               float* up, float* out, unsigned int* sync, bool gu2) {
     __shared__ DmShared sm;
-    if (threadIdx.x == 0) sm.ng = n_groups;
+    if (threadIdx.x == 0) { sm.ng = n_groups; sm.stop = 0; }
     for (int i = threadIdx.x; i <= n_groups; i += kDmThreads) {
         sm.start[i] = start[i];
         if (i < n_groups) sm.gptr[i] = grp_ptr[i];

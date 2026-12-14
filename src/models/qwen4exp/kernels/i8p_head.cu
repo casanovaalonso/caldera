@@ -11,7 +11,7 @@
 #include "smem_opt_in.cuh"
 #include "basalt/log.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -48,9 +48,31 @@ __device__ __forceinline__ void load_row(const uint8_t* __restrict__ row, int la
         const uint2* t = reinterpret_cast<const uint2*>(row + i8p::top_at(blk));
         const uint2* l = reinterpret_cast<const uint2*>(row + i8p::low_at(blk));
         if constexpr (Stream) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+            const v4u32 nv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(n));
+            b[i].nib = make_uint4(nv[0], nv[1], nv[2], nv[3]);
+            const uint64_t tv = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(t));
+            b[i].top = make_uint2(uint32_t(tv), uint32_t(tv >> 32));
+            if constexpr (Low) {
+                const uint64_t lv = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(l));
+                b[i].low = make_uint2(uint32_t(lv), uint32_t(lv >> 32));
+            }
+#elif defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+            const uint32_t* n32 = reinterpret_cast<const uint32_t*>(n);
+            b[i].nib = make_uint4(__builtin_nontemporal_load(n32 + 0), __builtin_nontemporal_load(n32 + 1),
+                                  __builtin_nontemporal_load(n32 + 2), __builtin_nontemporal_load(n32 + 3));
+            const uint32_t* t32 = reinterpret_cast<const uint32_t*>(t);
+            b[i].top = make_uint2(__builtin_nontemporal_load(t32 + 0), __builtin_nontemporal_load(t32 + 1));
+            if constexpr (Low) {
+                const uint32_t* l32 = reinterpret_cast<const uint32_t*>(l);
+                b[i].low = make_uint2(__builtin_nontemporal_load(l32 + 0), __builtin_nontemporal_load(l32 + 1));
+            }
+#else
             b[i].nib = __ldcs(n);
             b[i].top = __ldcs(t);
             if constexpr (Low) b[i].low = __ldcs(l);
+#endif
         } else {
             b[i].nib = __ldg(n);
             b[i].top = __ldg(t);

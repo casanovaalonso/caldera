@@ -1,4 +1,10 @@
 # DeepSeek-V4.1 attention, compute side: the query path, sparse MQA with the sink, the grouped output.
+basalt_mark_hip_sources(
+  src/models/deepseek41/kernels/attn_mqa.cu
+  src/models/deepseek41/kernels/q_path.cu
+  src/models/deepseek41/kernels/attn_out.cu
+  src/models/deepseek41/kernels/attn_out_grouped.cu
+  src/models/deepseek41/kernels/prefill_attn.cu)
 add_library(deepseek41_attn STATIC
   src/models/deepseek41/kernels/attn_mqa.cu
   src/models/deepseek41/kernels/q_path.cu

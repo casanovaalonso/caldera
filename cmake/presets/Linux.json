@@ -1,0 +1,29 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "hip-linux-debug",
+      "displayName": "HIP Debug (Linux, Ninja)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-hip-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BASALT_BACKEND": "HIP",
+        "BASALT_MODELS": "all",
+        "BASALT_HIP_ARCHES": "gfx1201;gfx1100;gfx1101",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1201;gfx1100;gfx1101"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "hip-linux-debug",
+      "configurePreset": "hip-linux-debug"
+    }
+  ]
+}

@@ -29,7 +29,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/platform/compiler.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
 #include <cctype>

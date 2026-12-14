@@ -8,8 +8,12 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
+#include "basalt/gpu/runtime.hpp"
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#elif !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <atomic>
 #include <cstdlib>
@@ -284,8 +288,12 @@ struct ActRef {
 };
 
 __device__ __forceinline__ int frag_pos(int i) {   // the stored position of input i of a block
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX11)
+    return i;
+#else
     const int r = i & 15, t = (r & 7) >> 1, j = (r & 1) + ((r >> 3) << 1);
     return (i & ~15) + 4 * t + j;
+#endif
 }
 
 // Over a block of 128 threads: thread i's value v of block `blk` of row `row` (n values a row) into the split form.
@@ -489,9 +497,13 @@ struct RowsArgs {
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIPCC__)
+    basalt::gpu::mma_m16n8k16_f32_f16(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
@@ -536,7 +548,174 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     constexpr int W = tile_words<K2, N>();
     using LW = LaneWin<K2, N>;
     const LW lw(lane);
-    const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
+    const int nb = n_in / kHad;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int tok = NARROW ? (l_r & 3) : (l_r & 7);
+    const bool is_lo = NARROW ? ((l_r & 4) != 0) : (l_r >= 8);
+    const size_t xrow = (row0 + min(tok, nc - 1)) * (size_t) n_in;
+    const uint4* __restrict__ xp = (const uint4*) ((is_lo ? x.lo : x.hi) + xrow) + l_h;
+    const float* __restrict__ inv = x.inv + (row0 + min(tok, nc - 1)) * (size_t) nb;
+    basalt::gpu::wmma_v8f32 r_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * tile_stride<K2, N>();
+        const float s = __ldg(inv + b);
+        basalt::gpu::wmma_v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if constexpr (N > 0) {
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * tile_stride<K2, N>();
+                uint32_t w[4][LW::NW];
+                uint4 xv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + i * tile_stride<K2, N>() + lw.idx[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t st[8], a[4];
+                    lw.states(w[i], st);
+                    tile_frag<K2, N>(st, a);
+                    basalt::gpu::wmma_v8f16 va = basalt::gpu::wmma_pack_a_m16k16_f16(a[0], a[1], a[2], a[3]);
+                    basalt::gpu::wmma_v8f16 vb;
+                    __builtin_memcpy(&vb, &xv[i], 16);
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+                }
+            }
+        } else {
+            uint32_t w[8][LW::NW];
+            uint4 xv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(tb + i * tile_stride<K2, N>() + lw.idx[j]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) xv[i] = __ldg(xp + 16 * b + 2 * i);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint32_t st[8], a[4];
+                lw.states(w[i], st);
+                tile_frag<K2, N>(st, a);
+                basalt::gpu::wmma_v8f16 va = basalt::gpu::wmma_pack_a_m16k16_f16(a[0], a[1], a[2], a[3]);
+                basalt::gpu::wmma_v8f16 vb;
+                __builtin_memcpy(&vb, &xv[i], 16);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) r_acc[r] = fmaf(acc[r], s, r_acc[r]);
+    }
+    const int xor_mask = NARROW ? 4 : 8;
+    const int row_base = l_h * 8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float v = r_acc[r] + __shfl_xor(r_acc[r], xor_mask, 32);
+        if (l_r < nc) part[l_r][row_base + r] = v;
+    }
+#elif defined(BASALT_HIP_GFX11)
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int tok = NARROW ? (l_r & 3) : (l_r & 7);
+    const bool is_lo = NARROW ? ((l_r & 4) != 0) : (l_r >= 8);
+    const size_t xrow = (row0 + min(tok, nc - 1)) * (size_t) n_in;
+    const uint4* __restrict__ xp = (const uint4*) ((is_lo ? x.lo : x.hi) + xrow);
+    const float* __restrict__ inv = x.inv + (row0 + min(tok, nc - 1)) * (size_t) nb;
+    uint32_t (* const sa)[8] = reinterpret_cast<uint32_t (*)[8]>(part);
+    const int w_r = lane >> 2;
+    const int w_c0 = (lane & 3) ^ (w_r & 4);
+    const int w_c1 = w_c0 ^ 4;
+    const int r_c0 = (l_r & 4);
+    const int r_c1 = r_c0 ^ 4;
+    basalt::gpu::wmma_v8f32 r_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * tile_stride<K2, N>();
+        const float s = __ldg(inv + b);
+        basalt::gpu::wmma_v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if constexpr (N > 0) {
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * tile_stride<K2, N>();
+                uint32_t w[4][LW::NW];
+                uint4 xv0[4], xv1[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + i * tile_stride<K2, N>() + lw.idx[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    xv0[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+                    xv1[i] = __ldg(xp + 16 * b + 8 * half + 2 * i + 1);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t st[8], a[4];
+                    lw.states(w[i], st);
+                    tile_frag<K2, N>(st, a);
+                    sa[w_r][w_c0] = a[0];
+                    sa[w_r + 8][w_c0] = a[1];
+                    sa[w_r][w_c1] = a[2];
+                    sa[w_r + 8][w_c1] = a[3];
+                    __builtin_amdgcn_wave_barrier();
+                    uint4 va_pair[2] = {
+                        *reinterpret_cast<const uint4*>(&sa[l_r][r_c0]),
+                        *reinterpret_cast<const uint4*>(&sa[l_r][r_c1])
+                    };
+                    basalt::gpu::wmma_v16f16 va;
+                    __builtin_memcpy(&va, va_pair, 32);
+                    uint4 xv_pair[2] = {xv0[i], xv1[i]};
+                    basalt::gpu::wmma_v16f16 vb;
+                    __builtin_memcpy(&vb, xv_pair, 32);
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
+                }
+            }
+        } else {
+            uint32_t w[8][LW::NW];
+            uint4 xv0[8], xv1[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(tb + i * tile_stride<K2, N>() + lw.idx[j]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                xv0[i] = __ldg(xp + 16 * b + 2 * i);
+                xv1[i] = __ldg(xp + 16 * b + 2 * i + 1);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint32_t st[8], a[4];
+                lw.states(w[i], st);
+                tile_frag<K2, N>(st, a);
+                sa[w_r][w_c0] = a[0];
+                sa[w_r + 8][w_c0] = a[1];
+                sa[w_r][w_c1] = a[2];
+                sa[w_r + 8][w_c1] = a[3];
+                __builtin_amdgcn_wave_barrier();
+                uint4 va_pair[2] = {
+                    *reinterpret_cast<const uint4*>(&sa[l_r][r_c0]),
+                    *reinterpret_cast<const uint4*>(&sa[l_r][r_c1])
+                };
+                basalt::gpu::wmma_v16f16 va;
+                __builtin_memcpy(&va, va_pair, 32);
+                uint4 xv_pair[2] = {xv0[i], xv1[i]};
+                basalt::gpu::wmma_v16f16 vb;
+                __builtin_memcpy(&vb, xv_pair, 32);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) r_acc[r] = fmaf(acc[r], s, r_acc[r]);
+    }
+    const int xor_mask = NARROW ? 4 : 8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float v = r_acc[r] + __shfl_xor(r_acc[r], xor_mask, 32);
+        if (l_r < nc) part[l_r][2 * r + l_h] = v;
+    }
+#else
+    const int gid = lane >> 2, tig = lane & 3;
     // the entry of B column gid, and of C columns 2 tig, 2 tig + 1
     const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
     const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
@@ -608,6 +787,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     if (NARROW && tig >= 2) return;
     if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
     if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+#endif
 }
 
 // Up to 8 entries of one expert on one band: each of the block's NWARP warps takes a run of the band's 128-input
@@ -655,8 +835,12 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : a.mat_off;
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + m * a.mat_stride) +
                          band_words<K2, N>(band, kt_n) * sizeof(uint32_t);
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
         for (int o = 128 * threadIdx.x; o < kt_n * tile_stride<K2, N>() * 4; o += 128 * blockDim.x)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+#else
+        (void) t0;
+#endif
     }
     pdl_wait();
     for (int bi = by; bi < ng; bi += gridDim.y) {
@@ -673,7 +857,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
 
 template<int K2, int N, int NWARP>
 __global__ void __launch_bounds__(32 * NWARP) exl3_rows_kernel(RowsArgs a) {
-    __shared__ float part[NWARP][8][16];
+    alignas(16) __shared__ float part[NWARP][8][16];
     exl3_rows_stage<K2, N, NWARP>(a, blockIdx.x, blockIdx.y, part);
 }
 
@@ -768,7 +952,145 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                                                    size_t row0, int nc, int n_in, float (*part)[16], int lane) {
     using LW = PairLaneWin<KIND>;
     const LW lw(lane, n);
-    const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
+    const int nb = n_in / kHad;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int tok = NARROW ? (l_r & 3) : (l_r & 7);
+    const bool is_lo = NARROW ? ((l_r & 4) != 0) : (l_r >= 8);
+    const size_t xrow = (row0 + min(tok, nc - 1)) * (size_t) n_in;
+    const uint4* __restrict__ xp = (const uint4*) ((is_lo ? x.lo : x.hi) + xrow) + l_h;
+    const float* __restrict__ inv = x.inv + (row0 + min(tok, nc - 1)) * (size_t) nb;
+    // Reuse this warp's 512-byte part[8][16] slice as 16x8 uint32 LDS transpose scratch (zero extra LDS).
+    uint32_t (* const sa)[8] = reinterpret_cast<uint32_t (*)[8]>(part);
+    const int w_r = lane >> 2;
+    const int w_c0 = (lane & 3) ^ (w_r & 4);
+    const int w_c1 = w_c0 ^ 4;
+    const int r_c = (l_r & 4) ^ (l_h << 2);
+    basalt::gpu::wmma_v8f32 r_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * (size_t) n;
+        basalt::gpu::wmma_v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
+            uint32_t w[4][LW::NW];
+            uint4 xv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j)
+                    w[i][j] = __builtin_nontemporal_load(th + (size_t) i * (size_t) n + lw.idx[j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t a[4];
+                lw.frag(w[i], mult, mask0, mask1, a);
+                sa[w_r][w_c0] = a[0];
+                sa[w_r + 8][w_c0] = a[1];
+                sa[w_r][w_c1] = a[2];
+                sa[w_r + 8][w_c1] = a[3];
+                __builtin_amdgcn_wave_barrier();
+                const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[l_r][r_c]);
+                basalt::gpu::wmma_v8f16 va;
+                __builtin_memcpy(&va, &va_u4, 16);
+                basalt::gpu::wmma_v8f16 vb;
+                __builtin_memcpy(&vb, &xv[i], 16);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+            }
+        }
+        const float s = __ldg(inv + b);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) r_acc[r] = fmaf(acc[r], s, r_acc[r]);
+    }
+    const int xor_mask = NARROW ? 4 : 8;
+    const int row_base = l_h * 8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float v = r_acc[r] + __shfl_xor(r_acc[r], xor_mask, 32);
+        if (l_r < nc) part[l_r][row_base + r] = v;
+    }
+#elif defined(BASALT_HIP_GFX11)
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int tok = NARROW ? (l_r & 3) : (l_r & 7);
+    const bool is_lo = NARROW ? ((l_r & 4) != 0) : (l_r >= 8);
+    const size_t xrow = (row0 + min(tok, nc - 1)) * (size_t) n_in;
+    const uint4* __restrict__ xp = (const uint4*) ((is_lo ? x.lo : x.hi) + xrow);
+    const float* __restrict__ inv = x.inv + (row0 + min(tok, nc - 1)) * (size_t) nb;
+    // Reuse this warp's 1024-byte part[16][16] slice as double-buffered 2x16x8 uint32 LDS transpose scratch.
+    uint32_t (* const sa)[16][8] = reinterpret_cast<uint32_t (*)[16][8]>(part);
+    const int w_r = lane >> 2;
+    const int w_c0 = (lane & 3) ^ ((w_r & 4));
+    const int w_c1 = w_c0 ^ 4;
+    const int r_c0 = (l_r & 4);
+    const int r_c1 = r_c0 ^ 4;
+    basalt::gpu::wmma_v8f32 r_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * (size_t) n;
+        basalt::gpu::wmma_v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
+            uint32_t w[4][LW::NW];
+            uint4 xv0[4], xv1[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j)
+                    w[i][j] = __builtin_nontemporal_load(th + (size_t) i * (size_t) n + lw.idx[j]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv0[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+                xv1[i] = __ldg(xp + 16 * b + 8 * half + 2 * i + 1);
+            }
+            {
+                uint32_t a0[4];
+                lw.frag(w[0], mult, mask0, mask1, a0);
+                sa[0][w_r][w_c0] = a0[0];
+                sa[0][w_r + 8][w_c0] = a0[1];
+                sa[0][w_r][w_c1] = a0[2];
+                sa[0][w_r + 8][w_c1] = a0[3];
+                __builtin_amdgcn_wave_barrier();
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int cur = i & 1;
+                uint4 va_pair[2] = {
+                    *reinterpret_cast<const uint4*>(&sa[cur][l_r][r_c0]),
+                    *reinterpret_cast<const uint4*>(&sa[cur][l_r][r_c1])
+                };
+                if (i < 3) {
+                    const int nxt = cur ^ 1;
+                    uint32_t an[4];
+                    lw.frag(w[i + 1], mult, mask0, mask1, an);
+                    sa[nxt][w_r][w_c0] = an[0];
+                    sa[nxt][w_r + 8][w_c0] = an[1];
+                    sa[nxt][w_r][w_c1] = an[2];
+                    sa[nxt][w_r + 8][w_c1] = an[3];
+                }
+                basalt::gpu::wmma_v16f16 va;
+                __builtin_memcpy(&va, va_pair, 32);
+                uint4 xv_pair[2] = {xv0[i], xv1[i]};
+                basalt::gpu::wmma_v16f16 vb;
+                __builtin_memcpy(&vb, xv_pair, 32);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, acc);
+                if (i < 3) __builtin_amdgcn_wave_barrier();
+            }
+        }
+        const float s = __ldg(inv + b);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) r_acc[r] = fmaf(acc[r], s, r_acc[r]);
+    }
+    const int xor_mask = NARROW ? 4 : 8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float v = r_acc[r] + __shfl_xor(r_acc[r], xor_mask, 32);
+        if (l_r < nc) part[l_r][2 * r + l_h] = v;
+    }
+#else
+    const int gid = lane >> 2, tig = lane & 3;
     const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
     const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
     const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
@@ -816,13 +1138,20 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     if (NARROW && tig >= 2) return;
     if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
     if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+#endif
 }
+
+#if defined(BASALT_HIP_GFX11)
+constexpr int kPairPartRows = 16;
+#else
+constexpr int kPairPartRows = 8;
+#endif
 
 template<int KIND, int NWARP>
 __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict__ tiles, int n, uint32_t mult,
                                                       uint32_t mask0, uint32_t mask1, const ActRef& x, size_t row0,
                                                       int nc, int n_in, float* __restrict__ out, int n_out, int band,
-                                                      float (*part)[8][16], bool more) {
+                                                      float (*part)[kPairPartRows][16], bool more) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = n_in / kHad;
     if (nc <= 4)
         band_rows_pair_dyn<KIND, true>(tiles, n, mult, mask0, mask1, warp * nb / NWARP, (warp + 1) * nb / NWARP, x,
@@ -843,7 +1172,7 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
 
 template<int NWARP>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_kernel(PairV8Args a) {
-    __shared__ float part[NWARP][8][16];
+    alignas(16) __shared__ float part[NWARP][kPairPartRows][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
@@ -857,8 +1186,12 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         const size_t moff = a.grp_mat_off ? (size_t) a.grp_mat_off[g0] : (size_t) 0;
         const char* t0 = (const char*) (a.grp_ptr[g0] + moff + (size_t) m * bk0.up_off) +
                          ((size_t) (band >> 1) * (size_t) kt_n * (size_t) bk0.n) * sizeof(uint32_t);
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
         for (int o = 128 * threadIdx.x; o < kt_n * bk0.n * 4; o += 128 * blockDim.x)
             asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+#else
+        (void) t0;
+#endif
     }
     pdl_wait();
     for (int gi = (int) blockIdx.y; gi < a.total_groups; gi += (int) gridDim.y) {
@@ -901,9 +1234,15 @@ struct PairV8DevArgs {
 };
 
 template<int NWARP>
+#if defined(BASALT_HIP_GFX11)
+__global__ void __launch_bounds__(32 * NWARP) exl3_pair_rows_v8_dev_kernel(
+#elif defined(__HIPCC__)
+__global__ void __launch_bounds__(32 * NWARP, 4) exl3_pair_rows_v8_dev_kernel(
+#else
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
+#endif
     PairV8DevArgs a) {
-    __shared__ float part[NWARP][8][16];
+    alignas(16) __shared__ float part[NWARP][kPairPartRows][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
@@ -923,8 +1262,12 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
                     const size_t moff0 = a.is_down ? (size_t) d0.down_off : (size_t) m * (size_t) d0.up_off;
                     const char* t0 = (const char*) (a.grp_ptr[blockIdx.y] + moff0) +
                                      ((size_t) (band >> 1) * (size_t) kt_n * (size_t) n0) * sizeof(uint32_t);
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
                     for (int o = 128 * threadIdx.x; o < kt_n * n0 * 4; o += 128 * blockDim.x)
                         asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+#else
+                    (void) t0;
+#endif
                 }
             }
         }
@@ -964,7 +1307,11 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
 // banks.  Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
 // inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
 // with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
+#if defined(__HIPCC__)
+constexpr int kDqRow = kHad;          // 128 * 128 * 4 = 65536 B (exact RDNA 64 KiB LDS limit)
+#else
 constexpr int kDqRow = kHad + 1;
+#endif
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
 constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
@@ -1002,6 +1349,16 @@ __device__ __forceinline__ void dq_bfly(float* v, int step = 1) {
             }
 }
 
+__device__ __forceinline__ int dq_sm_idx(int r, int c) {
+#if defined(__HIPCC__)
+    const int r5 = r & 31;
+    const int rot3 = ((r5 << 3) | (r5 >> 2)) & 31;
+    return r * kDqRow + (c ^ rot3);
+#else
+    return r * kDqRow + c;
+#endif
+}
+
 template<int K2, int N>
 __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     const uint32_t* __restrict__ w = M.w;
@@ -1020,7 +1377,8 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             const uint32_t* tp = w + band_words<K2, N>(8 * nb + n8, kt_n) + (size_t) (8 * kb + kt) * tile_stride<K2, N>();
             uint32_t st[8];
             states8<K2, N>(tp, lane, st);
-            float* o = sm + (16 * n8 + (lane >> 2)) * kDqRow + 16 * kt + r0;
+            const int row0 = 16 * n8 + (lane >> 2);
+            const int col0 = 16 * kt + r0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float a, c;
@@ -1033,9 +1391,10 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
                     a = mul1(st[2 * i]);
                     c = mul1(st[2 * i + 1]);
                 }
-                float* e = o + (i >> 1) * 8 * kDqRow + (i & 1) * 8;
-                e[0] = a + c;
-                e[1] = a - c;
+                const int rr = row0 + (i >> 1) * 8;
+                const int cc = col0 + (i & 1) * 8;
+                sm[dq_sm_idx(rr, cc)] = a + c;
+                sm[dq_sm_idx(rr, cc + 1)] = a - c;
             }
         }
     }
@@ -1045,27 +1404,29 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
         for (int u = 0; u < 2; ++u) {
             const int idx = t + kDqT * u;
             const int g = idx >> 7;
-            float* e = sm + (idx & 127) * kDqRow + (g & 1) + ((g >> 1) << 5);
+            const int rr = idx & 127;
+            const int cc = (g & 1) + ((g >> 1) << 5);
             float v[16];
 #pragma unroll
-            for (int m = 0; m < 16; ++m) v[m] = e[2 * m];
+            for (int m = 0; m < 16; ++m) v[m] = sm[dq_sm_idx(rr, cc + 2 * m)];
             dq_bfly<16>(v);
 #pragma unroll
-            for (int m = 0; m < 16; ++m) e[2 * m] = v[m];
+            for (int m = 0; m < 16; ++m) sm[dq_sm_idx(rr, cc + 2 * m)] = v[m];
         }
     }
     __syncthreads();
     {   // 8 outputs x 4 inputs 32 apart: the inputs' stages 32 and 64, then the outputs' stages 1 to 4
-        float* e = sm + (t >> 5) * 8 * kDqRow + (t & 31);
+        const int r0 = (t >> 5) * 8;
+        const int c0 = t & 31;
         float v[32];   // [input][output]
 #pragma unroll
-        for (int m = 0; m < 32; ++m) v[m] = e[(m & 7) * kDqRow + (m >> 3) * 32];
+        for (int m = 0; m < 32; ++m) v[m] = sm[dq_sm_idx(r0 + (m & 7), c0 + (m >> 3) * 32)];
 #pragma unroll
         for (int r = 0; r < 8; ++r) dq_bfly<4>(v + r, 8);
 #pragma unroll
         for (int c = 0; c < 4; ++c) dq_bfly<8>(v + 8 * c);
 #pragma unroll
-        for (int m = 0; m < 32; ++m) e[(m & 7) * kDqRow + (m >> 3) * 32] = v[m];
+        for (int m = 0; m < 32; ++m) sm[dq_sm_idx(r0 + (m & 7), c0 + (m >> 3) * 32)] = v[m];
     }
     __syncthreads();
 #pragma unroll
@@ -1075,21 +1436,23 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
         float v[16];
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            v[m] = sm[(8 * m + j) * kDqRow + k];
-            v[8 + m] = sm[(kDqHalf + 8 * m + j) * kDqRow + k];
+            v[m] = sm[dq_sm_idx(8 * m + j, k)];
+            v[8 + m] = sm[dq_sm_idx(kDqHalf + 8 * m + j, k)];
         }
         dq_bfly<8>(v);
         dq_bfly<8>(v + 8);
         const int c = kb * kHad + k;
-        const float sc = __half2float(suh[c]);
+        const float sc = 0.0078125f * __half2float(suh[c]);
+        uint16_t* const dst_col = dst + (size_t) row_add * n_in + c;
+        const size_t rstride = (size_t) row_mul * n_in;
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const int r = nb * kHad + 8 * m + j;
             const float a = v[m], b = v[8 + m];
-            const float v0 = (a + b) * 0.0078125f * sc * __half2float(svh[r]);
-            const float v1 = (a - b) * 0.0078125f * sc * __half2float(svh[r + kDqHalf]);
-            dst[(size_t) (r * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v0));
-            dst[(size_t) ((r + kDqHalf) * row_mul + row_add) * n_in + c] = __half_as_ushort(__float2half(v1));
+            const float v0 = (a + b) * sc * __half2float(svh[r]);
+            const float v1 = (a - b) * sc * __half2float(svh[r + kDqHalf]);
+            dst_col[(size_t) r * rstride] = __half_as_ushort(__float2half(v0));
+            dst_col[(size_t) (r + kDqHalf) * rstride] = __half_as_ushort(__float2half(v1));
         }
     }
 }
@@ -1106,6 +1469,7 @@ __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
 // the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory (per device)
 template<int K2, int N>
 void set_smem() {
+#if !defined(__HIPCC__)
     int dev = 0;
     (void) cudaGetDevice(&dev);
     static std::atomic<uint64_t> done_mask{0};
@@ -1114,6 +1478,7 @@ void set_smem() {
                                 (int) kDqSmem);
     check("exl3 dequantizer shared memory");
     if (dev >= 0 && dev < 64) done_mask.fetch_or(1ull << dev, std::memory_order_release);
+#endif
 }
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)

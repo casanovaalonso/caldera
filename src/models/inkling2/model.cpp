@@ -72,7 +72,14 @@ uint64_t batch_graphs_bytes(int n_sess) { return n_sess > 1 ? kBatchGraphBytes *
 // kept free beside the reserve until that much has loaded
 constexpr uint64_t kLateRoom = 256 * kMiB;
 // free VRAM below which the driver pages GPU memory
-uint64_t driver_floor() { return (platform::gpu_memory_pages() ? 256 : 128) * kMiB; }
+uint64_t driver_floor() {
+#if defined(BASALT_BACKEND_HIP)
+    // On Windows WDDM with HIP, keep extra headroom so elastic expert placement never pushes
+    // free VRAM to 0 MiB and triggers WDDM paging to Shared System RAM over PCIe.
+    if (platform::gpu_memory_pages()) return 1536 * kMiB;
+#endif
+    return (platform::gpu_memory_pages() ? 256 : 128) * kMiB;
+}
 
 // A log line that cannot be written (out of host memory) is left out: the placement step it reports stands.
 template <class F>

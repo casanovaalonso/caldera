@@ -232,8 +232,10 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         if (pj >= 0) {
             const int w = which == 2 ? kWidth : kKvHeads * kHeadDim;
             const float* ring = which == 0 ? a.ring_k : which == 1 ? a.ring_v : a.ring_a;
+#if !defined(__HIPCC__)
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ring + (size_t) (pj % kConvRing) * w), "r"((unsigned) (w * 4))
                          : "memory");
+#endif
         }
     }
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
@@ -249,7 +251,9 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
         const uint64_t end = i < n1 ? (uint64_t) c0 * a.kv_cell + b1 : b2;
         const uint64_t take = min(kPiece, end - start);
+#if !defined(__HIPCC__)
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
+#endif
     }
 }
 
@@ -440,12 +444,57 @@ __global__ void __launch_bounds__(kDownWarps * 32) ctrl_down_wide_kernel(CtrlArg
     constexpr int kIn = 9;
     constexpr int kPass = RMAX < 4 ? RMAX : 4;
     static_assert(kSlice / 2 == 32 * kIn, "a lane's pairs are one batch");
+#if !defined(BASALT_HIP_GFX11)
     if constexpr (RMAX == 16) {
         if (rows == RMAX) {
             // every row present: the same chains unpredicated, row t's O dots and its square sum at v[t (O + 1)..], then
             // warp_sum's levels 16, 8, 4, 2 each keeping half the values (one row's in the end, row bits 3..0 = lane bits
             // 4..1) and level 1 whole
             constexpr int V = O + 1;
+#if defined(__HIPCC__)
+            // Reduce each kPass=4 tile immediately so only 4*V floats stay live (eliminates ~976 B scratch spill on RDNA).
+            for (int h = 0; h < RMAX; h += kPass) {
+                float v[kPass * V];
+#pragma unroll
+                for (int i = 0; i < kPass * V; ++i) v[i] = 0.f;
+                float2 x[kIn][kPass];
+#pragma unroll
+                for (int b = 0; b < kIn; ++b)
+#pragma unroll
+                    for (int t = 0; t < kPass; ++t)
+                        x[b][t] = reinterpret_cast<const float2*>(in + (size_t) (h + t) * kWidth + c0)[lane + 32 * b];
+#pragma unroll
+                for (int b = 0; b < kIn; ++b) {
+#pragma unroll
+                    for (int t = 0; t < kPass; ++t)
+                        v[t * V + O] = fmaf(x[b][t].y, x[b][t].y, fmaf(x[b][t].x, x[b][t].x, v[t * V + O]));
+#pragma unroll
+                    for (int j = 0; j < O; ++j) {
+                        const uint32_t u = wr[(size_t) j * kWidth + lane + 32 * b];
+                        const float w0 = __uint_as_float(u << 16), w1 = __uint_as_float(u & 0xffff0000u);
+#pragma unroll
+                        for (int t = 0; t < kPass; ++t)
+                            v[t * V + j] = fmaf(w1, x[b][t].y, fmaf(w0, x[b][t].x, v[t * V + j]));
+                    }
+                }
+                butterfly_halve<kPass * V, 16>(v, lane);
+                butterfly_halve<kPass * V / 2, 8>(v, lane);
+#pragma unroll
+                for (int i = 0; i < V; ++i) {
+                    v[i] += __shfl_xor_sync(0xffffffffu, v[i], 4);
+                    v[i] += __shfl_xor_sync(0xffffffffu, v[i], 2);
+                    v[i] += __shfl_xor_sync(0xffffffffu, v[i], 1);
+                }
+                if ((lane & 7) == 0) {
+                    const int sub = (lane & 16 ? 2 : 0) + (lane & 8 ? 1 : 0);
+#pragma unroll
+                    for (int j = 0; j < O; ++j) {
+                        part[w][j][h + sub][0] = v[j];
+                        part[w][j][h + sub][1] = v[O];
+                    }
+                }
+            }
+#else
             float v[RMAX * V];
 #pragma unroll
             for (int i = 0; i < RMAX * V; ++i) v[i] = 0.f;
@@ -485,6 +534,7 @@ __global__ void __launch_bounds__(kDownWarps * 32) ctrl_down_wide_kernel(CtrlArg
                     part[w][j][t][1] = v[O];
                 }
             }
+#endif
             __syncthreads();
             for (int i = threadIdx.x; i < rows * O; i += kDownWarps * 32) {
                 const int t = i % rows, j = i / rows;
@@ -502,6 +552,96 @@ __global__ void __launch_bounds__(kDownWarps * 32) ctrl_down_wide_kernel(CtrlArg
             return;
         }
     }
+#endif
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+    for (int h = 0; h < RMAX; h += kPass) {
+        if (h >= rows) break;
+        float dot[O][kPass], sq[kPass];
+#pragma unroll
+        for (int t = 0; t < kPass; ++t) {
+            sq[t] = 0.f;
+#pragma unroll
+            for (int j = 0; j < O; ++j) dot[j][t] = 0.f;
+        }
+#pragma unroll 1
+        for (int b = 0; b < kIn; ++b) {
+            float2 x[kPass];
+#pragma unroll
+            for (int t = 0; t < kPass; ++t) {
+                if (h + t < rows) {
+                    x[t] = reinterpret_cast<const float2*>(in + (size_t) (h + t) * kWidth + c0)[lane + 32 * b];
+                    sq[t] = fmaf(x[t].y, x[t].y, fmaf(x[t].x, x[t].x, sq[t]));
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < O; ++j) {
+                const uint32_t u = wr[(size_t) j * kWidth + lane + 32 * b];
+                const float w0 = __uint_as_float(u << 16), w1 = __uint_as_float(u & 0xffff0000u);
+#pragma unroll
+                for (int t = 0; t < kPass; ++t)
+                    if (h + t < rows) dot[j][t] = fmaf(w1, x[t].y, fmaf(w0, x[t].x, dot[j][t]));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kPass; ++t) {
+            if (h + t >= rows) break;
+            const float q = warp_sum(sq[t]);
+#pragma unroll
+            for (int j = 0; j < O; ++j) {
+                const float d = warp_sum(dot[j][t]);
+                if (lane == 0) {
+                    part[w][j][h + t][0] = d;
+                    part[w][j][h + t][1] = q;
+                }
+            }
+        }
+    }
+#elif defined(__HIPCC__)
+#pragma unroll 1
+    for (int h = 0; h < rows; h += kPass) {
+        float dot[O][kPass], sq[kPass];
+#pragma unroll
+        for (int t = 0; t < kPass; ++t) {
+            sq[t] = 0.f;
+#pragma unroll
+            for (int j = 0; j < O; ++j) dot[j][t] = 0.f;
+        }
+        float2 x[kIn][kPass];
+#pragma unroll
+        for (int b = 0; b < kIn; ++b)
+#pragma unroll
+            for (int t = 0; t < kPass; ++t)
+                if (h + t < rows) x[b][t] = reinterpret_cast<const float2*>(in + (size_t) (h + t) * kWidth + c0)[lane + 32 * b];
+#pragma unroll
+        for (int b = 0; b < kIn; ++b) {
+#pragma unroll
+            for (int t = 0; t < kPass; ++t)
+                if (h + t < rows) sq[t] = fmaf(x[b][t].y, x[b][t].y, fmaf(x[b][t].x, x[b][t].x, sq[t]));
+#pragma unroll
+            for (int j = 0; j < O; ++j) {
+                const uint32_t u = wr[(size_t) j * kWidth + lane + 32 * b];
+                const float w0 = __uint_as_float(u << 16), w1 = __uint_as_float(u & 0xffff0000u);
+#pragma unroll
+                for (int t = 0; t < kPass; ++t)
+                    if (h + t < rows) dot[j][t] = fmaf(w1, x[b][t].y, fmaf(w0, x[b][t].x, dot[j][t]));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kPass; ++t) {
+            if (h + t >= rows) break;
+            const float q = warp_sum(sq[t]);
+#pragma unroll
+            for (int j = 0; j < O; ++j) {
+                const float d = warp_sum(dot[j][t]);
+                if (lane == 0) {
+                    part[w][j][h + t][0] = d;
+                    part[w][j][h + t][1] = q;
+                }
+            }
+        }
+    }
+#else
     float dot[O][RMAX], sq[RMAX];
 #pragma unroll
     for (int t = 0; t < RMAX; ++t) {
@@ -545,6 +685,7 @@ __global__ void __launch_bounds__(kDownWarps * 32) ctrl_down_wide_kernel(CtrlArg
             }
         }
     }
+#endif
     __syncthreads();
     for (int i = threadIdx.x; i < rows * O; i += kDownWarps * 32) {
         const int t = i % rows, j = i / rows;
@@ -634,8 +775,13 @@ __global__ void __launch_bounds__(256) ctrl_up_kernel(CtrlArgs a, int rows_all) 
         vf += __shfl_xor_sync(0xffffffffu, vf, 4);
         if (part == 0 && row < kWidth) {
             float g, f;
+#if defined(__HIPCC__)
+            g = tanhf(vg);
+            f = tanhf(vf);
+#else
             asm("tanh.approx.f32 %0, %1;" : "=f"(g) : "f"(vg));
             asm("tanh.approx.f32 %0, %1;" : "=f"(f) : "f"(vf));
+#endif
             const size_t idx = (size_t) (r0 + t) * kWidth + row;
             yb[((size_t) s * kBatchRows + r0 + t) * kWidth + row] = (1.f - f) * a.dest[s][idx] + g * a.msg[s][idx];
         }
@@ -698,8 +844,13 @@ __global__ void __launch_bounds__(256) ctrl_up_rows_kernel(CtrlArgs a, int rows_
         const float vg = ((pg[tt][0] + pg[tt][1]) + (pg[tt][2] + pg[tt][3])) + ((pg[tt][4] + pg[tt][5]) + (pg[tt][6] + pg[tt][7]));
         const float vf = ((pf[tt][0] + pf[tt][1]) + (pf[tt][2] + pf[tt][3])) + ((pf[tt][4] + pf[tt][5]) + (pf[tt][6] + pf[tt][7]));
         float g, f;
+#if defined(__HIPCC__)
+        g = tanhf(vg);
+        f = tanhf(vf);
+#else
         asm("tanh.approx.f32 %0, %1;" : "=f"(g) : "f"(vg));
         asm("tanh.approx.f32 %0, %1;" : "=f"(f) : "f"(vf));
+#endif
         const size_t idx = (size_t) (r0 + t) * kWidth + row;
         yb[((size_t) s * kBatchRows + r0 + t) * kWidth + row] = (1.f - f) * a.dest[s][idx] + g * a.msg[s][idx];
     }

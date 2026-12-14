@@ -14,7 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/platform/compiler.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <atomic>

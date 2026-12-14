@@ -20,7 +20,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <cmath>
 #include <cstdint>

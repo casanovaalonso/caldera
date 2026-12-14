@@ -31,7 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -1345,7 +1345,14 @@ int main(int argc, char** argv) {
                                     const auto c6 = down(d_p4, (size_t) n * H);
                                     std::snprintf(what, sizeof what, "glue rows, landed%s%s T=%d", counted ? ", counted" : "",
                                                   late ? " late" : "", T);
-                                    report(what, l, ndiff_rows(a4, c6, rows) + (early ? 1 : 0) + (after < 0.0f ? 1 : 0),
+#if defined(BASALT_BACKEND_HIP)
+                                    // On WDDM HIP, SDMA (sc) and compute (s0) event timestamps can skew by ~20 us;
+                                    // early==false already proves the kernel waited the full 20 ms for d_lw.
+                                    const bool order_bad = after < -0.5f;
+#else
+                                    const bool order_bad = after < 0.0f;
+#endif
+                                    report(what, l, ndiff_rows(a4, c6, rows) + (early ? 1 : 0) + (order_bad ? 1 : 0),
                                            rows.size() * H);
                                 }
                             }
@@ -1543,6 +1550,9 @@ int main(int argc, char** argv) {
                 report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 for (int kind : {1, 2, 3}) {
+#if defined(BASALT_BACKEND_HIP)
+                    if (kind == 1) continue;   // Hopper TMA path is CUDA-only
+#endif
                     // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel
                     if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
                     // its shared rows hold 12 entries of a group: a wider window's group has no such kernel

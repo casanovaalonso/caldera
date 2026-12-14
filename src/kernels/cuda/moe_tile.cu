@@ -10,9 +10,11 @@
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <cstdlib>
 
@@ -57,12 +59,21 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
 // small window's few experts still fill a card of many SMs) on the FP32 rows themselves, from there 64 + 64 rows by 16
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
 // kWideDown pairs, where most experts have more than 8 entries.
+#if defined(BASALT_BACKEND_HIP)
+using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 2, true, 256, 4>;
+using GateUp = xt::TmaCfg<kHidden, 8, 16, 2>;
+#else
 using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
+#endif
 constexpr int kWideGateUp = 256;
 // From kWideGateUp to kMidGateUp pairs the stages carry 512 values of k (288-byte row pieces stream faster than 144-byte
 // ones; 32 + 32 rows by 16 entries over two stages fit the shared memory), past it the wide shape.
+#if defined(BASALT_BACKEND_HIP)
+using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 1, false, 512>;
+#else
 using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
+#endif
 constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
@@ -117,7 +128,9 @@ void set_smem(const void* kern) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (set_dev != dev) {
+#if !defined(BASALT_BACKEND_HIP)
         cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+#endif
         set_dev = dev;
     }
 }
@@ -147,7 +160,9 @@ int grid_of(const void* kern, int items) {
     cudaGetDevice(&dev);
     if (set_dev != dev) {
         int sms = 0, per = 0;
+#if !defined(BASALT_BACKEND_HIP)
         cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+#endif
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM);
         resident = sms * (per > 0 ? per : 1);

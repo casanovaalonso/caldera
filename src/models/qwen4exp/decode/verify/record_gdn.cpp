@@ -93,7 +93,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs);
         else dec_gdn_rec(ra, n, cs);
     };
+#if defined(BASALT_BACKEND_HIP)
+    const bool gdnf_fork = false;   // single-stream inside HIP graph avoids 30-layer fork/join event stalls
+#else
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+#endif
     auto gdnf_z_side = [&] {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(v_.sh_cs_, v_.ev_fork_, 0);

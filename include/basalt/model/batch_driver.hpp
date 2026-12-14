@@ -14,7 +14,7 @@
 #include "basalt/model/batch_window.hpp"
 #include "basalt/model/beside.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <atomic>

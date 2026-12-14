@@ -44,8 +44,16 @@ int64_t elastic_kv_floor(Context& context) {
     const bool split_same = *context.split_same;
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
+#ifdef BASALT_BACKEND_HIP
+    // On HIP/ROCm (both WDDM and Linux ROCm where 1 GiB hipMemCreate VMM segments OOM), keep elastic KV off by
+    // default so ExpertCache uses a flat hipMalloc arena while leaving vmm::supported() true for models that require
+    // VMM (e.g. Inkling-2) and explicit --vram-elastic.
+    (void) o; (void) g; (void) split_same; (void) kv_base;
+    return 0;
+#else
     return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
-           o.max_context > kv_base ? kv_base : 0;
+           basalt::core::vmm::supported() && o.max_context > kv_base ? kv_base : 0;
+#endif
 }
 
 int sessions(Context& context) {

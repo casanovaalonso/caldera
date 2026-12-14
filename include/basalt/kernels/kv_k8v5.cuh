@@ -7,6 +7,9 @@
 #pragma once
 
 #include "basalt/kernels/f16_bits.hpp"
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include "basalt/gpu/runtime.hpp"
+#endif
 
 #include <cstdint>
 
@@ -33,7 +36,7 @@ static_assert(sizeof(block_q8_0_kv) == 34, "block_q8_0_kv must be 34 bytes");
 static_assert(sizeof(block_q5_1_kv) == 24, "block_q5_1_kv must be 24 bytes");
 
 /// Bytes of `values` (cell x head dim) K codes or V codes in this layout.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define KV8_HD __host__ __device__
 #else
 #define KV8_HD
@@ -46,7 +49,7 @@ KV8_HD constexpr uint64_t kv8_value_bytes(uint64_t values) {
 }
 #undef KV8_HD
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 
 // One 32-value group in one warp (lane = element). ggml Q8_0: d = fp16(amax / 127), q = rn(x / d) in [-127, 127].
 __device__ __forceinline__ int8_t kv8_q8_lane(float x, uint16_t& d) {

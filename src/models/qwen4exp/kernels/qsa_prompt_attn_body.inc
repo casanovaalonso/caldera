@@ -14,10 +14,27 @@ constexpr int QS = HD + 8;        // q row stride in halves (bank-conflict-free 
 
 // m16n8k16 with f16 inputs and FP32 accumulation.
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    basalt::gpu::mma_m16n8k16_f32_f16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b[0], b[1]);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+
+__device__ __forceinline__ void mma161616(float* c0, float* c1, const uint32_t* a,
+                                          const uint32_t* b0, const uint32_t* b1) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    basalt::gpu::mma_m16n16k16_f32_f16(c0[0], c0[1], c0[2], c0[3],
+                                       c1[0], c1[1], c1[2], c1[3],
+                                       a[0], a[1], a[2], a[3],
+                                       b0[0], b0[1], b1[0], b1[1]);
+#else
+    mma16816(c0, a, b0);
+    mma16816(c1, a, b1);
+#endif
 }
 
 // Two int8 codes (low byte first) as an exact half2: 1024 + (c + 128) built in the mantissa, minus 1152.
@@ -543,6 +560,31 @@ static_assert(2 * 12 * (HD / Smem3<KV3_NVFP4>::PASSES) * 4 <= (int) sizeof(Smem3
 __device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
     return row * row_bytes + ((chunk ^ (row & 7)) << 4);
 }
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+__device__ __forceinline__ const void* smem_addr(const void* p) { return p; }
+__device__ __forceinline__ void ldsm_x4(uint32_t* r, const void* a) {
+    basalt::gpu::ldmatrix_x4(r[0], r[1], r[2], r[3], a);
+}
+__device__ __forceinline__ void ldsm_x2(uint32_t* r, const void* a) {
+    basalt::gpu::ldmatrix_x2(r[0], r[1], a);
+}
+__device__ __forceinline__ void ldsm_x4_t(uint32_t* r, const void* a) {
+    basalt::gpu::ldmatrix_x4_trans(r[0], r[1], r[2], r[3], a);
+}
+template <int BYTES>
+__device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, bool valid) {
+    if constexpr (BYTES == 16) {
+        if (valid) *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+        else *reinterpret_cast<uint4*>(smem) = make_uint4(0u, 0u, 0u, 0u);
+    } else {
+        if (valid) *reinterpret_cast<uint2*>(smem) = *reinterpret_cast<const uint2*>(gmem);
+        else *reinterpret_cast<uint2*>(smem) = make_uint2(0u, 0u);
+    }
+}
+__device__ __forceinline__ void cp_async_commit() {}
+__device__ __forceinline__ void cp_async_wait1() {}
+__device__ __forceinline__ void cp_async_wait0() {}
+#else
 __device__ __forceinline__ unsigned smem_addr(const void* p) {
     return (unsigned) __cvta_generic_to_shared(p);
 }
@@ -577,10 +619,15 @@ __device__ __forceinline__ void cp_async_wait1() {
 __device__ __forceinline__ void cp_async_wait0() {
     asm volatile("cp.async.wait_group 0;\n" ::);
 }
+#endif
 __device__ __forceinline__ float ex2(float x) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return exp2f(x);
+#else
     float y;
     asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
     return y;
+#endif
 }
 
 // MMA k position {2t, 2t+1 | 2t+8, 2t+9} of a 16-wide step takes dims {4t..4t+3} of a code row (what one
@@ -666,7 +713,12 @@ __device__ __forceinline__ uint16_t gate_out(float x, float y) {
 // rotations itself - q's in its prologue, the output's right before the gate - so the gated entry takes NVFP4 too;
 // GATE is true for the fp16, int8 and NVFP4 kinds.
 template <int KIND, bool GATE>
+#if defined(__HIPCC__)
+// RDNA3/4: minBlocks=2 forced 576B/243 VGPR spills on prompt_attn_warp_kernel.
+__global__ void __launch_bounds__(THREADS, 1) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
+#else
 __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const float* __restrict__ q, QsaAttnPools p,
+#endif
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ steps, int n_kv_heads,
                                                                    int page_size, float scale_log2,
@@ -912,16 +964,23 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         for (int nt = 0; nt < 2; ++nt) score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
         if constexpr (KIND == KV3_FP16) {   // K rows as stored: the B fragments of both 8-cell halves from one ldmatrix
             const int k_row = (lane & 7) + ((lane >> 4) << 3), k_half = (lane >> 3) & 1;
+#if defined(BASALT_HIP_GFX12)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int kb = 0; kb < HD / 16; ++kb) {
                 uint32_t a[4], b[4];
                 ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
                 ldsm_x4(b, smem_addr(k_s + swz16(k_row, F16_ROW, 2 * kb + k_half)));
-                mma16816(score[0], a, b);
-                mma16816(score[1], a, b + 2);
+                mma161616(score[0], score[1], a, b, b + 2);
             }
         } else if constexpr (KIND == KV3_INT8) {
+#if defined(BASALT_HIP_GFX12)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int g = 0; g < 4; ++g) {
             float acc[2][4];
 #pragma unroll
@@ -932,11 +991,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 uint32_t a[4], rb[2];
                 ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
                 ldsm_x2(rb, smem_addr(k_s + swz16(lane & 15, KROW, kb)));
-                uint32_t b[2];
-                widen_codes(rb[0], b[0], b[1]);
-                mma16816(acc[0], a, b);
-                widen_codes(rb[1], b[0], b[1]);
-                mma16816(acc[1], a, b);
+                uint32_t b0[2], b1[2];
+                widen_codes(rb[0], b0[0], b0[1]);
+                widen_codes(rb[1], b1[0], b1[1]);
+                mma161616(acc[0], acc[1], a, b0, b1);
             }
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
@@ -962,7 +1020,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             float score_odd[2][4];
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) score_odd[nt][0] = score_odd[nt][1] = score_odd[nt][2] = score_odd[nt][3] = 0.0f;
+#if defined(BASALT_HIP_GFX12)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int b = 0; b < 8; ++b) {
                 const unsigned char* const rb = k_s + NV4_RAW_OFF + 18 * b + 2 + k_off;
                 const unsigned char* const r0 = rb + NV4_ROWB * k_row;
@@ -974,12 +1036,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int g = 2 * b + h;
-                    uint32_t a[4], bb[2];
+                    uint32_t a[4], bb0[2], bb1[2];
                     ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * g + (a_mat >> 1))));
-                    nv4_k_frag(w0, h, __half2half2(ksc[k_row * 16 + g]), bb[0], bb[1]);
-                    mma16816(h == 0 ? score[0] : score_odd[0], a, bb);
-                    nv4_k_frag(w1, h, __half2half2(ksc[(k_row + 8) * 16 + g]), bb[0], bb[1]);
-                    mma16816(h == 0 ? score[1] : score_odd[1], a, bb);
+                    nv4_k_frag(w0, h, __half2half2(ksc[k_row * 16 + g]), bb0[0], bb0[1]);
+                    nv4_k_frag(w1, h, __half2half2(ksc[(k_row + 8) * 16 + g]), bb1[0], bb1[1]);
+                    mma161616(h == 0 ? score[0] : score_odd[0], h == 0 ? score[1] : score_odd[1], a, bb0, bb1);
                 }
             }
 #pragma unroll
@@ -1050,8 +1111,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             for (int c = 0; c < HD / 8; c += 2) {
                 uint32_t r[4];
                 ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, F16_ROW, c + v_half)));
-                mma16816(o[c / 2][0], pa, r);
-                mma16816(o[c / 2][1], pa, r + 2);
+                mma161616(o[c / 2][0], o[c / 2][1], pa, r, r + 2);
             }
         } else {
         // p.v: B = code * V scale in FP16. An int8 tile whose largest scale exceeds 256 decodes with scales
@@ -1121,8 +1181,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                         decode_v_pair(r[2 * h + 1], s89, e1, o1);
                     }
                     const uint32_t be[2] = {e0, e1}, bo[2] = {o0, o1};
-                    mma16816(o[db + h][0], pa, be);
-                    mma16816(o[db + h][1], pa, bo);
+                    mma161616(o[db + h][0], o[db + h][1], pa, be, bo);
                 }
             }
         }

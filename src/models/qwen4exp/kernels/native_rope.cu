@@ -24,7 +24,7 @@
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <atomic>
 #include <cmath>
 #include <cstdint>

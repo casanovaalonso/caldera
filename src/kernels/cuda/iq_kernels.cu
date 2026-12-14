@@ -15,9 +15,13 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
 
+#include "basalt/gpu/runtime.hpp"
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#elif !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#endif
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -664,8 +668,15 @@ __device__ __forceinline__ float vec_dot_mxfp8_q8_1(const void* __restrict__ vbq
     for (int i = 0; i < 2; ++i) {
         const uint32_t q4 = *(const uint32_t*) (q + 4 * i);
         const int a4 = get_int_b4(y->qs, 2 * qtr + i);
+#if defined(BASALT_HIP_GFX11)
+        const uint32_t h0 = basalt::gpu::e4m3x2_to_f16x2_bits(q4 & 0xFFFFu);
+        const uint32_t h1 = basalt::gpu::e4m3x2_to_f16x2_bits(q4 >> 16);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+#else
         const float2 f0 = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q4 & 0xFFFFu), __NV_E4M3));
         const float2 f1 = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q4 >> 16), __NV_E4M3));
+#endif
         sumf = fmaf(f0.x, (float) (int8_t) (a4), sumf);
         sumf = fmaf(f0.y, (float) (int8_t) (a4 >> 8), sumf);
         sumf = fmaf(f1.x, (float) (int8_t) (a4 >> 16), sumf);
@@ -1446,9 +1457,18 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_nvfp4* b = (const block_nvfp4*) vbq + kbx;
         W r;
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX11)
+
+        const uint32_t* q32 = reinterpret_cast<const uint32_t*>(b->qs);
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            r.v[i] = get_int_from_table_16((int) __builtin_nontemporal_load(q32 + 2 * iqs + i), kvalues_fp4);
+        r.d4 = nvfp4_scale_dev(__builtin_nontemporal_load(&b->d[iqs]));
+#else
 #pragma unroll
         for (int i = 0; i < 2; ++i) r.v[i] = get_int_from_table_16(get_int_b4(b->qs, 2 * iqs + i), kvalues_fp4);
         r.d4 = nvfp4_scale_dev(b->d[iqs]);
+#endif
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1471,6 +1491,20 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_mxfp8* b = (const block_mxfp8*) vbq + kbx;
         const uint8_t* q = b->qs + 8 * iqs;
+#if defined(BASALT_HIP_GFX11)
+        const uint32_t q0 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(q + 0));
+        const uint32_t q1 = __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(q + 4));
+        W r;
+        const uint32_t h0 = basalt::gpu::e4m3x2_to_f16x2_bits(q0 & 0xFFFFu);
+        const uint32_t h1 = basalt::gpu::e4m3x2_to_f16x2_bits(q0 >> 16);
+        const uint32_t h2 = basalt::gpu::e4m3x2_to_f16x2_bits(q1 & 0xFFFFu);
+        const uint32_t h3 = basalt::gpu::e4m3x2_to_f16x2_bits(q1 >> 16);
+        r.w[0] = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        r.w[1] = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+        r.w[2] = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+        r.w[3] = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+        r.d = ue8m0_scale_dev(__builtin_nontemporal_load(&b->d[iqs >> 2]));
+#else
         const uint32_t q0 = *(const uint32_t*) (q + 0);
         const uint32_t q1 = *(const uint32_t*) (q + 4);
         W r;
@@ -1479,6 +1513,7 @@ template<> struct Split<46> {   // MXFP8: decode 8 E4M3 codes to fp32 once; appl
         r.w[2] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q1 & 0xFFFFu), __NV_E4M3));
         r.w[3] = __half22float2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (q1 >> 16), __NV_E4M3));
         r.d = ue8m0_scale_dev(b->d[iqs >> 2]);
+#endif
         return r;
     }
     __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -1679,7 +1714,7 @@ template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
                                                          int n_in, int n_out, int ncols) {
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TY, STAGE_GRID>::value];
+    alignas(16) __shared__ uint32_t s_grid_buf[IqGridWords<TY, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
     pdl_wait();   // the grid table above is constant
     const int row = blockIdx.x * 4 + threadIdx.y;
@@ -1757,7 +1792,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         if (ng <= (int) gridDim.y) pdl_launch_dependents();   // one pass of groups: the dependents wait out one wave
     }
     if (blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    alignas(16) __shared__ uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
@@ -1879,7 +1914,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_sx_kernel(const unsigned 
                                                                  float* __restrict__ gate, float* __restrict__ up) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    alignas(16) __shared__ uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
     extern __shared__ __align__(16) uint32_t s_x[];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1963,7 +1998,16 @@ size_t gu_mma_smem(int64_t n_embd) {
            (size_t) kGmCols * (size_t) (9 * (n_embd / 32) + 4) * sizeof(uint32_t);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
+#if defined(__HIPCC__)
+__device__ __forceinline__ void gm_cp4(void* dst, const void* src) { basalt::gpu::cp_sync_4(dst, src); }
+__device__ __forceinline__ void gm_commit() {}
+template<int N> __device__ __forceinline__ void gm_wait() {}
+__device__ __forceinline__ void gm_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    d[0] = d[1] = d[2] = d[3] = 0;
+    basalt::gpu::mma_m16n8k32_s32_s8(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1);
+}
+#else
 __device__ __forceinline__ void gm_cp4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
                  : "memory");
@@ -1978,6 +2022,7 @@ __device__ __forceinline__ void gm_mma(int (&d)[4], const uint32_t (&a)[4], uint
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
+#endif
 // the 4 sign bits of grid word w (0..7) of a sub-block: group w / 2's 7 bits with their parity as bit 7
 // (unpack_ksigns), bits 4 (w & 1) .. 4 (w & 1) + 3
 __device__ __forceinline__ uint32_t gm_sign_nib(uint32_t aux, int w) {
@@ -2175,10 +2220,14 @@ static_assert(M3Cfg<1>::SLOT % 16 == 0 && M3Cfg<2>::SLOT % 16 == 0 && M3Cfg<1>::
 static_assert(kGmCols * M3Cfg<1>::R * 9 * 4 <= M3Cfg<1>::RING && kGmCols * M3Cfg<2>::R * 9 * 4 <= M3Cfg<2>::RING,
               "the partial sums reuse the ring");
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
 __device__ __forceinline__ void gm_cp16(void* dst, const void* src) {
+#if defined(__HIPCC__)
+    basalt::gpu::cp_sync_16(dst, src);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src) : "memory");
+#endif
 }
 // Row `bp` (an IQ3_S block in shared memory, 2-byte aligned), sub-block ib: the signed grid words t and 4 + t (values
 // 4t..4t+3 and 16+4t..16+4t+3, the A fragment's; sign bit v of the sub-block's 32 is value v's), the integer scale
@@ -2407,8 +2456,10 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
         const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
         const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+#if !defined(__HIPCC__)
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
         pdl_wait();
         pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
     }
@@ -2612,8 +2663,18 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
                 if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
         };
         if constexpr (KC > 0) {
+#if defined(BASALT_HIP_GFX12)
+            if constexpr (NC > 2) {
+#pragma unroll 1
+                for (int k = t + 8 * i; k < KC; k += 32) call(k);
+            } else {
+#pragma unroll
+                for (int k = t + 8 * i; k < KC; k += 32) call(k);
+            }
+#else
 #pragma unroll
             for (int k = t + 8 * i; k < KC; k += 32) call(k);
+#endif
         } else {
             for (int k = t + 8 * i; k < K; k += 32) call(k);
         }
@@ -2646,8 +2707,10 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
     if constexpr (DEP) {
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
+#if !defined(__HIPCC__)
         for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+#endif
         pdl_wait();
         pdl_launch_dependents();
     }
@@ -3343,7 +3406,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 // through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152 or 512.
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
-    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 512;
+    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 704 || L.n_ff == 512;
     else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
@@ -3361,6 +3424,11 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
             if (L.n_ff == 512) {   // 32 calls a row
                 if (dep) launch_dependent(native_down_sub8_kernel<40, true, 32>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_sub8_kernel<40, false, 32><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+            if (L.n_ff == 704) {   // 44 calls a row (Gemma-4-26B-A4B)
+                if (dep) launch_dependent(native_down_sub8_kernel<40, true, 44>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_sub8_kernel<40, false, 44><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }

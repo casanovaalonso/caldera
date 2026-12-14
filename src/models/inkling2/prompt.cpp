@@ -15,6 +15,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
@@ -390,6 +391,9 @@ public:
 
     // A long read's wider chunk: on the first card alone, with the card's copies to make room from.
     bool wide_possible() const {
+#if defined(BASALT_BACKEND_HIP)
+        if (platform::gpu_memory_pages()) return false;
+#endif
         return m_.copies() && m_.cards() == 1 && m_.peer_device() < 0 && core::vmm::supported();
     }
 

@@ -11,9 +11,15 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 // IEEE single-precision operations without flush-to-zero, as a file built without fast math emits them
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+__device__ __forceinline__ float abs_ieee(float x) { return fabsf(x); }
+__device__ __forceinline__ float max_ieee(float a, float b) { return fmaxf(a, b); }
+__device__ __forceinline__ float div_ieee(float a, float b) { return __fdiv_rn(a, b); }
+#else
 __device__ __forceinline__ float abs_ieee(float x) { float y; asm("abs.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ float max_ieee(float a, float b) { float y; asm("max.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
 __device__ __forceinline__ float div_ieee(float a, float b) { float y; asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }
+#endif
 
 // native_qsa.cu's norm<256> for one row of n_cols <= 256 (thread d holds column d, x = 0 past n_cols): the scale
 __device__ __forceinline__ float norm_scale256(float x, int d, int n_cols, float epsilon, float* sums) {
@@ -117,16 +123,6 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
         if (slot < R - 1) tail[slot * ID + d] = incoming;
     }
     if (!fold) return;
-    const int b = pos / R;
-    const int rope_pos = pos == 0 ? 0 : R * b;
-    float c = 0.0f, sn = 0.0f;
-    if (d < ROT) {
-        const int pair = d % (ROT / 2);
-        if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair), pair, c, sn))) {
-            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair)) * powf(ra.theta_scale, float(pair));
-            rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, sn);
-        }
-    }
     float mean = 0.0f;
     if (d < ID) {
         float sum = pos == 0 ? incoming : tl[0];
@@ -146,9 +142,16 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
     if (d < ID) values[d] = scale * mean * g;
     __syncthreads();
     if (d < ID) {
+        const int b = pos / R;
+        const int rope_pos = pos == 0 ? 0 : R * b;
         float y = values[d];
         if (d < ROT) {
             const int pair = d % (ROT / 2);
+            float c, sn;
+            if (!(TAB && rope_tab_cs(ra.rt, pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair), pair, c, sn))) {
+                const float theta_extrap = (pos == 0 ? 0 : mrope_pos(ra.mtab, rope_pos + rope_off, pair)) * powf(ra.theta_scale, float(pair));
+                rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, sn);
+            }
             const float a = values[pair], z = values[pair + ROT / 2];
             y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
         }

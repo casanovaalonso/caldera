@@ -1,7 +1,7 @@
 // src/kernels/cuda/logprobs.cu - a pick's log probability and its row's likeliest tokens (see the header).
 #include "basalt/kernels/logprobs.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cmath>
 

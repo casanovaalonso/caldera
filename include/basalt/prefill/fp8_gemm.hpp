@@ -22,6 +22,10 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
 /// As rms_norm_quantize, of BF16 rows (the residual stream); xn (optional) gets the normed rows in BF16.
 void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, uint16_t* xn,
                        void* stream);
+/// Fused gelu_tanh(g) * u (zero-padded for columns in [n, cols)) followed by row-wise E4M3 quantization into `act`.
+/// `g` and `u` have `rows` rows spaced `ld` floats apart; `cols` is a multiple of 64 (and <= ld).
+void gelu_mul_quantize(const float* g, const float* u, int64_t rows, int64_t n, int64_t cols, int64_t ld, void* act,
+                       void* stream);
 
 /// Store / Add: FP32 dst; StoreBf16 / AddBf16: BF16 dst (Add widens it, adds in fp32 and rounds once).
 enum class Epilogue { Store, Add, StoreBf16, AddBf16 };

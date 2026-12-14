@@ -1,14 +1,19 @@
 // src/core/pooled_kv.cpp - a session's per-position caches backed from a model's KV pool (pooled_kv.hpp).
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <algorithm>
+#include <cstdint>
 
 namespace basalt::core {
 
 bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host) {
     const auto one = [&](uint8_t* h, uint8_t* d, size_t k) {
-        return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
+        if (device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess)
+            return true;
+        (void) cudaGetLastError();
+        return false;
     };
     if (cs == 0) return one(host, dev + at, n);
     const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
@@ -17,11 +22,50 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
         if (!one(host, addr(at), k)) return false;
         host += k, at += k, n -= k;
     }
-    if (const size_t rows = n / row; rows > 0) {
-        const cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
-                                      : cudaMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) return false;
-        host += rows * row, at += rows * row, n -= rows * row;
+    if (size_t rows = n / row; rows > 0) {
+        const auto copy2d = [&](uint8_t* h, uint8_t* d, size_t count) {
+            const cudaError_t e = to_host ? cudaMemcpy2D(h, row, d, (size_t) cs, row, count, cudaMemcpyDeviceToHost)
+                                          : cudaMemcpy2D(d, (size_t) cs, h, row, row, count, cudaMemcpyHostToDevice);
+            return e == cudaSuccess;
+        };
+        // Chunk 2D copies so HIP/ROCm 2D height/extent limits (e.g. >16k rows or >128 MiB strided span) are never hit.
+        constexpr size_t kMax2DRows = 4096;
+        while (rows > 0) {
+            const size_t step = std::min(rows, kMax2DRows);
+            if (copy2d(host, addr(at), step)) {
+                host += step * row, at += step * row, n -= step * row, rows -= step;
+                continue;
+            }
+#if defined(BASALT_BACKEND_HIP)
+            // ROCm 7.1 CLR rejects hipMemcpy2D when the 2D pitch*height span crosses a VMM granule boundary.
+            // Drain the sticky error and split along VMM granules (single-row hipMemcpy handles straddling rows).
+            (void) cudaGetLastError();
+            const uint64_t gran = vmm::granularity();
+            size_t rem_rows = step;
+            while (rem_rows > 0) {
+                uint8_t* d = addr(at);
+                size_t chunk = 1;
+                if (gran > 0 && (uint64_t) cs <= gran) {
+                    const uint64_t rem_bytes = gran - (reinterpret_cast<uintptr_t>(d) % gran);
+                    chunk = std::min(rem_rows, (size_t) (rem_bytes / (uint64_t) cs));
+                }
+                if (chunk > 1) {
+                    if (!copy2d(host, d, chunk)) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                    host += chunk * row, at += chunk * row, n -= chunk * row, rem_rows -= chunk;
+                } else {
+                    if (!one(host, d, row)) return false;
+                    host += row, at += row, n -= row, --rem_rows;
+                }
+            }
+            rows -= step;
+#else
+            (void) cudaGetLastError();
+            return false;
+#endif
+        }
     }
     return n == 0 || one(host, addr(at), n);
 }

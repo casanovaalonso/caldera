@@ -2,7 +2,7 @@
 // card, and leaves no error behind. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/device.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdio>
 #include <string>

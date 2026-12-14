@@ -1,0 +1,149 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "include": [
+    "cmake/presets/Linux.json",
+    "cmake/presets/Windows.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "hip-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BASALT_BACKEND": "HIP",
+        "BASALT_MODELS": "all"
+      }
+    },
+    {
+      "name": "hip-release",
+      "displayName": "HIP Release (default RDNA 3/4)",
+      "inherits": "hip-base",
+      "cacheVariables": {
+        "BASALT_HIP_ARCHES": "gfx1201;gfx1100;gfx1101",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1201;gfx1100;gfx1101"
+      }
+    },
+    {
+      "name": "hip-rdna4",
+      "displayName": "HIP Release (RDNA 4: gfx1200;gfx1201)",
+      "inherits": "hip-base",
+      "cacheVariables": {
+        "BASALT_HIP_ARCHES": "gfx1200;gfx1201",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1200;gfx1201"
+      }
+    },
+    {
+      "name": "hip-rdna35",
+      "displayName": "HIP Release (RDNA 3.5: gfx1150;gfx1151)",
+      "inherits": "hip-base",
+      "cacheVariables": {
+        "BASALT_HIP_ARCHES": "gfx1150;gfx1151",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1150;gfx1151"
+      }
+    },
+    {
+      "name": "hip-rdna3",
+      "displayName": "HIP Release (RDNA 3: gfx1100;gfx1101;gfx1102)",
+      "inherits": "hip-base",
+      "cacheVariables": {
+        "BASALT_HIP_ARCHES": "gfx1100;gfx1101;gfx1102",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1101;gfx1102"
+      }
+    },
+    {
+      "name": "hip-rdna2",
+      "displayName": "HIP Release (RDNA 2: gfx1030;gfx1031;gfx1032)",
+      "inherits": "hip-base",
+      "cacheVariables": {
+        "BASALT_HIP_ARCHES": "gfx1030;gfx1031;gfx1032",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1030;gfx1031;gfx1032"
+      }
+    },
+    {
+      "name": "hip-all-rdna",
+      "displayName": "HIP Release (All RDNA 2 / 3 / 3.5 / 4)",
+      "inherits": "hip-base",
+      "cacheVariables": {
+        "BASALT_HIP_ARCHES": "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "hip-release",
+      "configurePreset": "hip-release"
+    },
+    {
+      "name": "hip-rdna4",
+      "configurePreset": "hip-rdna4"
+    },
+    {
+      "name": "hip-rdna35",
+      "configurePreset": "hip-rdna35"
+    },
+    {
+      "name": "hip-rdna3",
+      "configurePreset": "hip-rdna3"
+    },
+    {
+      "name": "hip-rdna2",
+      "configurePreset": "hip-rdna2"
+    },
+    {
+      "name": "hip-all-rdna",
+      "configurePreset": "hip-all-rdna"
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "hip-release",
+      "steps": [
+        { "type": "configure", "name": "hip-release" },
+        { "type": "build", "name": "hip-release" }
+      ]
+    },
+    {
+      "name": "hip-rdna4",
+      "steps": [
+        { "type": "configure", "name": "hip-rdna4" },
+        { "type": "build", "name": "hip-rdna4" }
+      ]
+    },
+    {
+      "name": "hip-rdna35",
+      "steps": [
+        { "type": "configure", "name": "hip-rdna35" },
+        { "type": "build", "name": "hip-rdna35" }
+      ]
+    },
+    {
+      "name": "hip-rdna3",
+      "steps": [
+        { "type": "configure", "name": "hip-rdna3" },
+        { "type": "build", "name": "hip-rdna3" }
+      ]
+    },
+    {
+      "name": "hip-rdna2",
+      "steps": [
+        { "type": "configure", "name": "hip-rdna2" },
+        { "type": "build", "name": "hip-rdna2" }
+      ]
+    },
+    {
+      "name": "hip-all-rdna",
+      "steps": [
+        { "type": "configure", "name": "hip-all-rdna" },
+        { "type": "build", "name": "hip-all-rdna" }
+      ]
+    }
+  ]
+}

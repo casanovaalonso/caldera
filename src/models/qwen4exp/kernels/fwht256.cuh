@@ -2,7 +2,7 @@
 // rotates q in its prologue and its output in its epilogue. Device code only: no kernel, no host entry point.
 #pragma once
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 namespace basalt::kernels {
 

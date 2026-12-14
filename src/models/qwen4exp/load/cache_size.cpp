@@ -398,6 +398,7 @@ int cache_size(Context& context) {
     if (o.vram_elastic) {
         const char* why = !o.serve ? "it works between requests of --serve"
                         : multi_gpu ? "a layer split has a cache per GPU"
+                        : !basalt::core::vmm::supported() ? "the driver does not offer virtual memory management"
                         : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
         if (why != nullptr) {
             basalt::log::warn("basalt generate", "--vram-elastic is off: %s", why);

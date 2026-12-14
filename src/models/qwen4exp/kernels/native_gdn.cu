@@ -24,7 +24,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_gdn.hpp"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>

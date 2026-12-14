@@ -999,9 +999,13 @@ __device__ __forceinline__ float warp_max(float v) {
 
 // native_mmvq.cu is built with --use_fast_math: its divisions are div.approx.ftz (gdn_window.cu's emulation)
 __device__ __forceinline__ float div_approx_ftz(float a, float b) {
+#if defined(__HIPCC__)
+    return a / b;
+#else
     float r;
     asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
     return r;
+#endif
 }
 __device__ __forceinline__ int8_t q8_quant_fm(const float xi, const float d, const float amax) {
     if (amax == 0.0f) return 0;

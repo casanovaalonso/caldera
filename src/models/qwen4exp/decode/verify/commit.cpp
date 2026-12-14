@@ -58,7 +58,11 @@ bool Verifier::finisher_on() const {
 }
 
 bool Verifier::lazy_on() const {
+#if defined(BASALT_BACKEND_HIP)
+    return false;
+#else
     return finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
+#endif
 }
 
 bool Verifier::settle_commit(std::string& err) {

@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/doorbell.cuh"
 
 #include <type_traits>
 
@@ -17,9 +18,13 @@ static_assert(kVerifySegMaxT <= kDmMixMaxT, "a solo window (the mixer split's) f
 static_assert(kVerifyDmMaxRows * 8 <= kDmCap, "a window of the tail's rows fits its entry tables (8 routed experts a row)");
 
 __device__ __forceinline__ unsigned long long dm_clock() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return (unsigned long long) wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 // DM_WAIT_STATS: one layer's times (S[0] doorbell, S[1] CUDA0's work done, S[2] the peer landed, S[3] every
@@ -322,9 +327,13 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
 }
 
 __device__ __forceinline__ unsigned dm_ld_acquire(const unsigned* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 
 // the layer's landed word, read at the kernel's start (`have`) and spun on only while it is short of `need`
@@ -337,7 +346,7 @@ __device__ __forceinline__ void dm_landed_read(const DmGlueArgs& a, unsigned& ne
 __device__ __forceinline__ void dm_landed_wait(const DmGlueArgs& a, unsigned need, unsigned have) {
     if (a.landed == nullptr || have >= need) return;
     for (unsigned i = 1; dm_ld_acquire(a.landed) < need; ++i) {
-        if ((i & 1023u) == 0u && a.landed_stop != nullptr && *(const volatile unsigned*) a.landed_stop == 0xffffffffu) break;
+        if ((i & 1023u) == 0u && a.landed_stop != nullptr && basalt::kernels::doorbell_load_acquire((const uint32_t*) a.landed_stop) == 0xffffffffu) break;
         __nanosleep(128);
     }
 }
@@ -415,7 +424,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     __shared__ uint16_t s_gs[kDmGlueExperts];
     __shared__ int2 s_wtot[kDmWarps];
     __shared__ int s_dup;
-    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    alignas(16) __shared__ uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
     const int tid = threadIdx.x, n = a.n_tok * a.k;
     const bool lead = blockIdx.x == 0;
     if (!lead) pdl_trigger();   // the lead block lets the SwiGLU and down launches start once the plan is out
@@ -425,10 +434,12 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
             dm_glue_ring_pub(a.ring, a.xq, tid, (int32_t*) s_tab, true);
             return;
         }
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
             asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
             if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
         }
+#endif
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
         return;
@@ -438,8 +449,10 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
     if (tid == 0) s_dup = 0;
     const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, tid);
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+#endif
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     __syncthreads();   // the masks are zero before any entry marks one
     pdl_wait();
@@ -545,7 +558,11 @@ template<int TG, int TU = TG> int dm_glue_blocks() {
 __device__ unsigned int g_dm_glue1_work[2];
 
 template<int TG>
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, 2) dm_glue_gu1_kernel(DmGlueArgs a, NativeExpertLayout L,
+#else
 __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, NativeExpertLayout L,
+#endif
                                                              float* __restrict__ gate, float* __restrict__ up,
                                                              block_q8_1* __restrict__ hq);
 
@@ -553,8 +570,8 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
 // native_gu_multi_kernel's body for block row `rb` of one group (entries [e0, e1)): the same calls in the same order.
 // gate/up row `row` (0 .. 2 n_ff: gate rows, then up rows) at `wr`, for entries [e0, e1)
 // `blob` is the expert's blob (its output scales: expert_out_scale).
-template<int TG, bool STAGE_GRID>
-__device__ __forceinline__ void dm_gu_row(const uint8_t* wr, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
+template<int TG, bool STAGE_GRID, typename TokT = int32_t>
+__device__ __forceinline__ void dm_gu_row(const uint8_t* wr, int row, int e0, int e1, const TokT* __restrict__ ent_tok,
                                           const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                           float* __restrict__ gate, float* __restrict__ up, const uint32_t* s_grid,
                                           int lane, unsigned long long blob) {
@@ -592,8 +609,8 @@ __device__ __forceinline__ void dm_gu_row(const uint8_t* wr, int row, int e0, in
 }
 
 // TU: the up rows' type; a mixed layer's up rows read their grid from the device table (s_grid is the gate's)
-template<int TG, bool STAGE_GRID, int TU = TG>
-__device__ __forceinline__ void dm_gu_item(const uint8_t* blob, int e0, int e1, const int32_t* __restrict__ ent_tok,
+template<int TG, bool STAGE_GRID, int TU = TG, typename TokT = int32_t>
+__device__ __forceinline__ void dm_gu_item(const uint8_t* blob, int e0, int e1, const TokT* __restrict__ ent_tok,
                                            const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, int rb,
                                            float* __restrict__ gate, float* __restrict__ up, const uint32_t* s_grid,
                                            int warp, int lane) {
@@ -612,11 +629,15 @@ __device__ __forceinline__ void dm_gu_item(const uint8_t* blob, int e0, int e1, 
 }
 
 template<int TG>
+#if defined(__HIPCC__) && !defined(__gfx1200__) && !defined(__gfx1201__)
+__global__ void __launch_bounds__(256, 2) dm_glue_gu1_kernel(DmGlueArgs a, NativeExpertLayout L,
+#else
 __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, NativeExpertLayout L,
+#endif
                                                              float* __restrict__ gate, float* __restrict__ up,
                                                              block_q8_1* __restrict__ hq) {
     (void) hq;
-    __shared__ int32_t s_ids[kDmCap], s_start[kDmCap + 1], s_tok[kDmCap];
+    __shared__ int16_t s_ids[kDmCap], s_start[kDmCap + 1], s_tok[kDmCap];
     __shared__ unsigned long long s_ptr[kDmCap];
     constexpr int kDmWarps = kDmCap / 32;
     __shared__ uint32_t s_tab[kDmGlueExperts];
@@ -651,10 +672,12 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
             finish();
             return;
         }
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
         if (tid < 32 && tid * 32 < a.n_expert) {   // the layer's residency rows into L2
             asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res0 + tid * 32));
             if (a.ring.res1 != nullptr) asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ring.res1 + tid * 32));
         }
+#endif
         pdl_wait();
         dm_glue_ring(a.ring, a.xq, tid);
         return;
@@ -664,8 +687,10 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     if (tid == 0) dm_landed_read(a, lw_need, lw_have);
     for (int i = tid; i < a.n_expert; i += 256) s_tab[i] = 0u;
     if (tid == 0) s_dup = 0;
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
     if (tid == 0 && wb * 16 < a.n_expert)   // the layer's table into L2
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + wb * 16));
+#endif
     const int tok = tid / a.k, warp = tid >> 5, lane = tid & 31;
     if (counted) {   // xq and the ids are out once both counts are in
         if (tid == 0) {
@@ -682,7 +707,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     const int32_t e0 = tid < n ? __ldcg(a.ids + tid) : -1;
     const bool inr = e0 >= 0 && e0 < a.n_expert;
     const unsigned long long praw = inr ? a.ptab[e0] : 0ull;
-    if (tid < n) s_ids[tid] = e0;
+    if (tid < n) s_ids[tid] = (int16_t) e0;
     if (inr && (atomicOr(&s_tab[e0], 1u << tok) >> tok & 1u) != 0u) s_dup = 1;
     __syncthreads();
     bool dup = false;
@@ -716,12 +741,12 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     if (is_first) {
         const int gi = g0 + __popc(fb & ((1u << lane) - 1u)), gs = e_off + cinc - gcnt;
         s_ptr[gi] = praw;
-        s_start[gi] = gs;
+        s_start[gi] = (int16_t) gs;
         int r = 0;
-        for (uint32_t m = bits; m != 0u; m &= m - 1u) s_tok[gs + r++] = __ffs(m) - 1;
+        for (uint32_t m = bits; m != 0u; m &= m - 1u) s_tok[gs + r++] = (int16_t) (__ffs(m) - 1);
         s_gs[e0] = (uint16_t) gs;
     }
-    if (tid == 0) s_start[ng] = ne;
+    if (tid == 0) s_start[ng] = (int16_t) ne;
     __syncthreads();
     if (lead) {
         DmPlan* P = a.plan;
@@ -969,9 +994,13 @@ struct DmWatch {
 };
 
 __device__ __forceinline__ unsigned long long dm_now() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return (unsigned long long) wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 
 // The first block to give up raises the abort word and writes the record: reason (1 a wait past kDmWaitLimitNs,
@@ -1010,7 +1039,7 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
                                            unsigned int want, uint32_t phase, int g, bool limit) {
     unsigned int v, spins = 0;
     unsigned long long t0 = 0;
-    while ((v = *(const volatile unsigned int*) word) < want) {
+    while ((v = basalt::kernels::doorbell_load_acquire((const uint32_t*) word)) < want) {
         __nanosleep(20);
         if ((++spins & 255u) != 0u) continue;
         if (*(volatile unsigned int*) w.abort != 0u) return false;
@@ -1097,7 +1126,7 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
         if (g != g_waited) {
             if (tid == 0) {
                 if (watch == nullptr) {
-                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nrb) __nanosleep(20);
+                    while (basalt::kernels::doorbell_load_acquire((const uint32_t*) (done + g)) < (unsigned int) nrb) __nanosleep(20);
                     __threadfence();
                 } else if (!dm_wait_ge(*watch, &sm, done + g, (unsigned int) nrb, 1u, g, true)) {
                     sm.stop = 1;   // the window is aborted: its rows are not needed
@@ -1176,6 +1205,29 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
 
 // dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
 // then the down phase of its down format.
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+// Keep each format instantiation out-of-line in dm_experts_any on HIP: inlining all 23 bodies
+// into one switch causes AMDGPU backend miscompilation (GPU hang) and multi-minute compiles,
+// while single-format kernels (dm_vram_kernel<TG, TD>) keep calling dm_experts_gu/down inline.
+template<int TG, bool Q2 = false, int TU = TG>
+__device__ __noinline__ DmGuItems dm_experts_gu_ni(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L,
+                                                   float* gate, float* up, unsigned int* done, int b, int nb,
+                                                   bool gu2) {
+    return dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+}
+template<int TD>
+__device__ __noinline__ void dm_experts_down_ni(DmShared& sm, const NativeExpertLayout& L, float* gate, float* up,
+                                                float* out, unsigned int* done, int b, int nb, DmGuItems gu,
+                                                const DmWatch* watch) {
+    dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch);
+}
+#define DM_EXPERTS_GU_CALL   dm_experts_gu_ni
+#define DM_EXPERTS_DOWN_CALL dm_experts_down_ni
+#else
+#define DM_EXPERTS_GU_CALL   dm_experts_gu
+#define DM_EXPERTS_DOWN_CALL dm_experts_down
+#endif
+
 template<bool Q2 = false>
 __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
@@ -1185,26 +1237,28 @@ __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeE
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
 #define DM_MIX_GU(TG, TU, TD) \
-            case TG * 100 + TU: gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+            case TG * 100 + TU: gu = DM_EXPERTS_GU_CALL<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_MIX(DM_MIX_GU)
 #undef DM_MIX_GU
             default: break;
         }
     } else {
         switch (L.gu_type) {
-#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu<TG, Q2>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+#define DM_GU_CASE(TG) case TG: gu = DM_EXPERTS_GU_CALL<TG, Q2>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_GU_FMTS(DM_GU_CASE)
 #undef DM_GU_CASE
             default: break;
         }
     }
     switch (L.d_type) {
-#define DM_D_CASE(TD) case TD: dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
+#define DM_D_CASE(TD) case TD: DM_EXPERTS_DOWN_CALL<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
         DM_D_FMTS(DM_D_CASE)
 #undef DM_D_CASE
         default: break;
     }
 }
+#undef DM_EXPERTS_GU_CALL
+#undef DM_EXPERTS_DOWN_CALL
 
 // The last block of a launch (or of a peer ring) to arrive: zero the group counters for the next one.
 __device__ __forceinline__ bool dm_arrive(unsigned int* arrive, unsigned int target, unsigned int* done, int ng) {
@@ -1232,7 +1286,11 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
         bool ok = true;
         unsigned int v, spins = 0;
         while (true) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+            v = __atomic_load_n(bar, __ATOMIC_ACQUIRE);
+#else
             asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
+#endif
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
@@ -1254,7 +1312,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
 constexpr int kDmWarmGo = 3, kDmWarmArr = 4, kDmWarmRing = 5, kDmWarmN = 6, kDmWarmSink = 7;
 constexpr int kDmWarmTok = 5;   // tokens of a ring the predictor reads
 
-__device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return *(const volatile unsigned int*) p; }
+__device__ __forceinline__ unsigned int dm_ld(const unsigned int* p) { return basalt::kernels::doorbell_load_acquire((const uint32_t*) p); }
 
 // Between ring `next - 1` (rows xq of n_tok tokens, layer `layer`) and ring `next` (layer + 1), on blocks 1..nb-1
 // while block 0 waits for the next doorbell, once every block has left the ring: the router of layer + 1 on these
@@ -1533,7 +1591,7 @@ constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL 
 // The TMA bulk-copy pipeline (mbarrier + cp.async.bulk + the cluster fence) needs sm_90: a build for an
 // older peer card compiles none of it, and the host side must not choose kind 1 there (the plain kernel
 // path below covers the same formats).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)
 constexpr int kTmaGuRows = 8, kTmaDownRows = 32;
 
 constexpr int kDmTmaCap = 128;   // static shared-memory budget keeps TMA tables at 128 entries
@@ -1614,7 +1672,7 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
             const int e0 = sm.start[g], e1 = sm.start[g + 1];
             if (g != g_staged) {
                 if (tid == 0) {
-                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nga) __nanosleep(20);
+                    while (basalt::kernels::doorbell_load_acquire((const uint32_t*) (done + g)) < (unsigned int) nga) __nanosleep(20);
                     __threadfence();
                 }
                 __syncthreads();
@@ -1732,7 +1790,7 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
                                                     NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
     const int ng = plan->counts[0];
     if ((int) blockIdx.y >= ng) return;
-    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    alignas(16) __shared__ uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.x * (GU_ROWS * NR) + warp;
@@ -1791,7 +1849,7 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
     }
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA kernel exists on this build
 template<int TG, int TD>
 int dm_vram_tma_blocks() {
     static int known[64] = {};

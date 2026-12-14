@@ -14,8 +14,13 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/log.hpp"
 
+#if defined(BASALT_BACKEND_HIP)
+#include <hipcub/block/block_scan.hpp>
+namespace cub = hipcub;
+#else
 #include <cub/block/block_scan.cuh>
-#include <cuda_runtime.h>
+#endif
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdint>
 #include <cstdlib>

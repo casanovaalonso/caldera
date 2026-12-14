@@ -4,9 +4,8 @@
 #define GGML_COMMON_DECL_CPP
 #include "basalt/ggml/ggml_common.h"
 
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -36,9 +35,7 @@ double ue8m0_d(uint8_t u) {
     return std::ldexp(1.0, (int) u - 127);
 }
 double h2d(uint16_t u) {
-    __half_raw r;
-    r.x = u;
-    return (double) __half2float(__half(r));
+    return (double) basalt::kernels::f32_from_f16(u);
 }
 void fill_blocks(std::vector<uint8_t>& buf, uint64_t seed) {
     uint64_t x = seed * 0x9E3779B97F4A7C15ull + 1;

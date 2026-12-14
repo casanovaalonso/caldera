@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include "basalt/gpu/runtime.hpp"
 
 /// Byte `index` of a packed word by shift: bytes of a register value are taken this way, not through a byte pointer.
 __device__ __forceinline__ uint32_t packed_byte(uint32_t word, int index) { return (word >> (8 * index)) & 0xffu; }

@@ -1,5 +1,5 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"

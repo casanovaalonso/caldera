@@ -80,7 +80,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         // the rows' write, post-ops, history advance and snapshots in two launches, the value projection on the side
         // stream beside the key's
         cudaStream_t pside = v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_;
+        #if defined(BASALT_BACKEND_HIP)
+        const bool ple_fork = false;
+#else
         const bool ple_fork = !v_.prof_on_ && pside != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+#endif
         if (ple_side) {
             cudaStreamWaitEvent(cs, v_.ev_ple_join_, 0);
             ple_open = false;
@@ -292,8 +296,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
+#if defined(BASALT_BACKEND_HIP) && defined(_WIN32)
+    const bool sh_fork = false;
+#else
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
+#endif
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
     const bool pk_ring = dm && sh_fork && sh_stream == v_.sh_hi_ && v_.ring_hi_ != nullptr;

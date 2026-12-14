@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"

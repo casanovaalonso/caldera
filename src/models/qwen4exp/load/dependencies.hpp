@@ -91,7 +91,7 @@
 #include <cerrno>
 #include <cstddef>   // std::ptrdiff_t
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <array>
 #include <chrono>

@@ -2,7 +2,7 @@
 // (projection and sigmoids, no softmax and no Sinkhorn) and of the final head.
 #include "basalt/kernels/mhc.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <stdexcept>
 

@@ -175,7 +175,7 @@ Flow Request::complete() {
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
             if (basalt::core::diagnostics().decode_timing) {
-                sl.decode_timing.emplace();
+                sl.decode_timing = std::decay_t<decltype(*sl.decode_timing)>{};
                 sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
                 sl.decode_timing->first_tokens = sl.produced;
             }

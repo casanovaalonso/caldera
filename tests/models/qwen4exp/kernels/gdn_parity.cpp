@@ -20,7 +20,7 @@
 // filled with a value that encodes its own coordinates.
 #include "basalt/models/qwen4exp/kernels/gdn.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <cmath>
 #include <cstdio>

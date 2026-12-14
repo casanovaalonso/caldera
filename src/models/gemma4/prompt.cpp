@@ -69,12 +69,12 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     a4x_ = c.take<uint8_t>(fp4::token_bytes((int64_t) C, 2 * (int64_t) E)), gsx_ = c.take<float>(C);
     a4h_ = c.take<uint8_t>(fp4::a4_bytes((int64_t) P, 2 * (int64_t) ((Fe + 127) / 128 * 128), (int) NE));
     gsh_ = c.take<float>(fp4::scale_count((int64_t) P, (int) NE));
-    h_ = c.take<float>(P * Fe), ex_ = c.take<float>(P * E);
+    const size_t Fk = (Fe + 127) / 128 * 128;   // padded width (16B aligned for fp16 H; MXFP8 pad cols stay zero)
+    h16_ = c.take<uint16_t>(P * Fk), ex_ = c.take<float>(P * E);
     if (!mxfp8) return;
-    const size_t Fk = (Fe + 127) / 128 * 128;   // an MXFP8 down reads whole 128-value blocks: H's columns past Fe stay zero
     mxx_ = c.take<uint8_t>(mx8::act_bytes((int64_t) C, (int64_t) E));
     mxh_ = c.take<uint8_t>(mx8::act_bytes((int64_t) P, (int64_t) Fk));
-    h16_ = c.take<uint16_t>(P * Fk), mx_blk_ = c.take<int32_t>(NE + 1);
+    mx_blk_ = c.take<int32_t>(NE + 1);
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8) {
@@ -281,10 +281,23 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         a.kv = caches[(size_t) l];
         if (s.one) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
-            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
-            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
-            a.sh.one = false;
-            a.kv_type = KvType::F16;
+#if defined(BASALT_BACKEND_HIP)
+            // On gfx12 (RDNA4) with FP8 KV, reading the 1-byte FP8 cache directly with hardware cvt_pk_f32_fp8
+            // cuts memory traffic 4x vs deriving separate FP16 K and V tiles (and is bitwise identical).
+            static const bool is_gfx12 = []() {
+                int dev = 0;
+                (void) cudaGetDevice(&dev);
+                cudaDeviceProp prop{};
+                return cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 12;
+            }();
+            if (!f8 || !is_gfx12)
+#endif
+            {
+                derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
+                a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
+                a.sh.one = false;
+                a.kv_type = KvType::F16;
+            }
         }
         a.out = q_;   // the projections are spent
         attn_prompt(a, rows, st);
@@ -303,8 +316,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fp8::rms_norm_quantize(x_, w.ffn_norm, eps, rows, E, act_, nullptr, st);
             const fp8::Segment gu[2] = {{w.gate.w, w.gate.rows, w.gate.scale, g_, F}, {w.up.w, w.up.rows, w.up.scale, u_, F}};
             fp8::gemm_segmented(gu, 2, E, act_, rows, fp8::Epilogue::Store, st);
-            gelu_mul(g_, u_, rows, g.n_ff, F, F, g_, st);
-            fp8::quantize(g_, rows, F, F, act_, st);
+            fp8::gelu_mul_quantize(g_, u_, rows, g.n_ff, F, F, act_, st);
             fp8::gemm(w.down.w, E, F, w.down.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
         }
         FfnEnd fe;
@@ -336,17 +348,18 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                 dn.act = mxh_, dn.act_rows = P, dn.dst_f16 = nullptr, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
                 mx8::run(dn, st);
             } else {   // NVFP4
+                const int64_t Fk = (Fe + 127) / 128 * 128;
                 fp4::plan_blocks(bounds_, NE, tile_off_, blk_off_, st);
                 fp4::quantize_tokens(xn_, rows, E, E, a4x_, gsx_, st, true);
                 fp4::Product up;
                 up.blobs = blobs, up.blk_off = blk_off_, up.blocks = fp4::max_blocks(P, NE), up.n = NE;
                 up.w_rows = 2 * Fe, up.w_cols = E, up.a4 = a4x_, up.gs = gsx_, up.bounds = bounds_, up.ids = tok_, up.tokens = rows;
-                up.swiglu = true, up.gelu = true, up.tail_off = L.bytes - 16, up.dst = h_, up.ld_dst = Fe, up.two = true;
+                up.swiglu = true, up.gelu = true, up.tail_off = L.bytes - 16, up.dst_f16 = h16_, up.ld_dst = Fk, up.two = true;
                 fp4::run(up, st);
-                fp4::quantize(h_, nullptr, bounds_, tile_off_, NE, a4h_, gsh_, Fe, Fe, P, st, true);
+                fp4::quantize_f16(h16_, bounds_, tile_off_, NE, a4h_, gsh_, Fe, Fk, P, st);
                 fp4::Product dn = up;
                 dn.swiglu = false, dn.gelu = false, dn.ids = nullptr, dn.w_off = L.down_off, dn.w_rows = E, dn.w_cols = Fe;
-                dn.a4 = a4h_, dn.gs = gsh_, dn.tile_off = tile_off_, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
+                dn.a4 = a4h_, dn.gs = gsh_, dn.tile_off = tile_off_, dn.dst_f16 = nullptr, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
                 fp4::run(dn, st);
             }
             if (staging_) {   // the buffer is free for the layer after the next

@@ -33,8 +33,13 @@
 #include "basalt/core/diag.hpp"
 #include "philox.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#include <hipcub/device/device_radix_sort.hpp>
+namespace cub = hipcub;
+#else
 #include <cub/device/device_radix_sort.cuh>
-#include <cuda_runtime.h>
+#endif
 
 #include <climits>
 #include <cmath>
@@ -1071,7 +1076,11 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 // reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
 // the same way.
 constexpr int kTailBarrier = 1;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+__device__ __forceinline__ void tail_pair_sync() { __syncthreads(); }
+#else
 __device__ __forceinline__ void tail_pair_sync() { asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+#endif
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients
@@ -1184,6 +1193,13 @@ __device__ __forceinline__ void ordered_scan(const double* a, int n, At&& at) {
 __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p, int t, int* __restrict__ out,
                                   const int* query, int nq, float* qprob) {
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if (warp > 1) {
+        tail_pair_sync();
+        tail_pair_sync();
+        return;
+    }
+#endif
     const bool mine = lane < k;
     if (warp == 1) {
         tail_pair_sync();                    // warp 0's list stage
@@ -1349,7 +1365,9 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
         wl[warp][lane] = warp_merge_tree(m);
     }
     __syncthreads();
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
     if (warp > 1) return;
+#endif
     if (warp == 0) {
         Cand w[kSortWarps];
 #pragma unroll
@@ -1941,6 +1959,10 @@ bool sampler_wide_reserve(int n_vocab, void* stream) {
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
+#if defined(BASALT_BACKEND_HIP)
+    (void) logits; (void) n_vocab; (void) out; (void) stream;
+    return false;
+#else
     if (n_tokens > 65535) return false;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built
     // for it (an older build's PTX holds a trap: the PTX version says which), and room for one cluster of kAmCtas CTAs.
@@ -1980,11 +2002,16 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         std::exit(1);
     }
     return true;
+#endif
 }
 
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
+#if defined(BASALT_BACKEND_HIP)
+    (void) logits; (void) n_vocab; (void) map; (void) out; (void) probs; (void) stream;
+    return false;
+#else
     if (n_tokens > 65535) return false;
     // per device, as in sample_greedy_cluster: 1 runs here, 2 does not
     static int ok[64] = {};
@@ -2024,6 +2051,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         std::exit(1);
     }
     return true;
+#endif
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

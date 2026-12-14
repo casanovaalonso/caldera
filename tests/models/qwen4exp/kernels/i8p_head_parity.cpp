@@ -10,7 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
 #include <cmath>

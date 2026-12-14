@@ -1,7 +1,7 @@
 // src/models/qwen4exp/kernels/fused_gdn.cu - see include/basalt/models/qwen4exp/kernels/fused_gdn.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdio>
 #include <cstdlib>

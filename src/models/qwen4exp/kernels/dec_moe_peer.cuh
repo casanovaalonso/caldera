@@ -56,8 +56,12 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
     w.mdone_m = a.mix != nullptr ? a.mdone_m : nullptr;
     auto stamp = [&](int s, int i) {
         if (a.stamps_m != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+            const unsigned long long t = (unsigned long long) wall_clock64();
+#else
             unsigned long long t;
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
             a.stamps_m[s * 8 + i] = t;
         }
     };
@@ -70,7 +74,7 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
                 if (tid == 0) {
                     uint32_t v = 0xffffffffu;
                     if (*(volatile unsigned int*) abort == 0u)
-                        while (((v = *a.mseq_m) & 0xffffu) < ring) spin_pause();
+                        while (((v = basalt::kernels::doorbell_load_acquire((const uint32_t*) a.mseq_m)) & 0xffffu) < ring) spin_pause();
                     __threadfence_system();
                     s_seq = v;
                     if (warm && s > 0)   // the warm-up stops
@@ -146,7 +150,7 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
             if (tid == 0) {
                 uint32_t v = 0xffffffffu;   // an aborted window stops here
                 if (*(volatile unsigned int*) abort == 0u)
-                    while (((v = *a.seq_m) & 0xffffu) < ring) spin_pause();
+                    while (((v = basalt::kernels::doorbell_load_acquire((const uint32_t*) a.seq_m)) & 0xffffu) < ring) spin_pause();
                 __threadfence_system();
                 s_seq = v;
                 if (warm && s > 0)   // the warm-up stops
@@ -242,8 +246,12 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
             // an abort raised meanwhile: its own store past every ring may have landed first
             if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.done_m = 0xffffffffu;
             if (a.stamps_m != nullptr) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+                const unsigned long long t = (unsigned long long) wall_clock64();
+#else
                 unsigned long long t;
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
                 a.stamps_m[s * 8 + 4] = t;
             }
         }

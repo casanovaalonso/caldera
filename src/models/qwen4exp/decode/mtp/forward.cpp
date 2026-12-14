@@ -64,7 +64,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     const int32_t* pos = pos_ + row0 * NH;
     const bool kv_fused = st_.kv_int8 && !st_.kv_q4 && !st_.kv_rot &&
                           qsa_dec_fused_supported(s);
-    const bool kv_par = par_ && full && !reuse_row && kv_fused;
+#if defined(BASALT_BACKEND_HIP)
+    constexpr bool xstream = false;   // avoid WDDM cross-stream event sync stalls on HIP
+#else
+    const bool xstream = par_;
+#endif
+    const bool kv_par = xstream && full && !reuse_row && kv_fused;
     // chain-step kernels that start while the one before them still runs (the paths below all use the fused kernels)
     const bool pdl_ok = kv_par && !st_.kv_rot && qsa_dec_fused_supported(s) &&
                         qsa_dec_attn_supported(qsa_attn_pools(st_), s) && par_ && dec_draft_hcf() && have_pre_;
@@ -93,9 +98,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
             // par_: the embedding branch on the second stream, beside the hidden one (or the hidden input the
             // previous step already computed beside its head)
-            if (par_) fork(cs);
-            const cudaStream_t ce = par_ ? cs2_ : cs;
-            uint8_t* const xqe = par_ ? xq2_ : xq_;
+            if (xstream) fork(cs);
+            const cudaStream_t ce = xstream ? cs2_ : cs;
+            uint8_t* const xqe = xstream ? xq2_ : xq_;
             pscope(true);   // the embedding branch follows the fork
             if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
                 ne->gather_dev(tok_, T, emb_, ce);
@@ -110,8 +115,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             native_quantize_q8_1(en_, xqe, (int) N, T, ce);
             native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xqe, e2_, (int) N, (int) N, T, ce);
             pscope_off();
-            if (!(have_pre_ && full)) record_hidden(Rin_, T, xq_, cs);
-            if (par_) join(cs);
+            if (!(have_pre_ && xstream && full)) record_hidden(Rin_, T, xq_, cs);
+            if (xstream) join(cs);
             // the round's catch-up brings the attention weights into L2; a chain step prefetches none, so with its
             // query and head weights streamed the layer's other weights stay in L2 from step to step
             if (!full) pf_fork(cs);
@@ -145,7 +150,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             if (!q8_done) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
             // K/V on the second stream, beside Q (a round's catch-up: beside the draft row's query, joined before its
             // attention)
-            kv_side = kv_par || (kv_defer_ && !full && par_ && kv_fused);
+            kv_side = kv_par || (kv_defer_ && !full && xstream && kv_fused);
             if (kv_side) fork(cs);
             const cudaStream_t ckv = kv_side ? cs2_ : cs;
             pscope(true);   // the K/V branch follows the fork
@@ -253,7 +258,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         pscope_off();
         // ---- MoE: router, the resident experts, the shared expert, the combine, the write
         // par_: the shared expert on the second stream, beside the router and the routed experts
-        const bool sh_par = par_;
+        const bool sh_par = xstream;
         if (sh_par) fork(cs);
         for (int t = 0; t < T && !routed; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
@@ -295,7 +300,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // pre_next_: the next chain step's hidden input from this row's final residual (what the step end hands on),
         // on the second stream beside the mixer read and the head; joined by the caller
         auto fork_next_hidden = [&] {
-            if (!(pre_next_ && par_ && T == 1)) return;
+            if (!(pre_next_ && xstream && T == 1)) return;
             fork(cs);
             record_hidden(R_, 1, xq2_, cs2_);
             fork_open_ = true;

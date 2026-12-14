@@ -10,15 +10,25 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
+#if defined(BASALT_BACKEND_HIP)
+#include <hip/hip_cooperative_groups.h>
+#else
 #include <cooperative_groups.h>
+#endif
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+bool hc8_gr_read_multi(const FusedGrArgs*, int, int64_t, int64_t, void*) { return false; }
+}  // namespace basalt::kernels
+#else
 namespace {
 
 constexpr int MT = kHc8MaxT;
@@ -381,3 +391,4 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 }
 
 }  // namespace basalt::kernels
+#endif  // !BASALT_BACKEND_HIP

@@ -33,7 +33,8 @@ void wait_abort_clear();
 
 }  // namespace basalt::kernels
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include "basalt/gpu/runtime.hpp"
 namespace basalt::kernels {
 
 __device__ __forceinline__ unsigned long long wait_abort_code_of(unsigned who, unsigned kind, unsigned line, unsigned block) {
@@ -45,12 +46,19 @@ __device__ __forceinline__ unsigned long long wait_abort_code_of(unsigned who, u
 static __device__ __noinline__ bool wait_give_up(unsigned long long* word, unsigned long long elapsed,
                                                  unsigned long long bound, unsigned long long code) {
     if (word == nullptr) return elapsed > bound;
+#if defined(__HIPCC__)
+    if (__hip_atomic_load(word, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0) return true;
+    if (elapsed <= bound) return false;
+    __hip_atomic_store(word, code, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    return true;
+#else
     volatile unsigned long long* w = word;
     if (*w != 0) return true;
     if (elapsed <= bound) return false;
     *w = code;
     __threadfence_system();
     return true;
+#endif
 }
 
 }  // namespace basalt::kernels

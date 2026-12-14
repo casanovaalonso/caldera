@@ -8,10 +8,11 @@
 #include "basalt/kernels/gdn_commit.cuh"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/draft_cum.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -259,17 +260,29 @@ __device__ __forceinline__ uint32_t* ctl_word(CommitCtl* c, int set, int which) 
     return c->w + (size_t) (set * 4 + which) * kCtlWords;
 }
 __device__ __forceinline__ uint32_t ld_acquire(const uint32_t* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
     uint32_t v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 __device__ __forceinline__ void st_release(uint32_t* p, uint32_t v) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned long long globaltimer() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return (unsigned long long) wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 // Block-wide wait until *p == want, bounded (wait_abort.hpp): a commit that never ran sets the abort word and the
 // wait falls through instead of hanging.
@@ -494,7 +507,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;
@@ -1179,8 +1194,8 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
                         plan_err, tally);
 }
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
-    if (*skip == value) return;
-    while (*flag < value) spin_pause();
+    if (doorbell_load_acquire((const uint32_t*) skip) == value) return;
+    while (doorbell_load_acquire((const uint32_t*) flag) < value) spin_pause();
     __threadfence_system();
 }
 __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
@@ -1271,8 +1286,12 @@ void ple_hist_scatter(float* const* slots, const float* work, const SegRow* rows
 
 // a GPU timestamp (ns, %globaltimer) into buf[i] - the verify window's stage profiler
 namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const unsigned long long t = (unsigned long long) wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     buf[i] = t;
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {

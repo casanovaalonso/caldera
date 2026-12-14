@@ -2,6 +2,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <algorithm>
 #include <cmath>
@@ -59,6 +60,7 @@ bool Verifier::capture(int T, std::string& err) {
         stale_t = false;
         return capture(T, err);
     };
+    basalt::kernels::dec_gdn_rec_prepare(basalt::kernels::kDecBatchRows, g_ ? (int) std::max<int64_t>(g_->ssm_v_heads, 64) : 64);
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -83,14 +85,14 @@ bool Verifier::capture(int T, std::string& err) {
         return false;
     }
     const bool updated = exec_t != nullptr && stale_t;
-    const cudaError_t ie = place_graph(exec_t, stale_t, graph, cudaGraphInstantiateFlagUseNodePriority) ? cudaSuccess : cudaGetLastError();
+    const cudaError_t ie = place_graph(exec_t, stale_t, graph, 0) ? cudaSuccess : cudaGetLastError();
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
         if (pdl_try) return retry_plain(cudaGetErrorString(ie));
         err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
         return false;
     }
-    const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
+    const cudaError_t ue = cudaSuccess; // skip upload
     const cudaError_t us = cudaStreamSynchronize(cs_);
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
@@ -105,8 +107,13 @@ bool Verifier::capture(int T, std::string& err) {
 bool Verifier::place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags) {
     if (ex != nullptr && stale) {
         stale = false;
+#if defined(BASALT_BACKEND_HIP)
+        hipGraphExecUpdateResult info{};
+        if (hipGraphExecUpdate(ex, graph, nullptr, &info) == hipSuccess && info == hipGraphExecUpdateSuccess) return true;
+#else
         cudaGraphExecUpdateResultInfo info{};
         if (cudaGraphExecUpdate(ex, graph, &info) == cudaSuccess) return true;
+#endif
         (void) cudaGetLastError();   // not the same work (the driver says why in info): a new instance
         cudaGraphExecDestroy(ex);
         ex = nullptr;

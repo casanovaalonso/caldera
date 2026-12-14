@@ -6,7 +6,7 @@
 //     build/hc_fp8_mix_parity
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <cstdint>
 #include <cstdio>

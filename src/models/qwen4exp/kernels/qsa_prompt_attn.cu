@@ -9,8 +9,11 @@
 #include "fwht256.cuh"   // fwht256_regs, which the body's gated NVFP4 kernel rotates q and its output with (the body
                           // is included inside a namespace, so the header comes in here)
 
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/gpu/hip_mma.cuh"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 #include <atomic>
 #include <cmath>
 

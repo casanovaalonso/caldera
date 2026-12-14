@@ -3,7 +3,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <chrono>
 #include <mutex>
 #include <stdexcept>

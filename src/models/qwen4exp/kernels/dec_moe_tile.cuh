@@ -56,7 +56,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
         if (tile != waited) {
             if (tid == 0) {
                 if (watch == nullptr) {
-                    while (*(volatile unsigned int*) (done + tile) < (unsigned int) kGu) __nanosleep(20);
+                    while (basalt::kernels::doorbell_load_acquire((const uint32_t*) (done + tile)) < (unsigned int) kGu) __nanosleep(20);
                     __threadfence();
                 } else if (!dm_wait_ge(*watch, &sm, done + tile, (unsigned int) kGu, 1u, tile, true)) {
                     sm.stop = 1;   // the window is aborted: its rows are not needed

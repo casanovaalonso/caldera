@@ -23,7 +23,7 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>

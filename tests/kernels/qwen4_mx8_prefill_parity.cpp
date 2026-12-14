@@ -13,7 +13,7 @@
 // Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>

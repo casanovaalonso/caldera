@@ -10,7 +10,7 @@
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <string>
 
 namespace basalt::program::cli {

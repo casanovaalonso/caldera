@@ -15,6 +15,9 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#endif
 
 
 #include <cfloat>
@@ -308,6 +311,15 @@ __device__ __forceinline__ int swiz_idx128(int row, int col8) {
     return row * kIdxTcDim + ((col8 ^ (row & 7)) << 3);
 }
 
+#if defined(__HIPCC__)
+__device__ __forceinline__ void ldsm4_idx(uint32_t d[4], const void* p) {
+    basalt::gpu::ldmatrix_x4(d[0], d[1], d[2], d[3], p);
+}
+
+__device__ __forceinline__ void mma16816_bf16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    basalt::gpu::mma_m16n8k16_f32_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+}
+#else
 __device__ __forceinline__ void ldsm4_idx(uint32_t d[4], const void* p) {
     const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -320,6 +332,7 @@ __device__ __forceinline__ void mma16816_bf16(float c[4], const uint32_t a[4], u
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#endif
 
 __device__ __forceinline__ uint4 f8_to_bf16x8(const float k[8]) {
     const __nv_bfloat162 b0 = __floats2bfloat162_rn(k[0], k[1]);

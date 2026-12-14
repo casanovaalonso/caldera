@@ -4,7 +4,9 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +26,9 @@ int ggml_cuda_get_device() {
 }
 
 void ggml_cuda_func_load(const void * symbol) {
+#if defined(BASALT_BACKEND_HIP)
+    (void) symbol;
+#else
     using Load = CUresult (CUDAAPI *)(CUfunction);
     static const Load load = [] {
         void * p = nullptr;
@@ -39,6 +44,7 @@ void ggml_cuda_func_load(const void * symbol) {
     CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
     if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
         GGML_ABORT("cannot load a kernel (cuFuncLoad)");
+#endif
 }
 
 const ggml_cuda_device_info & ggml_cuda_info() {
@@ -56,7 +62,11 @@ const ggml_cuda_device_info & ggml_cuda_info() {
                 return v;
             };
             auto & d = in.devices[id];
+#if defined(BASALT_BACKEND_HIP)
+            d.smpbo = (size_t) attr(hipDeviceAttributeMaxSharedMemoryPerBlock);
+#else
             d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
+#endif
             d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
             d.warp_size = attr(cudaDevAttrWarpSize);
         }

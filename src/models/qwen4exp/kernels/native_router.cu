@@ -23,7 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "resident_plan.cuh"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
@@ -255,6 +255,128 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
         counts[2] = 0;
     }
 }
+// Medium window (33..64 entries, n_tok <= kGroupMaxEntries, n_expert <= 512): each token is routed by its own warp
+// (dim3(32, n_tok), <= 256 threads) so every expert appears at most n_tok <= kGroupMaxEntries times (1 group per
+// expert). Warp 0 plans both 32-entry chunks with 3 KB LDS and a single block barrier instead of 1024 threads / 29 KB LDS.
+template <int REG, int KT, bool NORM>
+__launch_bounds__(256, 1)
+__global__ void route_plan_mid(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                               int n_tok, ResidentPlanArgs p) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ int16_t s_cnt[512];
+    __shared__ int16_t s_first[512];
+    __shared__ int16_t s_ent[512];
+    __shared__ int32_t s_ids[64];
+    const int lane = (int) threadIdx.x, w = (int) threadIdx.y;
+    const int tid = w * 32 + lane;
+    const int nth = (int) blockDim.y * 32;
+    for (int i = tid; i < p.n_expert; i += nth) s_cnt[i] = 0;
+    const int mine = route_row<REG, KT, NORM>(logits + (size_t) w * (REG * 32), ids + (size_t) w * KT, weights + (size_t) w * KT, lane);
+    if (lane < KT) s_ids[w * KT + lane] = mine;
+    __syncthreads();
+    if (w != 0) return;
+    const int n = n_tok * KT;
+    const int x0 = s_ids[lane];
+    const bool v1 = (lane + 32 < n);
+    const int x1 = v1 ? s_ids[lane + 32] : -1;
+    const int32_t slot0 = (x0 >= 0 && x0 < p.n_expert) ? p.res[x0] : -1;
+    const int32_t slot1 = (v1 && x1 >= 0 && x1 < p.n_expert) ? p.res[x1] : -1;
+    if (p.tally != nullptr) {
+        if (slot0 >= 0) atomicAdd(&p.tally[x0], 1u);
+        if (slot1 >= 0) atomicAdd(&p.tally[x1], 1u);
+    }
+    if (__ballot_sync(0xffffffffu, slot0 < 0 || (v1 && slot1 < 0)) != 0u) {
+        if (lane == 0) {
+            p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    // Chunk 0: entries 0..31
+    unsigned same0 = 0xffffffffu;
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = __ballot_sync(0xffffffffu, (x0 >> bit) & 1);
+        same0 &= (x0 >> bit) & 1 ? set : ~set;
+    }
+    const int r0 = __popc(same0 & ((1u << lane) - 1u));
+    if (r0 == 0) s_first[x0] = (int16_t) lane;
+    if (lane == __ffs(same0) - 1) s_cnt[x0] = (int16_t) __popc(same0);
+    __syncwarp();
+    // Chunk 1: entries 32..n-1
+    unsigned same1 = __ballot_sync(0xffffffffu, v1);
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = __ballot_sync(0xffffffffu, (x1 >> bit) & 1);
+        same1 &= (x1 >> bit) & 1 ? set : ~set;
+    }
+    int r1 = 0;
+    if (v1) {
+        const int base = (int) s_cnt[x1];
+        r1 = base + __popc(same1 & ((1u << lane) - 1u));
+        if (r1 == 0) s_first[x1] = (int16_t) (lane + 32);
+        __syncwarp(same1);
+        if (lane == __ffs(same1) - 1) s_cnt[x1] = (int16_t) (base + __popc(same1));
+    }
+    __syncwarp();
+    // Exclusive scan over first-entry indicators across both chunks
+    const bool f0 = ((int) s_first[x0] == lane);
+    const bool f1 = (v1 && (int) s_first[x1] == lane + 32);
+    const int g0 = f0 ? 1 : 0, e0 = f0 ? (int) s_cnt[x0] : 0;
+    const int g1 = f1 ? 1 : 0, e1 = f1 ? (int) s_cnt[x1] : 0;
+    int ig0 = g0, ie0 = e0, ig1 = g1, ie1 = e1;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int vg0 = __shfl_up_sync(0xffffffffu, ig0, o);
+        const int ve0 = __shfl_up_sync(0xffffffffu, ie0, o);
+        const int vg1 = __shfl_up_sync(0xffffffffu, ig1, o);
+        const int ve1 = __shfl_up_sync(0xffffffffu, ie1, o);
+        if (lane >= o) { ig0 += vg0; ie0 += ve0; ig1 += vg1; ie1 += ve1; }
+    }
+    const int tot_g0 = __shfl_sync(0xffffffffu, ig0, 31);
+    const int tot_e0 = __shfl_sync(0xffffffffu, ie0, 31);
+    const int groups = tot_g0 + __shfl_sync(0xffffffffu, ig1, 31);
+    const int grp0 = ig0 - g0, ent0 = ie0 - e0;
+    const int grp1 = tot_g0 + ig1 - g1, ent1 = tot_e0 + ie1 - e1;
+
+    const long long capx = p.capx;
+    int32_t* counts = p.plan;
+    int32_t* start = p.plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+    int32_t* start2 = p.plan + ptr_off + 4 * capx;
+    if (f0) {
+        ptr[grp0] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot0] : (size_t) slot0 * (size_t) p.blob));
+        start[grp0] = ent0;
+        s_ent[x0] = (int16_t) ent0;
+    }
+    if (f1) {
+        ptr[grp1] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot1] : (size_t) slot1 * (size_t) p.blob));
+        start[grp1] = ent1;
+        s_ent[x1] = (int16_t) ent1;
+    }
+    __syncwarp();
+    {
+        const int at0 = (int) s_ent[x0] + r0;
+        dst[at0] = lane;
+        tok[at0] = lane / KT;
+    }
+    if (v1) {
+        const int at1 = (int) s_ent[x1] + r1;
+        dst[at1] = lane + 32;
+        tok[at1] = (lane + 32) / KT;
+    }
+    if (lane == 0) {
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
 // The residency-biased router: the weights are `route`'s, the selection ranks the resident experts' probabilities times
 // `boost`. One warp a token.  `logits` (the router kernel's output) is not __restrict__: nvcc may hoist a restrict
 // const pointer's loads (ld.global.nc) above pdl_wait.
@@ -379,6 +501,13 @@ RoutePlanFn route_plan_few_fn(int n_expert, int k, bool norm) {
     if (n_expert == 256 && k == 10) return norm ? route_plan_few<8, 10, true> : route_plan_few<8, 10, false>;
     return nullptr;
 }
+RoutePlanFn route_plan_mid_fn(int n_expert, int k, bool norm) {
+    if (n_expert == 512 && k == 10) return norm ? route_plan_mid<16, 10, true> : route_plan_mid<16, 10, false>;
+    if (n_expert == 256 && k == 8) return norm ? route_plan_mid<8, 8, true> : route_plan_mid<8, 8, false>;
+    if (n_expert == 512 && k == 8) return norm ? route_plan_mid<16, 8, true> : route_plan_mid<16, 8, false>;
+    if (n_expert == 256 && k == 10) return norm ? route_plan_mid<8, 10, true> : route_plan_mid<8, 10, false>;
+    return nullptr;
+}
 using RoutePlan1Fn = void (*)(const float*, int32_t*, float*, ResidentPlanArgs);
 RoutePlan1Fn route_plan1_fn(int n_expert, int k, bool norm) {
     if (n_expert == 512 && k == 10) return norm ? route_plan1<16, 10, true> : route_plan1<16, 10, false>;
@@ -424,6 +553,9 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
                    weights, plan);
     } else if (n_tok * k <= 32) {   // every entry in one warp: one block barrier, the same plan
         launch_pdl(route_plan_few_fn(n_expert, k, norm), dim3(1), dim3(32, (unsigned) n_tok), 0,
+                   static_cast<cudaStream_t>(stream), logits, ids, weights, n_tok, plan);
+    } else if (n_tok <= kGroupMaxEntries && n_tok * k <= 64 && n_expert <= 512) {
+        launch_pdl(route_plan_mid_fn(n_expert, k, norm), dim3(1), dim3(32, (unsigned) n_tok), 0,
                    static_cast<cudaStream_t>(stream), logits, ids, weights, n_tok, plan);
     } else {
         launch_pdl(fn, dim3(1), dim3(32, kResidentPlanMax / 32), 0, static_cast<cudaStream_t>(stream), logits, ids, weights,

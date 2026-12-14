@@ -5,9 +5,12 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/gpu/hip_mma.cuh"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#endif
 #include <algorithm>
 
 #include <cfloat>
@@ -259,6 +262,13 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
         case kMoeShape: prefill_moe::swiglu_interleaved(gu, h16, n, stream); break;
         case kA3bShape: prefill_a3b::swiglu_interleaved(gu, h16, n, stream); break;
         default: prefill_flash::swiglu_interleaved(gu, h16, n, stream);
+    }
+}
+void swiglu_interleaved_grouped(const SwigluGroupItem* items, int count, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::swiglu_interleaved_grouped(items, count, stream); break;
+        case kA3bShape: prefill_a3b::swiglu_interleaved_grouped(items, count, stream); break;
+        default: prefill_flash::swiglu_interleaved_grouped(items, count, stream);
     }
 }
 void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width) {

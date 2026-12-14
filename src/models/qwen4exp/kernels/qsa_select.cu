@@ -7,7 +7,8 @@
 #include "basalt/kernels/pdl.hpp"
 #include "smem_opt_in.cuh"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/gpu/hip_mma.cuh"
 
 #include <atomic>
 #include <cfloat>
@@ -171,15 +172,26 @@ constexpr int TC_QS = IDX_HEADS * IDX_DIM + 4;   // query row stride in floats
 constexpr int TC_KS = IDX_DIM + 4;               // key row stride
 
 __device__ __forceinline__ uint32_t tf32_hi(float x) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    uint32_t u = __float_as_uint(x);
+    // Round to nearest away-from-zero in 19-bit TF32 (1 sign, 8 exp, 10 mantissa)
+    if ((u & 0x7F800000u) != 0x7F800000u) u = (u + 0x1000u) & ~0x1FFFu;
+    return u;
+#else
     uint32_t r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
     return r;
+#endif
 }
 __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    basalt::gpu::mma_m16n8k8_f32_tf32(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b[0], b[1]);
+#else
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
 }
 
 __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled, int64_t ps,
@@ -222,7 +234,11 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
         const float* kr = sK + (warp * 8 + gid) * TC_KS;
+#if defined(__HIPCC__)
+#pragma unroll 1
+#else
 #pragma unroll 4
+#endif
         for (int k0 = 0; k0 < IDX_DIM; k0 += 8) {
             const float kx0 = kr[k0 + tig], kx1 = kr[k0 + tig + 4];
             uint32_t bh[2], bl[2];
@@ -309,18 +325,32 @@ constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (c
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
 __device__ __forceinline__ uint32_t bf2(float lo, float hi) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const __hip_bfloat162 b = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&b);
+#else
     uint32_t r;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
+#endif
 }
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    basalt::gpu::mma_m16n8k16_f32_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
-__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#define BASALT_BF_LB __launch_bounds__(256, 1)
+#else
+#define BASALT_BF_LB __launch_bounds__(256, 2)
+#endif
+__global__ void BASALT_BF_LB block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
@@ -337,6 +367,43 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     const int64_t hi = s_hi < reach ? s_hi : reach;
     const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
     if (first >= hi) return;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using v8bf16 = __bf16 __attribute__((ext_vector_type(8)));
+    using v8f32  = float  __attribute__((ext_vector_type(8)));
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int r_a = warp * 16 + l_r;
+    const int64_t qa_row = q0 + (r_a >> 2);
+    const float* qp = q_idx + (qa_row < nq ? qa_row : 0) * IDX_HEADS * IDX_DIM + (r_a & 3) * IDX_DIM;
+    v8bf16 qa_w[IDX_DIM / 16];
+#pragma unroll
+    for (int k = 0; k < IDX_DIM / 16; ++k) {
+        uint32_t u[4] = {0u, 0u, 0u, 0u};
+        if (qa_row < nq) {
+            const float4 v0 = *reinterpret_cast<const float4*>(qp + k * 16 + l_h * 8);
+            const float4 v1 = *reinterpret_cast<const float4*>(qp + k * 16 + l_h * 8 + 4);
+            u[0] = bf2(v0.x, v0.y); u[1] = bf2(v0.z, v0.w);
+            u[2] = bf2(v1.x, v1.y); u[3] = bf2(v1.z, v1.w);
+        }
+        __builtin_memcpy(&qa_w[k], u, 16);
+    }
+    const int64_t qout0 = q0 + warp * 4 + l_h * 2;
+    const int64_t qout1 = qout0 + 1;
+    const int nbid0 = qout0 < nq ? steps[qout0 * kStepCount + kStepNBid] : 0;
+    const int nbid1 = qout1 < nq ? steps[qout1 * kStepCount + kStepNBid] : 0;
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+    using v16bf16 = __bf16 __attribute__((ext_vector_type(16)));
+    using v8f32   = float  __attribute__((ext_vector_type(8)));
+    const int l_r = lane & 15, l_h = lane >> 4;
+    const int r_a = warp * 16 + l_r;
+    const int64_t qa_row = q0 + (r_a >> 2);
+    const float* qp = q_idx + (qa_row < nq ? qa_row : 0) * IDX_HEADS * IDX_DIM + (r_a & 3) * IDX_DIM;
+    int nbid_q[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int64_t qr = q0 + warp * 4 + q;
+        nbid_q[q] = qr < nq ? steps[qr * kStepCount + kStepNBid] : 0;
+    }
+#else
     // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
     uint32_t qa[IDX_DIM / 16][4];
     int nbid[2];
@@ -356,6 +423,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 qa[k][half + 2 * col] = bf2(v.x, v.y);
             }
     }
+#endif
     // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
     // under this stage's MMAs, then go to the other buffer
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
@@ -383,8 +451,76 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     int buf = 0;
     for (int64_t b0 = first; b0 < hi; b0 += stride) {
         const bool more = b0 + stride < hi;
+#if !(defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103))
         if (more) load(b0 + stride);
+#endif
         const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        v8f32 acc[BF_NB / 16];
+#pragma unroll
+        for (int n = 0; n < BF_NB / 16; ++n) acc[n] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+#pragma unroll
+            for (int n = 0; n < BF_NB / 16; ++n) {
+                const v8bf16 kb = *reinterpret_cast<const v8bf16*>(keys + (n * 16 + l_r) * BF_KS + k * 16 + l_h * 8);
+                acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa_w[k], kb, acc[n]);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < BF_NB / 16; ++n) {
+            const int64_t b = b0 + n * 16 + l_r;
+            if (b < max_blocks) {
+                if (qout0 < nq && b < nbid0)
+                    out[qout0 * max_blocks + b] = fmaxf(acc[n][0], 0.f) + fmaxf(acc[n][1], 0.f) +
+                                                  fmaxf(acc[n][2], 0.f) + fmaxf(acc[n][3], 0.f);
+                if (qout1 < nq && b < nbid1)
+                    out[qout1 * max_blocks + b] = fmaxf(acc[n][4], 0.f) + fmaxf(acc[n][5], 0.f) +
+                                                  fmaxf(acc[n][6], 0.f) + fmaxf(acc[n][7], 0.f);
+            }
+        }
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+        v8f32 acc[BF_NB / 16];
+#pragma unroll
+        for (int n = 0; n < BF_NB / 16; ++n) acc[n] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+            uint32_t u[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            if (qa_row < nq) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float4 v = __ldg(reinterpret_cast<const float4*>(qp + k * 16 + c * 4));
+                    u[2 * c]     = bf2(v.x, v.y);
+                    u[2 * c + 1] = bf2(v.z, v.w);
+                }
+            }
+            v16bf16 qa_k;
+            __builtin_memcpy(&qa_k, u, 32);
+#pragma unroll
+            for (int n = 0; n < BF_NB / 16; ++n) {
+                const uint4 k0 = *reinterpret_cast<const uint4*>(keys + (n * 16 + l_r) * BF_KS + k * 16);
+                const uint4 k1 = *reinterpret_cast<const uint4*>(keys + (n * 16 + l_r) * BF_KS + k * 16 + 8);
+                uint4 kpair[2] = {k0, k1};
+                v16bf16 kb;
+                __builtin_memcpy(&kb, kpair, 32);
+                acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa_k, kb, acc[n]);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < BF_NB / 16; ++n) {
+            const int64_t b = b0 + n * 16 + l_r;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float s_val = fmaxf(acc[n][2 * q], 0.f) + fmaxf(acc[n][2 * q + 1], 0.f);
+                s_val += __shfl_xor_sync(0xffffffffu, s_val, 16);
+                if (l_h == 0 && b < max_blocks) {
+                    const int64_t qr = q0 + warp * 4 + q;
+                    if (qr < nq && b < nbid_q[q])
+                        out[qr * max_blocks + b] = s_val;
+                }
+            }
+        }
+#else
         float acc[BF_NB / 8][4];
 #pragma unroll
         for (int n = 0; n < BF_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
@@ -410,7 +546,13 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                     out[qrow[half] * max_blocks + b] = v;
             }
         }
-        if (more) store(1 - buf);
+#endif
+        if (more) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+            load(b0 + stride);
+#endif
+            store(1 - buf);
+        }
         __syncthreads();
         buf = 1 - buf;
     }
@@ -786,12 +928,21 @@ struct XorTree<C, 0> {
     static __device__ __forceinline__ void run(float*, int) {}
 };
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+}
+__device__ __forceinline__ void cp_async_commit() {}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {}
+#else
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+#endif
 
 // Block scores with the queries in registers (a lane holds its four dims of every head and query), a warp per key
 // block: the dot products of all NQ queries go through one transposed butterfly (XorTree) with no branch between the
@@ -1405,6 +1556,9 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
         ok[dev].store(okv, std::memory_order_release);
     }
     if (okv != 1) return false;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return false;
+#else
     cudaLaunchConfig_t cfg{};
     cudaLaunchAttribute at[2];
     at[0].id = cudaLaunchAttributeClusterDimension;
@@ -1424,6 +1578,7 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     const cudaError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;
+#endif
 }
 }  // namespace
 
@@ -1872,7 +2027,11 @@ __device__ __forceinline__ void tp_rescore_stage(int64_t qi, const float* __rest
         float acc[IDX_HEADS][4];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
+#if defined(BASALT_HIP_GFX12)
+#pragma unroll 1
+#else
 #pragma unroll 4
+#endif
         for (int k0 = 0; k0 < IDX_DIM; k0 += 8) {
             const float kx0 = bcol >= 0 ? kr[k0 + tig] : 0.f, kx1 = bcol >= 0 ? kr[k0 + tig + 4] : 0.f;
             uint32_t bh[2], bl[2];
@@ -1880,7 +2039,11 @@ __device__ __forceinline__ void tp_rescore_stage(int64_t qi, const float* __rest
             bh[1] = tf32_hi(kx1);
             bl[0] = tf32_hi(kx0 - __uint_as_float(bh[0]));
             bl[1] = tf32_hi(kx1 - __uint_as_float(bh[1]));
+#if defined(BASALT_HIP_GFX12)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int h = 0; h < IDX_HEADS; ++h) {
                 const float* qa = sq + h * IDX_DIM + k0 + tig;
                 const float x0 = mine0 ? qa[0] : 0.f, x1 = mine1 ? qa[0] : 0.f;
@@ -2201,7 +2364,11 @@ bool qsa_two_pass_check(const float* scores, const int32_t* ids, const float* re
 bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
     void* p = nullptr;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if (hipGetSymbolAddress(&p, HIP_SYMBOL(g_tp_stats)) != hipSuccess) { cudaGetLastError(); return false; }
+#else
     if (cudaGetSymbolAddress(&p, g_tp_stats) != cudaSuccess) { cudaGetLastError(); return false; }
+#endif
     const size_t bytes = sizeof(unsigned long long) * two_pass::kStatCount;
     if (cudaMemcpyAsync(out, p, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         (reset && cudaMemsetAsync(p, 0, bytes, st) != cudaSuccess) || cudaStreamSynchronize(st) != cudaSuccess) {

@@ -164,9 +164,9 @@ constexpr int kTcPLd = kTcTile + 8;       // 24 halves (48 bytes = 16-byte align
 template <bool kPacked>
 __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* base, const float* q_ptr, float scale,
                                              const int* rowid, float* mlp0, size_t ml_head, float* o0, size_t o_head) {
-    __shared__ alignas(128) uint16_t qh[kTcHeads * kTcLd];
-    __shared__ alignas(128) uint16_t ks[kTcTile * kTcLd];
-    __shared__ alignas(128) uint16_t ph[kTcHeads * kTcPLd];
+    alignas(128) __shared__ uint16_t qh[kTcHeads * kTcLd];
+    alignas(128) __shared__ uint16_t ks[kTcTile * kTcLd];
+    alignas(128) __shared__ uint16_t ph[kTcHeads * kTcPLd];
     __shared__ float sp[4 * kTcHeads * kTcTile];
     __shared__ float alpha_s[kTcHeads];
     __shared__ int row_ok[kTcTile];

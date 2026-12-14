@@ -17,7 +17,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_runtime.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -414,7 +414,7 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
     return ok;
 }
 
-// µs per call: NL calls on NL distinct weight copies (> L2), captured once as a graph, best of `reps` replays
+// Âµs per call: NL calls on NL distinct weight copies (> L2), captured once as a graph, best of `reps` replays
 template<typename F>
 double time_graph(F&& call, int NL, cudaStream_t s, int reps = 7) {
     cudaGraph_t g;

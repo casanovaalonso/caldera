@@ -38,6 +38,10 @@ int Verifier::tile_type(int64_t l) const {
 }
 
 int Verifier::tile_format(int64_t l) const {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIP_PLATFORM_AMD__)
+    (void) l;
+    return 0;
+#endif
     if (g_ == nullptr || g_->dense() || l < 0) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
@@ -152,6 +156,11 @@ bool Verifier::dm_init(std::string& err) {
         d->pin = nullptr;
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
+#if defined(BASALT_BACKEND_HIP)
+    // On HIP, enabling cpu_warm forces dm_route_kernel to write q8_1 rows over PCIe and issue
+    // system fences in all 129 blocks on every layer even when VRAM hits are ~99%.
+    const bool cpu_warm = false;
+#else
     // the CPU warm-up is for layers with q8 activation rows
     const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
         return f.gu_act == basalt::kernels::cpu::kNativeActF32;
@@ -160,6 +169,7 @@ bool Verifier::dm_init(std::string& err) {
                           std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
                               return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
                           });
+#endif
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;

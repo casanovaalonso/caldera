@@ -5,8 +5,10 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +22,13 @@ namespace basalt::core {
 
 namespace {
 
+#if defined(BASALT_BACKEND_HIP)
+[[maybe_unused]] bool device_ctx_active(int ordinal) {
+    unsigned int flags = 0;
+    int active = 0;
+    return hipDevicePrimaryCtxGetState(ordinal, &flags, &active) == hipSuccess && active != 0;
+}
+#else
 struct PrimaryCtxFns {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
     CUresult (CUDAAPI* primary_ctx_state)(CUdevice, unsigned int*, int*) = nullptr;
@@ -61,6 +70,7 @@ template <class F> bool driver_entry(const char* name, F& f) {
     return f.device_get(&cu, ordinal) == CUDA_SUCCESS &&
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
+#endif
 
 bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only) {
     if constexpr (!platform::kBoundHostRegistration) {

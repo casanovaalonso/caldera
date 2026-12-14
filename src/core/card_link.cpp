@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 namespace basalt::core {
 

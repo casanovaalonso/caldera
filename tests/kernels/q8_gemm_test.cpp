@@ -1,8 +1,8 @@
 // tests/kernels/q8_gemm_test.cpp - parity, invariance, and microbench for prefill::q8 (2-CTA TMA block-32 Q8_0 GEMM).
 #include "basalt/prefill/q8_gemm.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,11 +39,11 @@ void make_q8_0(const std::vector<float>& w_f32, int64_t rows, int64_t cols, std:
             float amax = 0.0f;
             for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(p[i]));
             const float d = amax / 127.0f;
-            const __half dh = __float2half(d);
-            const float d_eff = __half2float(dh);
+            const uint16_t dh = basalt::kernels::f16_from_f32(d);
+            const float d_eff = basalt::kernels::f32_from_f16(dh);
             const float id = d_eff > 0.0f ? (1.0f / d_eff) : 0.0f;
             block_q8_0 blk{};
-            std::memcpy(&blk.d, &dh, sizeof(blk.d));
+            blk.d = dh;
             for (int i = 0; i < 32; ++i) {
                 int q = (int) std::lrintf(p[i] * id);
                 q = std::max(-127, std::min(127, q));
@@ -77,10 +77,10 @@ void ref_q8_double(const std::vector<float>& x, int64_t ntok, int64_t cols, cons
             double s = 0.0;
             for (int64_t b = 0; b < nb; ++b) {
                 const block_q8_0& blk = w[(size_t) (r * nb + b)];
-                const __half dh = __ushort_as_half(blk.d);
+                const float d_eff = basalt::kernels::f32_from_f16(blk.d);
                 int idot = 0;
                 for (int i = 0; i < 32; ++i) idot += (int) aq[(size_t) (t * cols + b * 32 + i)] * (int) blk.qs[i];
-                s += (double) idot * ((double) ad[(size_t) (t * nb + b)] * (double) __half2float(dh));
+                s += (double) idot * ((double) ad[(size_t) (t * nb + b)] * (double) d_eff);
             }
             if (add) out[(size_t) (t * rows + r)] += (float) s;
             else out[(size_t) (t * rows + r)] = (float) s;
@@ -683,7 +683,7 @@ void test_native_entry(std::mt19937& rng) {
                 uint32_t u; std::memcpy(&u, &v, 4); h[i] = (uint16_t) (u >> 16);
                 const uint32_t back = (uint32_t) h[i] << 16; std::memcpy(&w[i], &back, 4);
             } else {
-                const __half hv = __float2half(v); std::memcpy(&h[i], &hv, 2); w[i] = __half2float(hv);
+                const uint16_t hv = basalt::kernels::f16_from_f32(v); h[i] = hv; w[i] = basalt::kernels::f32_from_f16(hv);
             }
         }
         if (bf == 0) h[5] = 0, w[5] = 0.0f;

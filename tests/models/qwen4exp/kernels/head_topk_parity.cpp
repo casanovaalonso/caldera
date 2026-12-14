@@ -9,8 +9,8 @@
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+
+#include "basalt/gpu/runtime.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -64,11 +64,23 @@ int main(int argc, char** argv) {
             codes[(size_t) r * K + k] = (int8_t) std::max(-127, std::min(127, (int) std::lrint(nd(rng) * spread)));
         scales[r] = (0.5f + (float) (r % 13) / 13.0f) / 127.0f;
     }
-    std::vector<__nv_bfloat16> xs((size_t) CMAX * K);
+    std::vector<uint16_t> xs((size_t) CMAX * K);
     std::vector<float> xf((size_t) CMAX * K);
+    auto f2bf = [](float f) -> uint16_t {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf2f = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
     for (size_t i = 0; i < xs.size(); ++i) {
-        xs[i] = __float2bfloat16(nd(rng));
-        xf[i] = __bfloat162float(xs[i]);
+        xs[i] = f2bf(nd(rng));
+        xf[i] = bf2f(xs[i]);
     }
     const size_t codes_bytes = ((size_t) R * K + 15) & ~(size_t) 15;
     uint8_t* plane = nullptr;
@@ -78,7 +90,7 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(dscales, scales.data(), scales.size() * 4, cudaMemcpyHostToDevice));
     prepare_head(plane, R);
     CK(cudaDeviceSynchronize());
-    __nv_bfloat16* dx = nullptr;
+    uint16_t* dx = nullptr;
     CK(cudaMalloc(&dx, xs.size() * 2));
     CK(cudaMemcpy(dx, xs.data(), xs.size() * 2, cudaMemcpyHostToDevice));
     // a row list: every third row and a few with no row, 128-aligned in length (the tile producers' rows)

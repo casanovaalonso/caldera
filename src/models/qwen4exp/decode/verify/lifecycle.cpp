@@ -108,6 +108,9 @@ Verifier::~Verifier() {
         slot.compare_exchange_strong(me, nullptr);
     }
     const OnDevice on_device(device_);
+#if defined(BASALT_BACKEND_HIP)
+    if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
+#endif
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
     if (lz_s_) cudaStreamSynchronize(lz_s_);

@@ -5,7 +5,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 
-#include <cuda_runtime_api.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>

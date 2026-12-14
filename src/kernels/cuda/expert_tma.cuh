@@ -42,6 +42,13 @@ struct TmaCfg {
 
 namespace tma {
 
+#if defined(__HIPCC__)
+__device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) { basalt::gpu::mbar_init(b, n); }
+__device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) { basalt::gpu::mbar_wait(b, phase); }
+__device__ __forceinline__ void bar_arrive(uint64_t* b) { basalt::gpu::mbar_arrive(b); }
+__device__ __forceinline__ void cp_arrive(uint64_t* b) { basalt::gpu::mbar_arrive(b); }
+__device__ __forceinline__ void fence_reads() { __threadfence_block(); }
+#else
 __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
 }
@@ -60,6 +67,7 @@ __device__ __forceinline__ void cp_arrive(uint64_t* b) {
 }
 // a stage's generic-proxy reads ordered before its async-proxy refill
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+#endif
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
 /// GU: smem rows [0, ROWS / 2) are gate rows, the rest the same up rows; A rows g and g + 8 are gate and up row 8 w + g.
@@ -264,7 +272,9 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
             bar_init(full + s, 32 * C::PW + 1);   // the producer lanes' copies and the header
             bar_init(empty + s, C::CW);
         }
+#if !defined(__HIPCC__)
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
 }
 

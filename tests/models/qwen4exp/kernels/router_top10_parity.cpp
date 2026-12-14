@@ -11,7 +11,7 @@
 // model's geometry - see below - so the absence of a clamp test is a proven fact rather than an omission.
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>

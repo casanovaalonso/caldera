@@ -987,6 +987,10 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        if (per_expert && peer) {
+            err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
+            return false;
+        }
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
@@ -1299,6 +1303,10 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
+        if (per_expert && peer) {
+            err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
+            return false;
+        }
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);

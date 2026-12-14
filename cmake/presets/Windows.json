@@ -1,0 +1,33 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "hip-windows-vs2022",
+      "displayName": "HIP Release (Windows, Visual Studio 2022)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build-hip-vs2022",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "BASALT_BACKEND": "HIP",
+        "BASALT_MODELS": "all",
+        "BASALT_HIP_ARCHES": "gfx1201;gfx1100;gfx1101",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1201;gfx1100;gfx1101"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "hip-windows-vs2022",
+      "configurePreset": "hip-windows-vs2022",
+      "configuration": "Release"
+    }
+  ]
+}

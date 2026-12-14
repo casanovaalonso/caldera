@@ -2,7 +2,7 @@
 // kernels from one thread per card, so the lazy per-device state is set under a lock and published with a release
 // store; a failed opt-in is fatal because the launch would otherwise fail later as invalid.
 #pragma once
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdio>
 #include <cstdlib>

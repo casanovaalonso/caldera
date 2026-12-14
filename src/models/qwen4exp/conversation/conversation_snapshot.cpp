@@ -5,7 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <array>
 #include <cstring>

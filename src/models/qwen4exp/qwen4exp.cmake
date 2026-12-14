@@ -1,6 +1,74 @@
 # Qwen4 (Qwen3.8 Flash-Next and Qwen4-35B-A3B) targets. Per-file flags (--use_fast_math) are set in CMakeLists.txt by source path.
 
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
+set(_qwen4exp_kernels_cu_srcs
+  src/models/qwen4exp/kernels/dec_moe.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+  src/models/qwen4exp/kernels/dec_moe_vram.cu
+  src/models/qwen4exp/kernels/pk_moe.cu
+  src/models/qwen4exp/kernels/s_gemv.cu
+  src/models/qwen4exp/kernels/router_top10.cu
+  src/models/qwen4exp/kernels/rope.cu
+  src/models/qwen4exp/kernels/s2_gemv_q8.cu
+  src/models/qwen4exp/kernels/s2_expert_grouped.cu
+  src/models/qwen4exp/kernels/shared_expert.cu
+  src/models/qwen4exp/kernels/gr.cu
+  src/models/qwen4exp/kernels/gdn.cu
+  src/models/qwen4exp/kernels/qsa.cu
+  src/models/qwen4exp/kernels/native_gr_norm.cu
+  src/models/qwen4exp/kernels/native_moe.cu
+  src/models/qwen4exp/kernels/native_gdn.cu
+  src/models/qwen4exp/kernels/native_gr_postops.cu
+  src/models/qwen4exp/kernels/native_router.cu
+  src/models/qwen4exp/kernels/native_gdn_preprocess.cu
+  src/models/qwen4exp/kernels/native_qsa.cu
+  src/models/qwen4exp/kernels/native_rope.cu
+  src/models/qwen4exp/kernels/native_ple_postops.cu
+  src/models/qwen4exp/kernels/native_qsa_indexer.cu
+  src/models/qwen4exp/kernels/ple.cu
+  src/models/qwen4exp/kernels/ple_dev.cu
+  src/models/qwen4exp/kernels/kv_q8.cu
+  src/models/qwen4exp/kernels/kv_k8v5.cu
+  src/models/qwen4exp/kernels/kv_stream.cu
+  src/models/qwen4exp/kernels/kv_q4.cu
+  src/models/qwen4exp/kernels/fused_gr.cu
+  src/models/qwen4exp/kernels/cvec.cu
+  src/models/qwen4exp/kernels/qsa_decode_attn.cu
+  src/models/qwen4exp/kernels/qsa_dec_fused.cu
+  src/models/qwen4exp/kernels/q5k_head.cu
+  src/models/qwen4exp/kernels/q6k_head.cu
+  src/models/qwen4exp/kernels/q80_proxy.cu
+  src/models/qwen4exp/kernels/q80_vhead.cu
+  src/models/qwen4exp/kernels/qsa_prompt_union.cu
+  src/models/qwen4exp/kernels/qsa_topk_part.cu
+  src/models/qwen4exp/kernels/fused_gdn.cu
+  src/models/qwen4exp/kernels/qsa_select.cu
+  src/models/qwen4exp/kernels/qsa_select_wide.cu
+  src/models/qwen4exp/kernels/verify_kernels.cu
+  src/models/qwen4exp/kernels/dense_tc.cu
+  src/models/qwen4exp/kernels/dense_w8a8.cu
+  src/models/qwen4exp/kernels/i8p_head.cu
+  src/models/qwen4exp/kernels/dense_sk.cu
+  src/models/qwen4exp/kernels/dense_sk_q8.cu
+  src/models/qwen4exp/kernels/mid_chain.cu
+  src/models/qwen4exp/kernels/mid_chain_a3b.cu
+  src/models/qwen4exp/kernels/qsa_mid.cu
+  src/models/qwen4exp/kernels/hc_fused.cu
+  src/models/qwen4exp/kernels/hc_fused_a3b.cu
+  src/models/qwen4exp/kernels/hc8_gr.cu
+  src/models/qwen4exp/kernels/dmtp_ops.cu
+)
+basalt_mark_hip_sources(${_qwen4exp_kernels_cu_srcs}
+  src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+  src/models/qwen4exp/kernels/qsa_dec_attn.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu
+  src/models/qwen4exp/kernels/hc_fp8_mix.cu
+  src/models/qwen4exp/prefill/gemm.cu
+  src/models/qwen4exp/prefill/kernels.cu)
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
   src/models/qwen4exp/kernels/dec_moe.cu
@@ -68,18 +136,24 @@ add_library(model_qwen4exp_kernels STATIC
 # src is added to its includes for the shared fp4_cvt.cuh.
 add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu
             src/models/qwen4exp/kernels/qsa_dec_attn.cu)
-set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+if(BASALT_BACKEND STREQUAL "CUDA")
+  set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+endif()
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu)
 # the peer window kernel on the tensor-core experts: the a-variant architecture, its E2M1 codes convert with cvt.rn.f16x2.e2m1x2
 add_library(model_qwen4exp_peer_tiles STATIC src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu
             src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu)
-set_target_properties(model_qwen4exp_peer_tiles PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+if(BASALT_BACKEND STREQUAL "CUDA")
+  set_target_properties(model_qwen4exp_peer_tiles PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+endif()
 target_include_directories(model_qwen4exp_peer_tiles PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_peer_tiles PUBLIC kernels kernels_cpu)
 # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
 add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
-set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+if(BASALT_BACKEND STREQUAL "CUDA")
+  set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+endif()
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8
@@ -169,4 +243,11 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/combine.cpp
   src/models/qwen4exp/prefill/handoff.cpp)
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+if(BASALT_BACKEND STREQUAL "HIP")
+  set_source_files_properties(src/models/qwen4exp/decode/verify/cpu_warm.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+endif()
+if(BASALT_BACKEND STREQUAL "HIP")
+  target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 ${_gpu_blas_target} ${_gpu_runtime_target})
+else()
+  target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 ${_gpu_blas_target} CUDA::cublasLt ${_gpu_runtime_target})
+endif()

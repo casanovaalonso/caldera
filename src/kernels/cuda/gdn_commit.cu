@@ -1,7 +1,7 @@
 // src/kernels/cuda/gdn_commit.cu - the plain GDN commit: see include/basalt/kernels/gdn_window.hpp.
 #include "basalt/kernels/gdn_commit.cuh"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdlib>
 #include "basalt/log.hpp"

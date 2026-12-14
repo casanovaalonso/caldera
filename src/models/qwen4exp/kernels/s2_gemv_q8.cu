@@ -16,8 +16,10 @@
 // scale is constant across it and is loaded once.
 #include "basalt/models/qwen4exp/kernels/s2_gemv_q8.hpp"
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>

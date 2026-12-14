@@ -3,7 +3,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdio>
 #include <cstdlib>

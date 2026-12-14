@@ -1,9 +1,10 @@
 # DeepSeek-V4.1 vision encoder: the library and its parity tool. Included from the top-level CMakeLists.txt.
+basalt_mark_hip_sources(src/models/deepseek41/vision/encoder.cu)
 add_library(deepseek41_vision STATIC
   src/models/deepseek41/vision/plan.cpp
   src/models/deepseek41/vision/encoder.cu)
 target_include_directories(deepseek41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(deepseek41_vision PUBLIC vision_core CUDA::cudart CUDA::cublas)
+target_link_libraries(deepseek41_vision PUBLIC vision_core ${_gpu_runtime_target} ${_gpu_blas_target})
 if(BUILD_TESTING)
   add_executable(ds41_vision_plan_test
     src/models/deepseek41/vision/plan_test.cpp

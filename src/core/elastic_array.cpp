@@ -5,7 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <limits>

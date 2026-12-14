@@ -6,8 +6,10 @@
 // tensor and a 13-way switch inside the inner loop would be the naive-but-wrong kind of naive.
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>

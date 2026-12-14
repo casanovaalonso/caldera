@@ -8,6 +8,10 @@ using namespace mtp_detail;
 // `from` on, while the chain's latency-bound kernels run; joined back by end_branches.  The query projection reads its
 // own weights right after the hc read, beside the K/V append.
 void MtpDrafter::pf_fork(cudaStream_t from) {
+#if defined(BASALT_BACKEND_HIP)
+    (void) from;
+    return;
+#endif
     if (!par_) return;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;

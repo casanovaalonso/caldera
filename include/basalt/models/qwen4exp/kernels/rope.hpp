@@ -18,7 +18,7 @@
 
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define ROPE_HD __host__ __device__
 #else
 #define ROPE_HD

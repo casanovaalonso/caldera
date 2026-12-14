@@ -103,6 +103,8 @@ void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, vo
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
+struct SwigluGroupItem { const float* gu; uint16_t* h16; int64_t n; };
+void swiglu_interleaved_grouped(const SwigluGroupItem* items, int count, void* stream);
 /// fp16(silu(g[n, r]) * u[n, r]) of BF16 rows g and u (saturated) as the rows of an int8 plane (prefill/i8_gemm.hpp; the shared expert or a
 /// dense FFN, gate and up separate; `width` 0: the expert width, else a multiple of 4), as i8::quantize of the FP16 rows.
 void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width = 0);

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include "basalt/gpu/runtime.hpp"
 
 namespace basalt::kernels {
 

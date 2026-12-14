@@ -11,12 +11,17 @@
 // them to FP16 first (round_f16) to keep that pass's bits; otherwise the FP32 values go in as they are.
 #pragma once
 
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
+#endif
 #include <cstdint>
 
 namespace basalt::prefill::i8 {
 
-__device__ __forceinline__ float round_f16(float v) { return __half2float(__float2half_rn(v)); }
+__device__ __forceinline__ float round_f16(float v) { return basalt::kernels::f32_from_f16(basalt::kernels::f16_from_f32(v)); }
 
 /// The row's scale and the factor its values are multiplied by before rounding.
 __device__ __forceinline__ float row_scale(float amax) { return amax / 127.0f; }

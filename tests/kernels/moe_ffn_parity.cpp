@@ -10,9 +10,8 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 
-#include <cuda_bf16.h>
+#include <basalt/gpu/runtime.hpp>
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>

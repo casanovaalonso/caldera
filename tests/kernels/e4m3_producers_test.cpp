@@ -6,7 +6,7 @@
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdio>
 #include <cstring>

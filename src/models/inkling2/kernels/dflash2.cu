@@ -46,9 +46,13 @@ __device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((uin
 __device__ __forceinline__ uint16_t f2bf16(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
 
 __device__ __forceinline__ float fast_tanh(float x) {
+#if defined(__HIPCC__)
+    return tanhf(x);
+#else
     float y;
     asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
+#endif
 }
 
 __device__ __forceinline__ float softcap_val(float v, float cap) {

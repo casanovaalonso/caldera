@@ -6,7 +6,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -186,7 +186,7 @@ void silu_inplace(float* x, int64_t n, void* stream) {
 
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
     const uint32_t want = *seq;
-    while (*flag != want) spin_pause();
+    while (doorbell_load_acquire((const uint32_t*) flag) != want) spin_pause();
     __threadfence_system();
 }
 
@@ -207,7 +207,7 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
 }
 
 __global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) {
-    while (*word != value) spin_pause();
+    while (doorbell_load_acquire((const uint32_t*) word) != value) spin_pause();
     __threadfence_system();
 }
 
@@ -217,7 +217,7 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
 }
 
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-    while (*flag < value) spin_pause();
+    while (doorbell_load_acquire((const uint32_t*) flag) < value) spin_pause();
     __threadfence_system();
 }
 

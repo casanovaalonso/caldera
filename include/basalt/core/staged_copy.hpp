@@ -5,7 +5,7 @@
 // through a few pinned buffers taken in turn, so both links work at once.
 #pragma once
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>

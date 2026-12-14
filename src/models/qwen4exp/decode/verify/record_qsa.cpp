@@ -99,6 +99,51 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // the query projection nor K/V, so they run beside them (the query projection takes the longest). The K/V appends
     // gate the attention chunks; all join before them.
     if (qsaf_wide) {
+#if defined(BASALT_BACKEND_HIP)
+        // Single-stream execution inside HIP graph avoids 4-stream event barrier stalls (~3.5 ms/window)
+        // while keeping the exact same kernel sequence as qsaf_wide.
+        if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+        stamp(l, 7);
+        dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+        dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        {
+            QsaDecKvPost ka = kv_post_args();
+            ka.part = 1;
+            kv_post(ka, cs);
+        }
+        {
+            QsaDecKvPost ia = kv_post_args();
+            ia.part = 2;
+            kv_post(ia, cs);
+        }
+        stamp(l, 8);
+        stamp(l, 9);
+        if (qhalf) {
+            qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0, 0, cs);
+            qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 1, 0, cs);
+        } else {
+            dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+        }
+        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, N, IQ * ID, n, cs);
+        {
+            QsaDecQPost qp1 = q_post_args();
+            qp1.part = 1;
+            qsa_dec_q_post(qp1, n, s, rope_scaling(), cs);
+        }
+        {
+            QsaDecQPost qi2 = q_post_args();
+            qi2.part = 2;
+            qsa_dec_q_post(qi2, n, s, rope_scaling(), cs);
+        }
+        if (v_.batch_rec_) {
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        } else {
+            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, -1, true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        }
+#else
         {
             PdlScope ps(pdl);   // after the hc read
             if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
@@ -194,6 +239,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaStreamWaitEvent(cs, v_.qev_[3], 0);
         cudaStreamWaitEvent(cs, v_.qev_[2], 0);
+#endif
     } else {
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
@@ -340,22 +386,35 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const QsaAttnPools pools = qsa_attn_pools(st);
     // staged chunks and the gate in the merge, the same bits. A `--kv q4_0`/nvfp4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
+#if defined(BASALT_BACKEND_HIP)
+    gated_merge = false;
+    chunk_attn = false;
+#else
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
+#endif
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (chunk_attn)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
                      v_.attn_scratch_, v_.attn_, n, cs,
                      gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, st.kv_rot);
+                     attn_q8 ? v_.xq_ : nullptr,
+#if defined(BASALT_BACKEND_HIP)
+                     nullptr,
+#else
+                     qhalf ? (void*) v_.qev_[1] : nullptr,
+#endif
+                     st.kv_rot);
     else
     qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
                           s, v_.attn_scratch_, v_.attn_, n, cs);
     }
     stamp(l, 13);
     if ((st.kv_rot || st.kv_hybrid) && !chunk_attn && !gated_merge) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
+#if !defined(BASALT_BACKEND_HIP)
     if (qhalf && !chunk_attn) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
+#endif
     if (gated_merge) {}   // the merge wrote attn32_
     else if (qb) native_qsa_gate_apply(v_.attn_, v_.qfull_, v_.attn32_,
                                   (int) (n * NH), (int) HD, cs);

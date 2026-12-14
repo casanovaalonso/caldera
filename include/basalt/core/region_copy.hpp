@@ -4,7 +4,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdint>
 #include <vector>

@@ -120,7 +120,7 @@ __global__ void dm_mix_publish_kernel(const uint4* __restrict__ xq, int n16, con
 }
 
 __global__ void dm_mix_wait_kernel(const volatile uint32_t* done_m, uint32_t ring) {
-    while (*done_m < ring) spin_pause();
+    while (basalt::kernels::doorbell_load_acquire((const uint32_t*) done_m) < ring) spin_pause();
     __threadfence_system();
 }
 
@@ -136,7 +136,7 @@ void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, 
 
 __global__ void dm_mix_combine_kernel(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count) {
     if (threadIdx.x == 0)
-        while (*done_m < ring) spin_pause();
+        while (basalt::kernels::doorbell_load_acquire((const uint32_t*) done_m) < ring) spin_pause();
     __syncthreads();
     __threadfence_system();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) out[i] += __ldcv(part_m + i);
@@ -433,7 +433,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         check("dec_moe_vram");
         return;
     }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA path is built on sm_90+ only
     if (kind == 1) {
         if (cap != kDmCap && cap > kDmTmaCap) {
             basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);

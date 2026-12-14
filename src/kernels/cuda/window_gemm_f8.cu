@@ -6,12 +6,20 @@
 
 namespace basalt::kernels::wgemm::detail {
 namespace {
+#if defined(BASALT_BACKEND_HIP)
+constexpr int RS = 64, CH = 128, ST = 1, MW = 1;
+#else
 constexpr int RS = 64, CH = 128, ST = 4, MW = 1;
+#endif
 }
 
 template <int KW, int NT> Kernel make_sliced() {
     // the stages change only the overlap, never the sums: two where few wide blocks stream short slices
+#if defined(BASALT_BACKEND_HIP)
+    constexpr int KB = 1, SST = 1;
+#else
     constexpr int KB = 1, SST = KW == 8 && NT <= 2 ? 2 : 1;
+#endif
     using SC = SlicedCfg<KW, KB, NT, SST>;
     Kernel k;
     k.fn = wgemm_sliced_kernel<KW, KB, NT, SST>;

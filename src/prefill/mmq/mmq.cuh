@@ -202,6 +202,45 @@ static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_
 #include "mmq_load_tiles.cuh"
 #include "mmq_vec_dot.cuh"
 
+#if defined(BASALT_MMQ_HIP_WMMA)
+template<ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_write_back_wmma(
+            const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
+            const int stride, const int i_max, const int j_max) {
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int ntx           = rows_per_warp / 16;
+    const int i0   = (threadIdx.y / ntx) * rows_per_warp;
+    const int lane = threadIdx.x;
+    const int l16  = lane & 15;
+    const int lh   = lane >> 4;
+
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx * 16) {
+        const int j = j0 + (threadIdx.y % ntx) * 16 + l16;
+        if (j > j_max) {
+            continue;
+        }
+        const int dst_col = ids_dst[j] * stride;
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            const float * sp = sum + ((j0 / 16) + n) * 8;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+#if defined(BASALT_MMQ_HIP_GFX12)
+                const int i = i0 + n * 16 + lh * 8 + r;
+#else
+                const int i = i0 + n * 16 + lh + 2 * r;
+#endif
+                if (fallback && i > i_max) {
+                    continue;
+                }
+                dst[dst_col + i] = sp[r];
+            }
+        }
+    }
+}
+#endif
+
 template<ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
             const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
@@ -258,6 +297,14 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_Q8_0:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,

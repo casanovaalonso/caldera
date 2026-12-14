@@ -15,7 +15,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "ple_oracle_vectors.inc"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <bit>

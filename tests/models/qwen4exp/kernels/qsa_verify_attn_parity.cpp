@@ -13,8 +13,8 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
 #include <cmath>

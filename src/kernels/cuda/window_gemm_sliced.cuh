@@ -31,13 +31,46 @@ struct SlicedCfg {
     static constexpr int kStage = kWBytes + kABytes;
     static constexpr int kPartStride = 20;           // floats per column of a warp's sums (16 rows, padded for banks)
     static constexpr int kPart = KW * kCols * kPartStride * 4;   // over the stages once the last group is read
+#if defined(__HIPCC__)
+    static constexpr int kSmem = kPart;
+#else
     static constexpr int kSmem = ST * kStage > kPart ? ST * kStage : kPart;
+#endif
     static_assert(KW == 2 || KW == 4 || KW == 8, "window gemm: warps per block");
 };
 
+#if defined(__HIPCC__)
+__device__ __forceinline__ uint16_t e4m3_to_bf16_exact(uint32_t b) {
+    const uint32_t sign = (b & 0x80u) << 8;
+    const uint32_t em   = b & 0x7Fu;
+    if (em == 0u) return static_cast<uint16_t>(sign);
+    if (em == 0x7Fu) return static_cast<uint16_t>(sign | 0x7FC0u);
+    if (em >= 8u) {
+        const uint32_t exp_f32   = (em >> 3) + 120u;
+        const uint32_t mant_bf16 = (em & 7u) << 4;
+        return static_cast<uint16_t>(sign | (exp_f32 << 7) | mant_bf16);
+    }
+    const uint32_t u = __float_as_uint(static_cast<float>(em) * 0.001953125f);
+    return static_cast<uint16_t>(sign | (u >> 16));
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rn_bits(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+#endif
+
 template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const void* gmem) {
+#if defined(__HIPCC__)
+    if constexpr (N == 16) basalt::gpu::cp_sync_16(smem, gmem);
+    else if constexpr (N == 8) basalt::gpu::cp_sync_8(smem, gmem);
+    else basalt::gpu::cp_sync_4(smem, gmem);
+#else
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
+#endif
 }
 
 // One block's 16 rows: tile `tile` of the call's tiles.
@@ -51,6 +84,237 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
     const uint8_t* W = a.w[mi];
     const int groups = (int) (K / C::kGroupK), T = a.T;
 
+#if defined(__HIPCC__)
+    using v8f32 = float __attribute__((ext_vector_type(8)));
+    constexpr int kTBlocks = (C::kCols + 15) / 16;
+    const int l_row = lane & 15;
+    const int half  = lane >> 4;
+    const int64_t wr = min(row0 + l_row, rows - 1);
+    const uint8_t* W_row = W + wr * K;
+    float* part = reinterpret_cast<float*>(smem);
+
+    v8f32 acc[kTBlocks];
+#pragma unroll
+    for (int tb = 0; tb < kTBlocks; ++tb) acc[tb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using v8bf16 = short __attribute__((ext_vector_type(8)));
+    using v2f32 = float __attribute__((ext_vector_type(2)));
+    const int l_hk = half * 8;
+    const uint16_t* act_col[kTBlocks];
+    bool col_ok[kTBlocks];
+#pragma unroll
+    for (int tb = 0; tb < kTBlocks; ++tb) {
+        const int col = tb * 16 + l_row;
+        col_ok[tb] = (col < T);
+        act_col[tb] = col_ok[tb] ? (a.act + (int64_t) col * K) : nullptr;
+    }
+    for (int grp = 0; grp < groups; ++grp) {
+        const int64_t k_base = (int64_t) grp * C::kGroupK + (int64_t) warp * C::kTileK;
+#pragma unroll
+        for (int b = 0; b < KB; ++b) {
+            const int64_t kb_off = k_base + b * 64 + l_hk;
+            const uint2 pk[4] = {
+                *reinterpret_cast<const uint2*>(W_row + kb_off),
+                *reinterpret_cast<const uint2*>(W_row + kb_off + 16),
+                *reinterpret_cast<const uint2*>(W_row + kb_off + 32),
+                *reinterpret_cast<const uint2*>(W_row + kb_off + 48),
+            };
+            if constexpr (kTBlocks == 1) {
+                const uint4 xp[4] = {
+                    col_ok[0] ? *reinterpret_cast<const uint4*>(act_col[0] + kb_off)      : make_uint4(0u, 0u, 0u, 0u),
+                    col_ok[0] ? *reinterpret_cast<const uint4*>(act_col[0] + kb_off + 16) : make_uint4(0u, 0u, 0u, 0u),
+                    col_ok[0] ? *reinterpret_cast<const uint4*>(act_col[0] + kb_off + 32) : make_uint4(0u, 0u, 0u, 0u),
+                    col_ok[0] ? *reinterpret_cast<const uint4*>(act_col[0] + kb_off + 48) : make_uint4(0u, 0u, 0u, 0u),
+                };
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const v2f32 f0 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].x, false);
+                    const v2f32 f1 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].x, true);
+                    const v2f32 f2 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].y, false);
+                    const v2f32 f3 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].y, true);
+                    // E4M3->F32 has zero lower-20 mantissa bits (and quiet NaN 0x7FC00000); v_perm is exact BF16 RN.
+                    const uint32_t bf[4] = {
+                        __builtin_amdgcn_perm(__float_as_uint(f0[1]), __float_as_uint(f0[0]), 0x07060302u),
+                        __builtin_amdgcn_perm(__float_as_uint(f1[1]), __float_as_uint(f1[0]), 0x07060302u),
+                        __builtin_amdgcn_perm(__float_as_uint(f2[1]), __float_as_uint(f2[0]), 0x07060302u),
+                        __builtin_amdgcn_perm(__float_as_uint(f3[1]), __float_as_uint(f3[0]), 0x07060302u),
+                    };
+                    v8bf16 va, vb;
+                    __builtin_memcpy(&va, bf, 16);
+                    __builtin_memcpy(&vb, &xp[ks], 16);
+                    acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc[0]);
+                }
+            } else {
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int64_t k_off = kb_off + ks * 16;
+                    const v2f32 f0 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].x, false);
+                    const v2f32 f1 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].x, true);
+                    const v2f32 f2 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].y, false);
+                    const v2f32 f3 = __builtin_amdgcn_cvt_pk_f32_fp8(pk[ks].y, true);
+                    const uint32_t bf[4] = {
+                        __builtin_amdgcn_perm(__float_as_uint(f0[1]), __float_as_uint(f0[0]), 0x07060302u),
+                        __builtin_amdgcn_perm(__float_as_uint(f1[1]), __float_as_uint(f1[0]), 0x07060302u),
+                        __builtin_amdgcn_perm(__float_as_uint(f2[1]), __float_as_uint(f2[0]), 0x07060302u),
+                        __builtin_amdgcn_perm(__float_as_uint(f3[1]), __float_as_uint(f3[0]), 0x07060302u),
+                    };
+                    v8bf16 va;
+                    __builtin_memcpy(&va, bf, 16);
+#pragma unroll
+                    for (int tb = 0; tb < kTBlocks; ++tb) {
+                        uint4 xp = col_ok[tb] ? *reinterpret_cast<const uint4*>(act_col[tb] + k_off)
+                                              : make_uint4(0u, 0u, 0u, 0u);
+                        v8bf16 vb;
+                        __builtin_memcpy(&vb, &xp, 16);
+                        acc[tb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc[tb]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int tb = 0; tb < kTBlocks; ++tb) {
+        const int col = tb * 16 + l_row;
+        if (col < T) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                part[(warp * C::kCols + col) * C::kPartStride + (l_hk + i)] = acc[tb][i];
+            }
+        }
+    }
+#else
+    __shared__ uint32_t e4m3_bf16_lut[256];
+    for (int i = threadIdx.x; i < 256; i += C::kThreads) {
+        e4m3_bf16_lut[i] = static_cast<uint32_t>(e4m3_to_bf16_exact(static_cast<uint32_t>(i)));
+    }
+    __syncthreads();
+    using v16bf16 = short __attribute__((ext_vector_type(16)));
+    // Hoist activation row pointers and bounds outside the K loop (never nullptr -> global_load).
+    const uint16_t* act_row[kTBlocks];
+    bool col_ok[kTBlocks];
+#pragma unroll
+    for (int tb = 0; tb < kTBlocks; ++tb) {
+        const int col = tb * 16 + l_row;
+        col_ok[tb] = (col < T);
+        act_row[tb] = col_ok[tb] ? (a.act + (int64_t) col * K) : a.act;
+    }
+    auto unpack_w = [&](const uint4& wq) -> v16bf16 {
+        const uint32_t wu[4] = {wq.x, wq.y, wq.z, wq.w};
+        uint32_t wa32[8];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint32_t p  = wu[u];
+            const uint32_t l0 = e4m3_bf16_lut[p & 0xFFu];
+            const uint32_t l1 = e4m3_bf16_lut[(p >> 8) & 0xFFu];
+            const uint32_t l2 = e4m3_bf16_lut[(p >> 16) & 0xFFu];
+            const uint32_t l3 = e4m3_bf16_lut[p >> 24];
+            wa32[2 * u + 0] = __builtin_amdgcn_perm(l1, l0, 0x05040100u);
+            wa32[2 * u + 1] = __builtin_amdgcn_perm(l3, l2, 0x05040100u);
+        }
+        v16bf16 va;
+        __builtin_memcpy(&va, wa32, 32);
+        return va;
+    };
+    auto consume_ks = [&](int64_t k_off, const uint4& wq) {
+        const v16bf16 va = unpack_w(wq);
+#pragma unroll
+        for (int tb = 0; tb < kTBlocks; ++tb) {
+            v16bf16 vb;
+            if (col_ok[tb]) {
+                const uint4 xa = *reinterpret_cast<const uint4*>(act_row[tb] + k_off);
+                const uint4 xb = *reinterpret_cast<const uint4*>(act_row[tb] + k_off + 8);
+                uint4 xab[2] = {xa, xb};
+                __builtin_memcpy(&vb, xab, 32);
+            } else {
+                vb = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            }
+            acc[tb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, acc[tb]);
+        }
+    };
+    if constexpr (KB == 1) {
+        if (groups > 0) {
+            const int64_t k_cur = (int64_t) warp * C::kTileK;
+            uint4 w_cur = *reinterpret_cast<const uint4*>(W_row + k_cur);
+            if constexpr (kTBlocks == 1) {
+                uint4 xa_cur = make_uint4(0u, 0u, 0u, 0u);
+                uint4 xb_cur = make_uint4(0u, 0u, 0u, 0u);
+                if (col_ok[0]) {
+                    xa_cur = *reinterpret_cast<const uint4*>(act_row[0] + k_cur);
+                    xb_cur = *reinterpret_cast<const uint4*>(act_row[0] + k_cur + 8);
+                }
+                for (int grp = 0; grp < groups; ++grp) {
+                    const int64_t g_base = (int64_t) grp * C::kGroupK + (int64_t) warp * C::kTileK;
+#pragma unroll
+                    for (int ks = 0; ks < 4; ++ks) {
+                        const bool has_nxt = (ks < 3) || (grp + 1 < groups);
+                        const int64_t k_nxt = (ks < 3)
+                            ? (g_base + (ks + 1) * 16)
+                            : ((int64_t) (grp + 1) * C::kGroupK + (int64_t) warp * C::kTileK);
+                        uint4 w_nxt, xa_nxt = make_uint4(0u, 0u, 0u, 0u), xb_nxt = make_uint4(0u, 0u, 0u, 0u);
+                        if (has_nxt) {
+                            w_nxt = *reinterpret_cast<const uint4*>(W_row + k_nxt);
+                            if (col_ok[0]) {
+                                xa_nxt = *reinterpret_cast<const uint4*>(act_row[0] + k_nxt);
+                                xb_nxt = *reinterpret_cast<const uint4*>(act_row[0] + k_nxt + 8);
+                            }
+                        }
+                        const v16bf16 va = unpack_w(w_cur);
+                        uint4 xab[2] = {xa_cur, xb_cur};
+                        v16bf16 vb;
+                        __builtin_memcpy(&vb, xab, 32);
+                        acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, acc[0]);
+                        w_cur = w_nxt;
+                        xa_cur = xa_nxt;
+                        xb_cur = xb_nxt;
+                    }
+                }
+            } else {
+                for (int grp = 0; grp < groups; ++grp) {
+                    const int64_t g_base = (int64_t) grp * C::kGroupK + (int64_t) warp * C::kTileK;
+#pragma unroll
+                    for (int ks = 0; ks < 4; ++ks) {
+                        const int64_t k_off = g_base + ks * 16;
+                        const bool has_nxt = (ks < 3) || (grp + 1 < groups);
+                        const int64_t k_nxt = (ks < 3)
+                            ? (g_base + (ks + 1) * 16)
+                            : ((int64_t) (grp + 1) * C::kGroupK + (int64_t) warp * C::kTileK);
+                        uint4 w_nxt;
+                        if (has_nxt) w_nxt = *reinterpret_cast<const uint4*>(W_row + k_nxt);
+                        consume_ks(k_off, w_cur);
+                        w_cur = w_nxt;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int grp = 0; grp < groups; ++grp) {
+            const int64_t k_base = (int64_t) grp * C::kGroupK + (int64_t) warp * C::kTileK;
+#pragma unroll
+            for (int b = 0; b < KB; ++b) {
+                const int64_t kb_off = k_base + b * 64;
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int64_t k_off = kb_off + ks * 16;
+                    const uint4 wq = *reinterpret_cast<const uint4*>(W_row + k_off);
+                    consume_ks(k_off, wq);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int tb = 0; tb < kTBlocks; ++tb) {
+        const int col = tb * 16 + l_row;
+        if (col < T) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                part[(warp * C::kCols + col) * C::kPartStride + (half + 2 * i)] = acc[tb][i];
+            }
+        }
+    }
+#endif
+    __syncthreads();
+#else
     // a weight row's 16-byte piece q of a warp's slice lands on piece q ^ wz(r); an activation row's on q ^ (t & 1)
     auto wz = [](int r) { return KB >= 2 ? (r & 1) << 2 : 0; };
     auto issue_w = [&](int stage, int grp) {
@@ -140,6 +404,7 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
             part[(warp * C::kCols + col) * C::kPartStride + r] = acc[t][j];
         }
     __syncthreads();
+#endif
     const float sc = a.scale[mi] ? *a.scale[mi] : 1.0f;
     const float* rsc = a.row_scales[mi];
     const int64_t ld = a.ld_y[mi];
@@ -154,19 +419,26 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
         if (a.epi == (int) Epilogue::AddBf16) {
             uint16_t* d16 = a.y16[mi] + col * ld + row;
             // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
+#if defined(__HIPCC__)
+            const float cur = __uint_as_float(static_cast<uint32_t>(*d16) << 16);
+            float prod = __fmul_rn(sum, scr);
+            asm volatile("" : "+v"(prod));
+            *d16 = f32_to_bf16_rn_bits(__fadd_rn(cur, prod));
+#else
             *d16 = __bfloat16_as_ushort(
                 __float2bfloat16_rn(__fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(sum, scr))));
+#endif
             continue;
         }
         float* dst = a.y[mi] + col * ld + row;
-        const float v = sum * scr;
+        const float v = __fmul_rn(sum, scr);
         if (a.epi == (int) Epilogue::Add) *dst += v;
         else *dst = v;
     }
 }
 
 template <int KW, int KB, int NT, int ST>
-__global__ void __launch_bounds__(SlicedCfg<KW, KB, NT, ST>::kThreads) wgemm_sliced_kernel(const Args a) {
+__global__ __launch_bounds__((SlicedCfg<KW, KB, NT, ST>::kThreads)) void wgemm_sliced_kernel(const Args a) {
     extern __shared__ __align__(16) uint8_t smem[];
     sliced_stage<KW, KB, NT, ST>(a, blockIdx.x, smem);
 }

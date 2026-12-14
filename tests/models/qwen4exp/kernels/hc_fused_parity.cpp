@@ -18,8 +18,9 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -386,7 +387,7 @@ int main(int argc, char** argv) {
             }
             auto fin = [](float f) { return std::fabs(f) > 65504.f ? std::copysign(65504.f, f) : f; };
             const float d = fin(amax / 127.0f);
-            const __half hd = __float2half(fin(d)), hs = __float2half(fin(v[0]));
+            const uint16_t hd = basalt::kernels::f16_from_f32(fin(d)), hs = basalt::kernels::f16_from_f32(fin(v[0]));
             std::memcpy(blk, &hd, 2);
             std::memcpy(blk + 2, &hs, 2);
             for (int i = 0; i < 32; ++i) {

@@ -15,11 +15,13 @@
 // --stress N: that repeat count (default 100; 0 only with --bench, which skips the repeat).  --bench: the call timed at
 // 200, 300, 1024, 4096 and 16743 tokens, us a call.  --tiers (with --bench): at each of those lengths, tile schedules
 // timed through the same launcher, each checked bitwise against the public entry.  Exit 77 without a GPU.
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+int main() { return 77; }
+#else
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -394,3 +396,4 @@ int main(int argc, char** argv) {
     std::printf("fp8_a8_gemm_test: passed\n");
     return 0;
 }
+#endif

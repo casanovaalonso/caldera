@@ -6,7 +6,7 @@
 // read_until, the pool's finish/run, and the batch driver's syncs).
 #pragma once
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include "basalt/core/window_clock.hpp"
 

@@ -34,7 +34,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstdint>
 #include <mutex>
@@ -170,6 +170,7 @@ private:
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
     void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s);
+    void emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cudaStream_t s);
     void destroy_batch_graphs();
 
     Dflash2Config c_;

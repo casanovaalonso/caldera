@@ -11,10 +11,14 @@
 // the few scores that huge value took part in.
 #pragma once
 
+#include "basalt/gpu/runtime.hpp"
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#elif !defined(BASALT_BACKEND_HIP)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <atomic>
 #include <cstddef>
@@ -29,23 +33,35 @@ constexpr float kFp16Max = 65504.0f;
 
 /// four 8x8 b16 matrices from shared memory into a warp's MMA A registers
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
+#if defined(__HIPCC__)
+    basalt::gpu::ldmatrix_x4(r[0], r[1], r[2], r[3], p);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
+#endif
 }
 
 /// the same, transposed (the B operand of `row.col`)
 __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
+#if defined(__HIPCC__)
+    basalt::gpu::ldmatrix_x4_trans(r[0], r[1], r[2], r[3], p);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
+#endif
 }
 
 /// c += a * b, m16n8k16, f16 operands accumulated in f32
 __device__ __forceinline__ void mma16816h(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__HIPCC__)
+    basalt::gpu::mma_m16n8k16_f32_f16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 /// an F32 as FP16, saturated to FP16's finite range so no MMA operand can be +-Inf (and so never NaN)
@@ -98,9 +114,15 @@ inline bool mma_smem_ready(MmaSmemCache& cache, KernelFn kernel, size_t smem_byt
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
     const auto cc_ok = [&dev] {
+#if defined(BASALT_BACKEND_HIP)
+        int max_smem = 0;
+        return cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev) == cudaSuccess &&
+               max_smem >= 65536;
+#else
         int cc_major = 0;
         return cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                cc_major >= 8;
+#endif
     };
     if (dev >= MmaSmemCache::kMaxDevs) {
         const bool ok = cc_ok() &&

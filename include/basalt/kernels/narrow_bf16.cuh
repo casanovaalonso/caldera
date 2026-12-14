@@ -7,7 +7,10 @@
 // tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
 #pragma once
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#endif
 
 #if defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
@@ -20,6 +23,9 @@ namespace basalt::kernels {
 
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
 __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
+#if defined(__HIPCC__)
+    return basalt::gpu::f16x2_to_bf16x2_bits(f);
+#else
     unsigned h;
     asm("{\n"
         ".reg .f16 l, u;\n"
@@ -32,18 +38,27 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
         : "=r"(h)
         : "r"(f));
     return h;
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+#if defined(__HIPCC__)
+    return basalt::gpu::e4m3x2_to_bf16x2_bits(x);
+#else
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
+#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__HIPCC__)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = basalt::gpu::e2m1x2_byte_to_bf16x2((w >> (8 * i)) & 0xFFu);
+#else
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,6 +72,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
@@ -90,6 +106,11 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
         "}\n"
         : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
         : "r"(w), "r"(sc));
+#elif defined(__HIPCC__)
+    unsigned t[4];
+    e2m1x8_bf16x2_via_f16(w, t);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h[i] = basalt::gpu::bf16x2_mul_bits(t[i], sc);
 #else
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);

@@ -8,6 +8,17 @@ namespace basalt::kernels {
 template<typename F>
 void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
                     float* gate, float* up, float* out, unsigned int* sync) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    int dev = 0, coop = 0;
+    (void) cudaGetDevice(&dev);
+    (void) cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev);
+    void* params[] = {&plan, &xq, &L, &gate, &up, &out, &sync};
+    const cudaError_t e = coop
+        ? cudaLaunchCooperativeKernel((const void*) kernel, dim3((unsigned) blocks), dim3(kDmThreads),
+                                      params, 0, (cudaStream_t) stream)
+        : cudaLaunchKernel((const void*) kernel, dim3((unsigned) blocks), dim3(kDmThreads),
+                           params, 0, (cudaStream_t) stream);
+#else
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3((unsigned) blocks);
     cfg.blockDim = dim3(kDmThreads);
@@ -18,6 +29,7 @@ void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, cons
     cfg.attrs = at;
     cfg.numAttrs = 1;
     const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
+#endif
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -28,7 +40,7 @@ int dm_vram_pair_launch(const NativeExpertLayout& L, bool tma, const DmPlan* pla
                         float* up, float* out, unsigned int* sync, void* stream) {
     int blocks = 0;
     if (tma) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA kernel exists on this build
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900)  // the TMA kernel exists on this build
         switch (L.gu_type * 100 + L.d_type) {
 #define DM_T(TG, TD) case TG * 100 + TD: \
             blocks = dm_vram_tma_blocks<TG, TD>(); \

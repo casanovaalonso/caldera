@@ -28,7 +28,7 @@
 
 #include <cstdint>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define QSA_SEG_HD __host__ __device__
 #else
 #define QSA_SEG_HD

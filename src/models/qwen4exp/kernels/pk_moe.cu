@@ -24,29 +24,49 @@ struct PkShared {
 
 // optional stage stamps (PkMoeArgs::trace): device nanosecond clock folded into min/max/sum slots
 __device__ __forceinline__ unsigned long long pk_now() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return (unsigned long long) wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
     return t;
+#endif
 }
 __device__ __forceinline__ void pk_tmin(unsigned long long* t, int slot) { atomicMin(t + slot, pk_now()); }
 __device__ __forceinline__ void pk_tmax(unsigned long long* t, int slot) { atomicMax(t + slot, pk_now()); }
 
 __device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
     unsigned int v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 __device__ __forceinline__ void st_release_gpu(unsigned int* p, unsigned int v) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned int v) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __atomic_fetch_add(p, v, __ATOMIC_RELEASE);
+#else
     asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ unsigned int pk_arrive(unsigned int* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __atomic_fetch_add(p, 1u, __ATOMIC_ACQ_REL);
+#else
     unsigned int v;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 
 // every block builds the window's grouping from the ids (dm_glue_gu_kernel's plan for the VRAM tier)
@@ -119,8 +139,10 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
     unsigned long long* const tr = tid == 0 ? a.trace : nullptr;
     if (tr) { pk_tmin(tr, PK_T_ENTRY_MIN); pk_tmax(tr, PK_T_ENTRY_MAX); }
     const uint32_t* s_grid = gu2::stage_grid<TG>(sm.grid, tid);
+#if !defined(BASALT_BACKEND_HIP) && !defined(__HIPCC__)
     if (tid == 0 && (int) blockIdx.x * 16 < a.n_expert)   // the layer's table into L2
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a.ptab + blockIdx.x * 16));
+#endif
     pdl_wait();
     if (tr) { pk_tmin(tr, PK_T_WAIT_MIN); pk_tmax(tr, PK_T_WAIT_MAX); }
     pk_plan(sm, a, tid);

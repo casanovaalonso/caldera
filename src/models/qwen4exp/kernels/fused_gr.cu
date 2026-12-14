@@ -6,7 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "smem_opt_in.cuh"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -77,6 +77,49 @@ static void a3b_read(const FusedGrArgs& a, void* stream) {
 static void a3b_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                            int stamp_i0) {
     if (n_tok <= 0 || !hc_fp8_mix_has(a[0].w_down)) return q4_a3b::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    if (n_tok > 1) {
+        const float* r0 = a[0].R;
+        float* ro0 = a[0].R_out != nullptr ? a[0].R_out : const_cast<float*>(a[0].R);
+        bool contig = true;
+        for (int t = 1; t < n_tok; ++t) {
+            float* rot = a[t].R_out != nullptr ? a[t].R_out : const_cast<float*>(a[t].R);
+            if (a[t].R != r0 + (size_t) t * 4 * 2048 ||
+                rot != ro0 + (size_t) t * 4 * 2048 ||
+                a[t].apply != a[0].apply ||
+                (a[0].apply && (a[t].bo_prev != a[0].bo_prev + (size_t) t * 2048 ||
+                                a[t].inj_prev != a[0].inj_prev + (size_t) t * 4)) ||
+                a[t].w_norm != a[0].w_norm || a[t].w_down != a[0].w_down ||
+                a[t].w_up != a[0].w_up || a[t].w_inject != a[0].w_inject ||
+                a[t].eps != a[0].eps ||
+                (a[0].w_inject != nullptr && a[t].inject_out != a[0].inject_out + (size_t) t * 4) ||
+                a[t].mixed != a[0].mixed + (size_t) t * 2048) {
+                contig = false;
+                break;
+            }
+        }
+        if (contig) {
+            HcFusedArgs h;
+            h.T = n_tok;
+            h.n_embd = 2048;
+            h.R = r0;
+            h.R_out = ro0;
+            h.apply = a[0].apply;
+            h.bo_prev = a[0].bo_prev;
+            h.inj_prev = a[0].inj_prev;
+            h.w_norm = a[0].w_norm;
+            h.w_down = a[0].w_down;
+            h.w_up = a[0].w_up;
+            h.w_inject = a[0].w_inject;
+            h.eps = a[0].eps;
+            h.inject_out = a[0].inject_out;
+            h.mixed = a[0].mixed;
+            if (!hc_fp8_mix_read(h, stream)) {
+                basalt::log::error("basalt", "fused_gr_read_multi: the FP8 read refused its arguments");
+                std::exit(1);
+            }
+            return;
+        }
+    }
     for (int t = 0; t < n_tok; ++t) a3b_fp8_read(a[t], stream);
 }
 

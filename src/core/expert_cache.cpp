@@ -3,7 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_cache.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <algorithm>

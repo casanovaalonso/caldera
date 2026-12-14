@@ -2,6 +2,28 @@
 //
 // Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
 // attn_chain_kernel.cuh's phase code) without their host sides.  Built WITHOUT fast math, like them.
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/log.hpp"
+#include <cstdlib>
+#ifdef MID_VARIANT
+#define MID_FN(x) x##_a3b
+#else
+#define MID_FN(x) x
+#endif
+namespace basalt::kernels {
+void MID_FN(mid_chain_init)() {}
+#ifndef MID_VARIANT
+int mid_chain_ring_slots(int, int, int) { return 0; }
+bool mid_chain_out_exact(int, const void*, int, int) { return false; }
+#endif
+bool MID_FN(mid_chain_supported)(const MidChainArgs&) { return false; }
+void MID_FN(mid_chain)(const MidChainArgs&, void*) {
+    basalt::log::error("basalt", "mid_chain: Hopper-only persistent chain is not supported on HIP");
+    std::exit(1);
+}
+}  // namespace basalt::kernels
+#else
 #define FZ_DEV_ONLY
 #include "hc_fused.cu"
 #define smem smem_dtc
@@ -92,8 +114,12 @@ __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, 
 }
 
 __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const unsigned long long t = (unsigned long long) wall_clock64();
+#else
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
     p.stamps[((size_t) p.lay * kMidStampCtas + b) * kMidStampPts + pt] = t;
 }
 
@@ -752,3 +778,4 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 }
 
 }  // namespace basalt::kernels
+#endif  // !BASALT_BACKEND_HIP

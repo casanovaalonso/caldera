@@ -17,7 +17,7 @@
 #include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cmath>
 #include <cstdio>

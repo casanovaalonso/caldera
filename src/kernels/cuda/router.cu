@@ -24,7 +24,7 @@
 
 #include "basalt/kernels/pdl.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cmath>
 #include <stdexcept>

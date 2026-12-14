@@ -24,11 +24,25 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(__HIPCC__)
+#include "basalt/gpu/hip_mma.cuh"
+#endif
 
 #include <cstdint>
 
 namespace basalt::models::deepseek41::mqa_tc {
 
+#if defined(__HIPCC__)
+__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
+    basalt::gpu::ldmatrix_x4(r[0], r[1], r[2], r[3], p);
+}
+__device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
+    basalt::gpu::ldmatrix_x4_trans(r[0], r[1], r[2], r[3], p);
+}
+__device__ __forceinline__ void mma16816_hacc(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    basalt::gpu::mma_m16n8k16_f16_f16(c[0], c[1], a[0], a[1], a[2], a[3], b0, b1);
+}
+#else
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -46,6 +60,7 @@ __device__ __forceinline__ void mma16816_hacc(uint32_t (&c)[2], const uint32_t (
                  : "+r"(c[0]), "+r"(c[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+#endif
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
     const __half2 h = __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)), scale);

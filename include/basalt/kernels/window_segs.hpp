@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define BASALT_SEGS_HD __host__ __device__
 #else
 #define BASALT_SEGS_HD

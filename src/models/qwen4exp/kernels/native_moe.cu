@@ -24,7 +24,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -92,9 +92,13 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 namespace {
 // The shared expert's per-token gate as its own kernel applied it: a separate IEEE product, never fused into the sum.
 __device__ __forceinline__ float sh_mul(float a, float b) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __fmul_rn(a, b);
+#else
     float d;
     asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
     return d;
+#endif
 }
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
@@ -127,12 +131,20 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     output[tk * n_embd + col] = sum;
 }
 __device__ __forceinline__ unsigned ld_acquire_gpu(const unsigned* p) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#endif
 }
 __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 // DEC_GLUE & 4: the same sums, four columns a thread with every row loaded before the first add; DEP: a
 // programmatic dependent of dec_moe_wait - CUDA0's rows, the weights and the shared row (all final once the wait
@@ -270,18 +282,35 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
     if (dm_combine4_on() && peer_done_m == nullptr && n_embd % 4 == 0 && k <= 10) {
+        const dim3 grid(unsigned((n_embd / 4 + 127) / 128), (unsigned) n_tok);
+        const dim3 block(128);
+        const auto st = static_cast<cudaStream_t>(stream);
+        const int ki = int(k);
+        const volatile uint32_t* none = nullptr;
+        unsigned* nseen = nullptr;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+        if (cpu_done != nullptr)
+            dm_combine4_kernel<10, false, true, true><<<grid, block, 0, st>>>(
+                parts, peer_rows_m, cpu_rows_m, plan, weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
+        else if (dep && tag_done != nullptr)
+            dm_combine4_kernel<10, true, true><<<grid, block, 0, st>>>(
+                parts, peer_rows_m, cpu_rows_m, plan, weights, shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
+        else if (dep)
+            dm_combine4_kernel<10, true><<<grid, block, 0, st>>>(
+                parts, peer_rows_m, cpu_rows_m, plan, weights, shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+        else
+            dm_combine4_kernel<10, false><<<grid, block, 0, st>>>(
+                parts, peer_rows_m, cpu_rows_m, plan, weights, shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+#else
         cudaLaunchAttribute at[1];
         at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[0].val.programmaticStreamSerializationAllowed = 1;
         cudaLaunchConfig_t cfg{};
-        cfg.gridDim = dim3(unsigned((n_embd / 4 + 127) / 128), (unsigned) n_tok);
-        cfg.blockDim = dim3(128);
-        cfg.stream = static_cast<cudaStream_t>(stream);
+        cfg.gridDim = grid;
+        cfg.blockDim = block;
+        cfg.stream = st;
         cfg.attrs = at;
         cfg.numAttrs = dep ? 1 : 0;
-        const int ki = int(k);
-        const volatile uint32_t* none = nullptr;
-        unsigned* nseen = nullptr;
         if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
                                       weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
@@ -294,6 +323,7 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         else
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
                                       shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+#endif
         const auto error = cudaGetLastError();
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         return;

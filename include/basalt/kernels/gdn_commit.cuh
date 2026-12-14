@@ -5,7 +5,7 @@
 
 #include "basalt/kernels/gdn_window.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -108,8 +108,59 @@ template <int MAXT>
 __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
     const int step = gridDim.x;
-    CommitPre<MAXT> cur, nxt;
     const bool states = a.conv_only == 0;
+#if defined(__HIPCC__)
+    // Avoid double-buffered CommitPre<MAXT> cur, nxt (772 B private scratch spill on RDNA); keep s[32] in VGPRs
+    // and stream k/v/g/b per token directly from L1/L2.
+    __shared__ float sk[S];
+    __shared__ float red[2][RG][32];
+    const int col_local = threadIdx.x, rg = threadIdx.y;
+    const int tid = rg * 32 + col_local;
+    const size_t row_stride = (size_t) a.h_v * S;
+    const int qk = S * a.h_k;
+    for (int i = blockIdx.x; i < total; i += step) {
+        const int l = i / per_layer, j = i - l * per_layer;
+        if (j < per_state) {
+            if (!states) continue;
+            const int head = j >> 2, cblk = j & 3;
+            const int col = cblk * 32 + col_local;
+            const int qh = head % a.h_k;
+            const float* hbuf = a.h + (size_t) l * a.h_stride;
+            const float* gate = a.gate + (size_t) l * a.gb_stride;
+            const float* beta = a.beta + (size_t) l * a.gb_stride;
+            float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+            float s[RPG];
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+            for (int t = 0; t < n; ++t) {
+                const float* ht = hbuf + (size_t) t * a.C;
+                const float gt = __expf(gate[(size_t) t * a.h_v + head]);
+                const float bt = beta[(size_t) t * a.h_v + head];
+                const float vt = ht[2 * qk + head * S + col];
+                __syncthreads();
+                sk[tid] = ht[qk + qh * S + tid];
+                __syncthreads();
+                float kv = 0.0f;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+                red[t & 1][rg][col_local] = kv;
+                __syncthreads();
+                const float kv_col = red[t & 1][0][col_local] + red[t & 1][1][col_local] + red[t & 1][2][col_local] +
+                                     red[t & 1][3][col_local];
+                const float delta = (vt - gt * kv_col) * bt;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) s[r] = fmaf(gt, s[r], sk[rg * RPG + r] * delta);
+            }
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        } else {
+            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
+                              a.qkv + (size_t) l * a.h_stride, a.C, n,
+                              (j - per_state) * 32 * RG + tid);
+        }
+    }
+#else
+    CommitPre<MAXT> cur, nxt;
     bool cur_state = states && (int) blockIdx.x < total && (int) blockIdx.x % per_layer < per_state;
     if (cur_state) commit_pre_load(a, per_layer, n, blockIdx.x, cur);
     for (int i = blockIdx.x; i < total; i += step) {
@@ -128,6 +179,7 @@ __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int
         cur_state = next_state;
         if (next_state) cur = nxt;
     }
+#endif
 }
 
 }  // namespace basalt::kernels::gdn_dev

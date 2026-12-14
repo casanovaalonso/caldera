@@ -7,8 +7,10 @@
 #include "basalt/kernels/head_proxy.cuh"
 #include "smem_opt_in.cuh"
 
+#include "basalt/gpu/runtime.hpp"
+#if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
