@@ -310,6 +310,8 @@ RDNA 4 (`gfx1201` / `gfx1200`) prefill kernels (`fp8_gemm`, `moe_fp4`, `attn_mma
 
 #### RDNA 3 (`gfx1100` / `gfx1101`)
 
+RDNA 3 (`gfx1100` / `gfx1101` / `gfx1102`) FP8 prefill kernels (`fp8_gemm`) include an adaptive `BN=256` WMMA tiling pass (+1.3% to +1.4% on Gemma-4-12B, +0.5% to +0.8% on Gemma-4-26B-A4B, and up to +27% on standalone `[5120 x 6144]` FP8 GEMM) over the baseline numbers below.
+
 | GPU | Model | llama.cpp (pp4096 / pp16384 / tg) | Caldera (pp4096 / pp16384 / tg conv-struct) | Speedup (pp4096 / pp16384 / tg) |
 | --- | --- | --- | --- | --- |
 | RX 7900 XTX 24 GB | Gemma-4-12B | 2,042 / 1,676 / 50.2 | 2,698 / 2,295 / 74.5-68.0 | 1.32x / 1.37x / 1.48x |

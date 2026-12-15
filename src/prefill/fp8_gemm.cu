@@ -852,16 +852,29 @@ __global__ __launch_bounds__(128) void fp8_gemm_wmma_kernel(
 #endif
 }
 
-// High-throughput gfx11 FP8 WMMA kernel: BM=128, BN=128, BK=64, 8 warps (2x4),
-// exact 32 KiB XOR-8 bank-conflict-free LDS (2 WG/CU), packed 2x E4M3->FP16 unpack,
-// 64B coalesced HBM loads, and MALL tile swizzle.
-__global__ __launch_bounds__(256, 2) void fp8_gemm_wmma_128_gfx11_kernel(
-    const uint8_t* __restrict__ w, int64_t w_rows, int64_t w_cols, const float* __restrict__ w_scale,
+struct Gfx11SegArgs {
+    const uint8_t* w[3];
+    const float* w_scale[3];
+    void* dst[3];
+    int64_t w_rows[3];
+    int64_t ld_dst[3];
+    int n_tiles_end[3];
+    int nseg;
+};
+
+// High-throughput gfx11 FP8 WMMA kernel: BM=128, BN=256, BK=64, 8 warps (2x4, 4x4 WMMAs/warp),
+// 48 KiB XOR-8 swizzled bank-conflict-free LDS (1 WG/CU = 8 waves/CU), packed 2x E4M3->FP16 unpack,
+// LDS-only barriers (no L0 cache invalidation or premature vmcnt stalls), and MALL tile swizzle.
+template <bool Segmented, int BN>
+__global__ __launch_bounds__(256, BN == 128 ? 2 : 1) void fp8_gemm_wmma_128_gfx11_kernel(
+    const uint8_t* __restrict__ w_arg, int64_t w_rows_arg, int64_t w_cols, const float* __restrict__ w_scale_arg,
     const uint8_t* __restrict__ a, const float* __restrict__ a_scales, int64_t rows,
-    void* __restrict__ dst, int64_t ld_dst, int epi) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+    void* __restrict__ dst_arg, int64_t ld_dst_arg, int epi, Gfx11SegArgs seg) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    static_assert(BN == 128 || BN == 256, "BN must be 128 or 256");
+    constexpr int kNTiles = BN / 64;   // 2 (32 cols/warp) or 4 (64 cols/warp)
+    constexpr int kWarpN  = BN / 4;    // 32 or 64
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
-    using v2f16  = _Float16 __attribute__((ext_vector_type(2)));
     using v8f32  = float __attribute__((ext_vector_type(8)));
 
     // Swizzle tile order in 8-wide M groups to improve MALL/L2 reuse of A and W tiles.
@@ -875,14 +888,32 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_wmma_128_gfx11_kernel(
     const int group_m = min(num_m - first_m, kGroupM);
     const int rem = linear - group_id * group_size;
     const int bm = first_m + (rem % group_m);
-    const int bn = rem / group_m;
+    const int bn_global = rem / group_m;
+
+    const uint8_t* __restrict__ w = w_arg;
+    const float* __restrict__ w_scale = w_scale_arg;
+    void* __restrict__ dst = dst_arg;
+    int64_t w_rows = w_rows_arg;
+    int64_t ld_dst = ld_dst_arg;
+    int bn = bn_global;
+    if constexpr (Segmented) {
+        int s = 0;
+        if (seg.nseg > 1 && bn_global >= seg.n_tiles_end[0]) s = 1;
+        if (seg.nseg > 2 && bn_global >= seg.n_tiles_end[1]) s = 2;
+        bn = bn_global - (s > 0 ? seg.n_tiles_end[s - 1] : 0);
+        w = seg.w[s];
+        w_scale = seg.w_scale[s];
+        dst = seg.dst[s];
+        w_rows = seg.w_rows[s];
+        ld_dst = seg.ld_dst[s];
+    }
 
     const int64_t m0 = (int64_t) bm * 128;
-    const int64_t n0 = (int64_t) bn * 128;
+    const int64_t n0 = (int64_t) bn * BN;
 
-    // 32 KiB single-buffered XOR-8 swizzled LDS (2 WG/CU on RDNA3 64 KiB LDS, 0 bank conflicts).
+    // Single-buffered XOR-8 swizzled LDS (32 KiB for BN=128, 48 KiB for BN=256, 0 bank conflicts).
     __shared__ __align__(16) uint4 sa[128][8];
-    __shared__ __align__(16) uint4 sw[128][8];
+    __shared__ __align__(16) uint4 sw[BN][8];
 
     // Bit-exact E4M3 -> 2^-8 * FP16 for both normal (e>=1) and subnormal (e==0) values:
     // placing each E4M3 byte in bits [15:8] / [31:24], (p & 0x80008000) | ((p >> 1) & 0x3F803F80)
@@ -913,37 +944,48 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_wmma_128_gfx11_kernel(
         __builtin_memcpy(&f, v, 32);
         return f;
     };
+    auto lds_barrier = []() {
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    };
+    auto wave_barrier = []() {
+        asm volatile("s_barrier" ::: "memory");
+    };
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;   // 0..7
     const int lane = tid & 31;
     const int wm = warp >> 2;    // 0..1 (64 M rows per warp = 4x16)
-    const int wn = warp & 3;     // 0..3 (32 N cols per warp = 2x16)
+    const int wn = warp & 3;     // 0..3 (64 N cols per warp = 4x16)
     const int l_row  = lane & 15;
     const int d_half = lane >> 4;
     const int l_row0 = tid >> 2;          // 0..63 (4 threads per row = 64B coalesced)
     const int l_row1 = l_row0 + 64;       // 64..127
+    const int l_row2 = l_row0 + 128;      // 128..191 (BN==256)
+    const int l_row3 = l_row0 + 192;      // 192..255 (BN==256)
     const int l_sub  = tid & 3;           // 0..3 (16B chunk within BK=64)
     const int load_c = l_sub * 16;
 
-    v8f32 acc[4][2] = {
-        { {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0} },
-        { {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0} },
-        { {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0} },
-        { {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0} }
-    };
+    v8f32 acc[4][kNTiles] = {};
 
     const int64_t gt0 = m0 + l_row0, gt1 = m0 + l_row1;
-    const int64_t gr0 = n0 + l_row0, gr1 = n0 + l_row1;
+    const int64_t gr0 = n0 + l_row0, gr1 = n0 + l_row1, gr2 = n0 + l_row2, gr3 = n0 + l_row3;
     const bool a_ok0 = (gt0 < rows),   a_ok1 = (gt1 < rows);
     const bool w_ok0 = (gr0 < w_rows), w_ok1 = (gr1 < w_rows);
+    const bool w_ok2 = (BN == 256) && (gr2 < w_rows);
+    const bool w_ok3 = (BN == 256) && (gr3 < w_rows);
     const int64_t a_off0 = gt0 * w_cols + load_c, a_off1 = gt1 * w_cols + load_c;
     const int64_t w_off0 = gr0 * w_cols + load_c, w_off1 = gr1 * w_cols + load_c;
+    const int64_t w_off2 = gr2 * w_cols + load_c, w_off3 = gr3 * w_cols + load_c;
 
     uint4 vx0 = a_ok0 ? *reinterpret_cast<const uint4*>(a + a_off0) : make_uint4(0u, 0u, 0u, 0u);
     uint4 vx1 = a_ok1 ? *reinterpret_cast<const uint4*>(a + a_off1) : make_uint4(0u, 0u, 0u, 0u);
     uint4 vw0 = w_ok0 ? *reinterpret_cast<const uint4*>(w + w_off0) : make_uint4(0u, 0u, 0u, 0u);
     uint4 vw1 = w_ok1 ? *reinterpret_cast<const uint4*>(w + w_off1) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 vw2 = make_uint4(0u, 0u, 0u, 0u), vw3 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (BN == 256) {
+        vw2 = w_ok2 ? *reinterpret_cast<const uint4*>(w + w_off2) : make_uint4(0u, 0u, 0u, 0u);
+        vw3 = w_ok3 ? *reinterpret_cast<const uint4*>(w + w_off3) : make_uint4(0u, 0u, 0u, 0u);
+    }
 
 #pragma unroll 1
     for (int64_t k0 = 0; k0 < w_cols; k0 += 64) {
@@ -951,19 +993,29 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_wmma_128_gfx11_kernel(
         unpack_swz(vx1, sa[l_row1], l_sub, l_row1);
         unpack_swz(vw0, sw[l_row0], l_sub, l_row0);
         unpack_swz(vw1, sw[l_row1], l_sub, l_row1);
-        __syncthreads();
+        if constexpr (BN == 256) {
+            unpack_swz(vw2, sw[l_row2], l_sub, l_row2);
+            unpack_swz(vw3, sw[l_row3], l_sub, l_row3);
+        }
+        lds_barrier();
         if (k0 + 64 < w_cols) {
             vx0 = a_ok0 ? *reinterpret_cast<const uint4*>(a + a_off0 + k0 + 64) : make_uint4(0u, 0u, 0u, 0u);
             vx1 = a_ok1 ? *reinterpret_cast<const uint4*>(a + a_off1 + k0 + 64) : make_uint4(0u, 0u, 0u, 0u);
             vw0 = w_ok0 ? *reinterpret_cast<const uint4*>(w + w_off0 + k0 + 64) : make_uint4(0u, 0u, 0u, 0u);
             vw1 = w_ok1 ? *reinterpret_cast<const uint4*>(w + w_off1 + k0 + 64) : make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (BN == 256) {
+                vw2 = w_ok2 ? *reinterpret_cast<const uint4*>(w + w_off2 + k0 + 64) : make_uint4(0u, 0u, 0u, 0u);
+                vw3 = w_ok3 ? *reinterpret_cast<const uint4*>(w + w_off3 + k0 + 64) : make_uint4(0u, 0u, 0u, 0u);
+            }
         }
 #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
-            const int wr0 = wn * 32 + 0  + l_row;
-            const int wr1 = wn * 32 + 16 + l_row;
-            const v16f16 b0 = load_frag(sw[wr0], ks, wr0);
-            const v16f16 b1 = load_frag(sw[wr1], ks, wr1);
+            v16f16 b[kNTiles];
+#pragma unroll
+            for (int nj = 0; nj < kNTiles; ++nj) {
+                const int wr = wn * kWarpN + nj * 16 + l_row;
+                b[nj] = load_frag(sw[wr], ks, wr);
+            }
             v16f16 a_cur = load_frag(sa[wm * 64 + l_row], ks, wm * 64 + l_row);
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi) {
@@ -972,13 +1024,15 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_wmma_128_gfx11_kernel(
                     const int ar_n = wm * 64 + (mi + 1) * 16 + l_row;
                     a_nxt = load_frag(sa[ar_n], ks, ar_n);
                 }
-                acc[mi][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_cur, b0, acc[mi][0]);
-                acc[mi][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_cur, b1, acc[mi][1]);
+#pragma unroll
+                for (int nj = 0; nj < kNTiles; ++nj) {
+                    acc[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_cur, b[nj], acc[mi][nj]);
+                }
                 if (mi + 1 < 4) a_cur = a_nxt;
                 __builtin_amdgcn_sched_barrier(0);
             }
         }
-        if (k0 + 64 < w_cols) __syncthreads();
+        if (k0 + 64 < w_cols) wave_barrier();
     }
 
     const float ws = (w_scale ? *w_scale : 1.0f) * 65536.0f;
@@ -990,8 +1044,8 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_wmma_128_gfx11_kernel(
             if (gt_o >= rows) continue;
             const float sc = ws * a_scales[gt_o];
 #pragma unroll
-            for (int nj = 0; nj < 2; ++nj) {
-                const int64_t gr_o = n0 + wn * 32 + nj * 16 + l_row;
+            for (int nj = 0; nj < kNTiles; ++nj) {
+                const int64_t gr_o = n0 + wn * kWarpN + nj * 16 + l_row;
                 if (gr_o < w_rows) store_epi(dst, gt_o * ld_dst + gr_o, acc[mi][nj][i] * sc, epi);
             }
         }
@@ -1310,9 +1364,17 @@ void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale
         return;
     }
     if (wmma_arch == 11 && rows > 64 && w_rows > 64 && (w_cols & 63) == 0) {
-        dim3 grid((unsigned)((w_rows + 127) / 128), (unsigned)((rows + 127) / 128));
-        fp8_gemm_wmma_128_gfx11_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
-            w, w_rows, w_cols, w_scale, a, as, rows, dst, ld_dst, (int) epi);
+        const unsigned m_tiles = (unsigned)((rows + 127) / 128);
+        const unsigned n256 = (unsigned)((w_rows + 255) / 256);
+        Gfx11SegArgs empty_seg{};
+        if (w_rows >= 3840 && (int64_t) n256 * m_tiles >= 384) {
+            fp8_gemm_wmma_128_gfx11_kernel<false, 256><<<dim3(n256, m_tiles), 256, 0, (cudaStream_t) stream>>>(
+                w, w_rows, w_cols, w_scale, a, as, rows, dst, ld_dst, (int) epi, empty_seg);
+        } else {
+            const unsigned n128 = (unsigned)((w_rows + 127) / 128);
+            fp8_gemm_wmma_128_gfx11_kernel<false, 128><<<dim3(n128, m_tiles), 256, 0, (cudaStream_t) stream>>>(
+                w, w_rows, w_cols, w_scale, a, as, rows, dst, ld_dst, (int) epi, empty_seg);
+        }
         return;
     }
     if (wmma_arch > 0 && (w_cols & 15) == 0) {
@@ -1326,6 +1388,41 @@ void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale
         w, w_rows, w_cols, w_scale, a, as, rows, dst, ld_dst, (int) epi);
 }
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
+    if (rows <= 0 || nseg <= 0) return;
+    const int wmma_arch = fp8_prefill_wmma_arch();
+    if (wmma_arch == 11 && nseg >= 2 && nseg <= 3 && rows > 64 && (w_cols & 63) == 0) {
+        bool all_ok = true;
+        bool all_ge3840 = true;
+        Gfx11SegArgs args256{}, args128{};
+        args256.nseg = args128.nseg = nseg;
+        int total_n256 = 0, total_n128 = 0;
+        for (int i = 0; i < nseg; ++i) {
+            if (seg[i].rows <= 64) { all_ok = false; break; }
+            if (seg[i].rows < 3840) all_ge3840 = false;
+            args256.w[i] = args128.w[i] = seg[i].w;
+            args256.w_scale[i] = args128.w_scale[i] = seg[i].w_scale;
+            args256.dst[i] = args128.dst[i] = seg[i].dst;
+            args256.w_rows[i] = args128.w_rows[i] = seg[i].rows;
+            args256.ld_dst[i] = args128.ld_dst[i] = seg[i].ld_dst;
+            total_n256 += (int)((seg[i].rows + 255) / 256);
+            total_n128 += (int)((seg[i].rows + 127) / 128);
+            args256.n_tiles_end[i] = total_n256;
+            args128.n_tiles_end[i] = total_n128;
+        }
+        if (all_ok) {
+            const auto* a = static_cast<const uint8_t*>(act);
+            const auto* as = reinterpret_cast<const float*>(a + pad16((size_t) rows * (size_t) w_cols));
+            const unsigned m_tiles = (unsigned)((rows + 127) / 128);
+            if (all_ge3840 && (int64_t) total_n256 * m_tiles >= 384) {
+                fp8_gemm_wmma_128_gfx11_kernel<true, 256><<<dim3((unsigned) total_n256, m_tiles), 256, 0, (cudaStream_t) stream>>>(
+                    nullptr, 0, w_cols, nullptr, a, as, rows, nullptr, 0, (int) epi, args256);
+            } else {
+                fp8_gemm_wmma_128_gfx11_kernel<true, 128><<<dim3((unsigned) total_n128, m_tiles), 256, 0, (cudaStream_t) stream>>>(
+                    nullptr, 0, w_cols, nullptr, a, as, rows, nullptr, 0, (int) epi, args128);
+            }
+            return;
+        }
+    }
     for (int i = 0; i < nseg; ++i)
         gemm(seg[i].w, seg[i].rows, w_cols, seg[i].w_scale, act, rows, seg[i].dst, seg[i].ld_dst, epi, stream);
 }
