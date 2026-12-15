@@ -140,6 +140,29 @@ def _clean_log_token(text: str, limit: int = 64) -> str:
     return clean[:limit] + ("..." if len(clean) > limit else "")
 
 
+class _ChunkedWriter:
+    """HTTP/1.1 chunked transfer-encoding sink over a handler's wfile, framing each non-empty write as one chunk."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._ended = False
+
+    def write(self, data: bytes) -> int:
+        if not data:
+            return 0
+        self._raw.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        return len(data)
+
+    def flush(self) -> None:
+        self._raw.flush()
+
+    def finish_chunks(self) -> None:
+        if not self._ended:
+            self._ended = True
+            self._raw.write(b"0\r\n\r\n")
+            self._raw.flush()
+
+
 def starting_guard(method):
     """A route that needs a model the server has not registered yet answers 503 with Retry-After."""
     def guarded(self):
@@ -164,7 +187,18 @@ def make_handler(target: Service | Router):
         cancel = None                                       # set when the client left
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
+        _sse_raw_wfile = None                               # underlying wfile while chunked SSE is active
         live = None                                         # this request's entry in router.live (answer now)
+
+        def finish(self):
+            if isinstance(self.wfile, _ChunkedWriter):
+                try:
+                    self.wfile.finish_chunks()
+                except OSError:
+                    pass
+                self.wfile = self._sse_raw_wfile
+                self._sse_raw_wfile = None
+            super().finish()
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -1026,12 +1060,22 @@ def make_handler(target: Service | Router):
             if self.sse_open:
                 return
             self.sse_open = True
+            chunked = getattr(self, "request_version", "HTTP/1.0") >= "HTTP/1.1"
+            if chunked:
+                self.protocol_version = "HTTP/1.1"
+                self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # proxies pass each event at once
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
             self._cors()
             self.end_headers()
+            if chunked:
+                self._sse_raw_wfile = self.wfile
+                self.wfile = _ChunkedWriter(self._sse_raw_wfile)
 
         def _unknown_model(self, path, name):
             """404 for a name that serves nothing, or no name where several models are configured, in the shape of the

@@ -7,8 +7,16 @@ import time
 import types
 import unittest
 
+import http.client
+import socket
+
 from serve.api.logs import stream_logs
+from serve.engine.mock import MockEngine
+from serve.frontend import ChatTemplate
+from serve.handler import Server, _ChunkedWriter, make_handler
+from serve.service import Service
 from serve.util.logbuf import LogBuffer
+from serve.util.text import ByteTokenizer
 from serve.util.ui_state import UIState, stream_state
 
 
@@ -253,6 +261,58 @@ class UIStateWorkerResilience(unittest.TestCase):
         self.assertFalse(live.is_alive())
         state.start()
         self.assertIs(state.worker, live)
+
+
+class ChunkedSSEFramingTests(unittest.TestCase):
+    def test_chunked_writer_frames_and_terminates_once(self):
+        raw = io.BytesIO()
+        cw = _ChunkedWriter(raw)
+        self.assertEqual(cw.write(b""), 0)
+        self.assertEqual(cw.write(b"data: a\n\n"), 9)
+        cw.flush()
+        self.assertEqual(cw.write(b"data: [DONE]\n\n"), 14)
+        cw.finish_chunks()
+        cw.finish_chunks()
+        self.assertEqual(raw.getvalue(), b"9\r\ndata: a\n\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+
+    def test_http11_sse_uses_chunked_and_http10_stays_raw(self):
+        tok = ByteTokenizer()
+        tpl = ChatTemplate("{% for m in messages %}{{ m['content'] }}{% endfor %}")
+        svc = Service(MockEngine(tok, "hello world", max_context=4096), tok, tpl)
+        srv = Server(("127.0.0.1", 0), make_handler(svc))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        body = json.dumps({"model": svc.model, "stream": True, "max_tokens": 8,
+                           "messages": [{"role": "user", "content": "hi"}]}).encode()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/v1/chat/completions", body=body,
+                     headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+        resp = conn.getresponse()
+        self.assertEqual(resp.version, 11)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Transfer-Encoding"), "chunked")
+        self.assertEqual(resp.getheader("Connection"), "close")
+        lines = [line.decode() for line in resp.read().splitlines() if line.startswith(b"data: ")]
+        conn.close()
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertEqual(lines[-1], "data: [DONE]")
+
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+            req = (f"POST /v1/chat/completions HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body
+            s.sendall(req)
+            raw = b""
+            while part := s.recv(4096):
+                raw += part
+        head, _, payload = raw.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.0 200"), head[:40])
+        self.assertNotIn(b"Transfer-Encoding", head)
+        self.assertIn(b"data: [DONE]\n\n", payload)
 
 
 if __name__ == "__main__":

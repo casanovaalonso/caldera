@@ -563,12 +563,16 @@ public:
 
     // ---- the assistant drafter: its drafts after an anchor read the model's state at the row before it (the tap of the
     // last window) and the caches of the model's last layer of each kind, all at the anchor's position.
+    static constexpr int64_t kAutoSpecMaxPos = 65536;
+    bool auto_spec_off(int64_t pos) const { return !m_.flags().spec_given && pos >= kAutoSpecMaxPos; }
     int max_window() const override { return m_.drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_verify_window() const override { return kRows; }
+    int window_limit(int64_t pos) const override { return auto_spec_off(pos) ? 1 : 0; }
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         ds_.pending = 0;
         if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
+        if (auto_spec_off(pos)) return {};
         n = std::min(n, kRows - 1);
         if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};   // no state for the row before
         ds_.io_h[0] = (int32_t) pos;

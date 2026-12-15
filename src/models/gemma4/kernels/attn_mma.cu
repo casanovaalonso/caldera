@@ -72,7 +72,7 @@ struct Cfg {
     static constexpr int SW = HD / DS;               // dims a slice
     static constexpr int kThreads = RG * DS * 32;
     static constexpr int kRows = 16 * RG;            // rows a block
-    static constexpr bool kAliasSx = (KK > 16 && NS > 1) || (HD == 512 && NS >= 8);
+    static constexpr bool kAliasSx = (KK > 16 && NS > 1);
     static constexpr bool kTightAlias = (HD == 512 && KK > 16 && NS > 1);
     static constexpr int kLd = kTightAlias ? HD : HD + 8;       // a tile row in halves (16B aligned)
 #if defined(BASALT_HIP_GFX103)
@@ -537,10 +537,158 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
 #endif
     };
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int kOneH = HD / 2;
+    constexpr int kOnePairs = kOneH / 4;
+    constexpr bool kCanPrefetchOne =
+        DEC && (!DIRECT) && ((C::kK * kOnePairs) % C::kThreads == 0) && (C::kThreads % kOnePairs == 0);
+    constexpr int kOneItems = kCanPrefetchOne ? (C::kK * kOnePairs / C::kThreads) : 1;
+    constexpr int kOneJStep = kCanPrefetchOne ? (C::kThreads / kOnePairs) : 1;
+    const int one_i = (tid & (kOnePairs - 1)) * 4;
+    const int one_j0 = tid / kOnePairs;
+    const bool one_do_rot = one && (one_i < sh.rot);
+    float4 one_knx = make_float4(1.f, 1.f, 1.f, 1.f);
+    float4 one_kny = make_float4(1.f, 1.f, 1.f, 1.f);
+    if constexpr (kCanPrefetchOne) {
+        if (one) {
+            one_knx = *reinterpret_cast<const float4*>(a.k_norm + one_i);
+            one_kny = *reinterpret_cast<const float4*>(a.k_norm + one_i + kOneH);
+        }
+    }
+    struct OnePrefetch {
+        uint2 ux[kOneItems];
+        uint2 uy[kOneItems];
+        uint32_t mask;
+    };
+    const auto prefetch_one = [&](int tile, OnePrefetch& pf) {
+        if constexpr (kCanPrefetchOne) {
+            uint32_t m = 0u;
+#pragma unroll
+            for (int u = 0; u < kOneItems; ++u) {
+                const int j = one_j0 + u * kOneJStep;
+                const int key = tile * C::kK + j;
+                const bool ok = key >= kmin && key <= kmax;
+                if (ok) {
+                    m |= (1u << u);
+                    const uint8_t* row = static_cast<const uint8_t*>(cache.k) +
+                                         kv_elem(cache.cs, kv_slot(key, cache.cap), sh.n_kv, h, HD, eb) * eb;
+                    if (!f8) {
+                        pf.ux[u] = *reinterpret_cast<const uint2*>(row + 2 * one_i);
+                        pf.uy[u] = *reinterpret_cast<const uint2*>(row + 2 * (one_i + kOneH));
+                    } else {
+                        pf.ux[u].x = *reinterpret_cast<const uint32_t*>(row + one_i);
+                        pf.uy[u].x = *reinterpret_cast<const uint32_t*>(row + one_i + kOneH);
+                    }
+                }
+            }
+            pf.mask = m;
+        }
+    };
+    const auto store_one = [&](int tile, const OnePrefetch& pf) {
+        if constexpr (kCanPrefetchOne) {
+            const float knx_a[4] = {one_knx.x, one_knx.y, one_knx.z, one_knx.w};
+            const float kny_a[4] = {one_kny.x, one_kny.y, one_kny.z, one_kny.w};
+#pragma unroll
+            for (int u = 0; u < kOneItems; ++u) {
+                const int j = one_j0 + u * kOneJStep;
+                float x[4], y[4];
+                __half hx_raw[4], hy_raw[4];
+                if ((pf.mask >> u) & 1u) {
+                    if (!f8) {
+                        *reinterpret_cast<uint2*>(hx_raw) = pf.ux[u];
+                        *reinterpret_cast<uint2*>(hy_raw) = pf.uy[u];
+                        const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&pf.ux[u].x));
+                        const float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&pf.ux[u].y));
+                        const float2 fy0 = __half22float2(*reinterpret_cast<const __half2*>(&pf.uy[u].x));
+                        const float2 fy1 = __half22float2(*reinterpret_cast<const __half2*>(&pf.uy[u].y));
+                        x[0] = fx0.x; x[1] = fx0.y; x[2] = fx1.x; x[3] = fx1.y;
+                        y[0] = fy0.x; y[1] = fy0.y; y[2] = fy1.x; y[3] = fy1.y;
+                    } else {
+                        using v2f = float __attribute__((ext_vector_type(2)));
+                        const v2f fx0 = __builtin_amdgcn_cvt_pk_f32_fp8(pf.ux[u].x, false);
+                        const v2f fx1 = __builtin_amdgcn_cvt_pk_f32_fp8(pf.ux[u].x, true);
+                        const v2f fy0 = __builtin_amdgcn_cvt_pk_f32_fp8(pf.uy[u].x, false);
+                        const v2f fy1 = __builtin_amdgcn_cvt_pk_f32_fp8(pf.uy[u].x, true);
+                        x[0] = fx0[0]; x[1] = fx0[1]; x[2] = fx1[0]; x[3] = fx1[1];
+                        y[0] = fy0[0]; y[1] = fy0[1]; y[2] = fy1[0]; y[3] = fy1[1];
+                        __half2 vx2[2] = {__floats2half2_rn(x[0], x[1]), __floats2half2_rn(x[2], x[3])};
+                        __half2 vy2[2] = {__floats2half2_rn(y[0], y[1]), __floats2half2_rn(y[2], y[3])};
+                        *reinterpret_cast<uint2*>(hx_raw) = *reinterpret_cast<const uint2*>(vx2);
+                        *reinterpret_cast<uint2*>(hy_raw) = *reinterpret_cast<const uint2*>(vy2);
+                    }
+                } else {
+                    x[0] = x[1] = x[2] = x[3] = 0.f;
+                    y[0] = y[1] = y[2] = y[3] = 0.f;
+                    *reinterpret_cast<uint2*>(hx_raw) = make_uint2(0u, 0u);
+                    *reinterpret_cast<uint2*>(hy_raw) = make_uint2(0u, 0u);
+                }
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    Vt[(size_t) (one_i + c) * C::kVLd + j] = hx_raw[c];
+                    Vt[(size_t) (one_i + kOneH + c) * C::kVLd + j] = hy_raw[c];
+                }
+                if (one_do_rot) {
+                    const int pos = tile * C::kK + j;
+                    const float2* lo = reinterpret_cast<const float2*>(a.rope.lo) + (size_t) (pos & 255) * kOneH + one_i;
+                    const float2* hi = reinterpret_cast<const float2*>(a.rope.hi) + (size_t) (pos >> 8) * kOneH + one_i;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float kx = x[c] * knx_a[c], ky = y[c] * kny_a[c];
+                        if (one_i + c < sh.rot) {
+                            const float2 p = hi[c], q = lo[c];
+                            const float co = p.x * q.x - p.y * q.y, si = p.y * q.x + p.x * q.y;
+                            x[c] = kx * co - ky * si;
+                            y[c] = ky * co + kx * si;
+                        } else {
+                            x[c] = kx;
+                            y[c] = ky;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        x[c] *= knx_a[c];
+                        y[c] *= kny_a[c];
+                    }
+                }
+                __half2 kx2[2] = {__floats2half2_rn(x[0], x[1]), __floats2half2_rn(x[2], x[3])};
+                __half2 ky2[2] = {__floats2half2_rn(y[0], y[1]), __floats2half2_rn(y[2], y[3])};
+                *reinterpret_cast<uint2*>(Kt + j * C::kLd + one_i) = *reinterpret_cast<const uint2*>(kx2);
+                *reinterpret_cast<uint2*>(Kt + j * C::kLd + one_i + kOneH) = *reinterpret_cast<const uint2*>(ky2);
+                if (klo) {
+                    const float2 hx0 = __half22float2(kx2[0]), hx1 = __half22float2(kx2[1]);
+                    const float2 hy0 = __half22float2(ky2[0]), hy1 = __half22float2(ky2[1]);
+                    __half2 klx[2] = {__floats2half2_rn(x[0] - hx0.x, x[1] - hx0.y), __floats2half2_rn(x[2] - hx1.x, x[3] - hx1.y)};
+                    __half2 kly[2] = {__floats2half2_rn(y[0] - hy0.x, y[1] - hy0.y), __floats2half2_rn(y[2] - hy1.x, y[3] - hy1.y)};
+                    *reinterpret_cast<uint2*>(Kl + j * C::kLd + one_i) = *reinterpret_cast<const uint2*>(klx);
+                    *reinterpret_cast<uint2*>(Kl + j * C::kLd + one_i + kOneH) = *reinterpret_cast<const uint2*>(kly);
+                }
+            }
+        }
+    };
+    OnePrefetch pf_cur;
+    if constexpr (kCanPrefetchOne) {
+        if (one && t0 <= t1) prefetch_one(t0, pf_cur);
+    }
+    for (int tile = t0; tile <= t1; ++tile) {
+        if (tile > t0) lds_sync();
+        if constexpr (kCanPrefetchOne) {
+            if (one) {
+                store_one(tile, pf_cur);
+                if (tile < t1) prefetch_one(tile + 1, pf_cur);
+            } else {
+                load_tile(tile);
+            }
+        } else {
+            load_tile(tile);
+        }
+        lds_sync();
+#else
     for (int tile = t0; tile <= t1; ++tile) {
         if (tile > t0) lds_sync();
         load_tile(tile);
         lds_sync();
+#endif
 
         // S^T = K * Q^T: lane & 15 = query row l_row, sb = 0..kSub-1, i = 0..7 = 8 keys per sub-tile
         v8f32 s[C::kSub];
@@ -806,12 +954,12 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
 #endif
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
-        // RDNA4 WMMA: test direct WMMA on all active lanes (no scalar partial fallback)
+        // RDNA4 WMMA: sb outer and dt inner keeps KS independent accumulators in flight.
 #pragma unroll
-        for (int dt = 0; dt < KS; ++dt) {
-            const int d_row = ds * C::SW + dt * 16 + l_row;
+        for (int sb = 0; sb < C::kSub; ++sb) {
 #pragma unroll
-            for (int sb = 0; sb < C::kSub; ++sb) {
+            for (int dt = 0; dt < KS; ++dt) {
+                const int d_row = ds * C::SW + dt * 16 + l_row;
                 const __half* vp = Vt + (size_t) d_row * C::kVLd + sb * 16 + half * 8;
                 vf16 vf_a;
                 if constexpr (C::kVLd % 8 == 0) {
@@ -1315,6 +1463,451 @@ bool is_gfx12_device() {
     }
     return cached[dev] == 2;
 }
+
+// Direct-register split-KV decode kernel for RDNA 4 (gfx1200/gfx1201).
+// Eliminates per-tile LDS staging of K/V/Kl/Sx and inner-loop workgroup barriers:
+// each warp streams its own strided subset of keys directly from global memory into
+// registers with vectorized loads and hardware FP8 conversion, then merges across
+// the block's key-warps once at the end of the chunk.
+template <int HD, int GB, int NHG, int NW_K, bool F8, bool ONE>
+__global__ void __launch_bounds__((NHG * NW_K * 32), 1) attn_decode_gfx12_kernel(MmaArgs a, int rows) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int H = HD / 2;
+    constexpr int D = H / 32;  // elements per half-row per lane (8 for HD=512, 4 for HD=256)
+    constexpr int eb = F8 ? 1 : 2;
+    constexpr int kWarps = NHG * NW_K;
+
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+
+    const LayerShape sh = a.sh;
+    const int G = sh.n_head / sh.n_kv;
+    const int r = blockIdx.y / sh.n_kv;
+    const int h = blockIdx.y % sh.n_kv;
+    if (r >= rows) return;
+    const int pos = a.pos[r];
+    const Split sp = split_of(pos, sh.window);
+    const int ch = blockIdx.x;
+    if (ch >= sp.chunks) return;
+    const int kmin = (int) (sp.lo + ch * sp.len);
+    const int kmax = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+    const SegKv cache = a.kv.c[a.kv.at.n > 0 ? bk::seg_of(a.kv.at, r) : 0];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int hg = warp / NW_K;
+    const int kw = warp % NW_K;
+    const int d0 = lane * D;
+
+    constexpr bool Q_IN_LDS = (HD == 512 && GB >= 4);
+    __shared__ union {
+        float4 q4[Q_IN_LDS ? (NHG * GB * 4 * 32) : 1];
+        float o[NW_K * HD];
+    } sm;
+
+    float qx[Q_IN_LDS ? 1 : GB][D], qy[Q_IN_LDS ? 1 : GB][D];
+    if constexpr (Q_IN_LDS) {
+        for (int g = kw; g < GB; g += NW_K) {
+            const int head = h * G + hg * GB + g;
+            const float* qp = a.q + ((size_t) r * sh.n_head + head) * HD;
+            sm.q4[((hg * GB + g) * 4 + 0) * 32 + lane] = *reinterpret_cast<const float4*>(qp + d0);
+            sm.q4[((hg * GB + g) * 4 + 1) * 32 + lane] = *reinterpret_cast<const float4*>(qp + d0 + 4);
+            sm.q4[((hg * GB + g) * 4 + 2) * 32 + lane] = *reinterpret_cast<const float4*>(qp + H + d0);
+            sm.q4[((hg * GB + g) * 4 + 3) * 32 + lane] = *reinterpret_cast<const float4*>(qp + H + d0 + 4);
+        }
+        __syncthreads();
+    } else {
+#pragma unroll
+        for (int g = 0; g < GB; ++g) {
+            const int head = h * G + hg * GB + g;
+            const float* qp = a.q + ((size_t) r * sh.n_head + head) * HD;
+            if constexpr (D == 8) {
+                const float4 a0 = *reinterpret_cast<const float4*>(qp + d0);
+                const float4 a1 = *reinterpret_cast<const float4*>(qp + d0 + 4);
+                const float4 b0 = *reinterpret_cast<const float4*>(qp + H + d0);
+                const float4 b1 = *reinterpret_cast<const float4*>(qp + H + d0 + 4);
+                qx[g][0] = a0.x; qx[g][1] = a0.y; qx[g][2] = a0.z; qx[g][3] = a0.w;
+                qx[g][4] = a1.x; qx[g][5] = a1.y; qx[g][6] = a1.z; qx[g][7] = a1.w;
+                qy[g][0] = b0.x; qy[g][1] = b0.y; qy[g][2] = b0.z; qy[g][3] = b0.w;
+                qy[g][4] = b1.x; qy[g][5] = b1.y; qy[g][6] = b1.z; qy[g][7] = b1.w;
+            } else {
+                const float4 a0 = *reinterpret_cast<const float4*>(qp + d0);
+                const float4 b0 = *reinterpret_cast<const float4*>(qp + H + d0);
+                qx[g][0] = a0.x; qx[g][1] = a0.y; qx[g][2] = a0.z; qx[g][3] = a0.w;
+                qy[g][0] = b0.x; qy[g][1] = b0.y; qy[g][2] = b0.z; qy[g][3] = b0.w;
+            }
+        }
+    }
+
+    constexpr bool KN_IN_LDS = (Q_IN_LDS && ONE);
+    __shared__ float4 sm_kn4[KN_IN_LDS ? (4 * 32) : 1];
+    float knx[(ONE && !KN_IN_LDS) ? D : 1], kny[(ONE && !KN_IN_LDS) ? D : 1];
+    if constexpr (ONE) {
+        if constexpr (KN_IN_LDS) {
+            if (warp == 0) {
+                sm_kn4[0 * 32 + lane] = *reinterpret_cast<const float4*>(a.k_norm + d0);
+                sm_kn4[1 * 32 + lane] = *reinterpret_cast<const float4*>(a.k_norm + d0 + 4);
+                sm_kn4[2 * 32 + lane] = *reinterpret_cast<const float4*>(a.k_norm + H + d0);
+                sm_kn4[3 * 32 + lane] = *reinterpret_cast<const float4*>(a.k_norm + H + d0 + 4);
+            }
+            __syncthreads();
+        } else {
+            if constexpr (D == 8) {
+                const float4 a0 = *reinterpret_cast<const float4*>(a.k_norm + d0);
+                const float4 a1 = *reinterpret_cast<const float4*>(a.k_norm + d0 + 4);
+                const float4 b0 = *reinterpret_cast<const float4*>(a.k_norm + H + d0);
+                const float4 b1 = *reinterpret_cast<const float4*>(a.k_norm + H + d0 + 4);
+                knx[0] = a0.x; knx[1] = a0.y; knx[2] = a0.z; knx[3] = a0.w;
+                knx[4] = a1.x; knx[5] = a1.y; knx[6] = a1.z; knx[7] = a1.w;
+                kny[0] = b0.x; kny[1] = b0.y; kny[2] = b0.z; kny[3] = b0.w;
+                kny[4] = b1.x; kny[5] = b1.y; kny[6] = b1.z; kny[7] = b1.w;
+            } else {
+                const float4 a0 = *reinterpret_cast<const float4*>(a.k_norm + d0);
+                const float4 b0 = *reinterpret_cast<const float4*>(a.k_norm + H + d0);
+                knx[0] = a0.x; knx[1] = a0.y; knx[2] = a0.z; knx[3] = a0.w;
+                kny[0] = b0.x; kny[1] = b0.y; kny[2] = b0.z; kny[3] = b0.w;
+            }
+        }
+    }
+
+    float ox[GB][D], oy[GB][D];
+    float m[GB], l[GB];
+#pragma unroll
+    for (int g = 0; g < GB; ++g) {
+        m[g] = -INFINITY;
+        l[g] = 0.f;
+#pragma unroll
+        for (int c = 0; c < D; ++c) {
+            ox[g][c] = 0.f;
+            oy[g][c] = 0.f;
+        }
+    }
+
+    struct RawHalfRow {
+        using T = std::conditional_t<F8,
+            std::conditional_t<D == 8, uint2, uint32_t>,
+            std::conditional_t<D == 8, uint4, uint2>>;
+        T x, y;
+    };
+
+    auto fetch_raw = [&](const uint8_t* row) -> RawHalfRow {
+        RawHalfRow r;
+        r.x = *reinterpret_cast<const typename RawHalfRow::T*>(row + eb * d0);
+        r.y = *reinterpret_cast<const typename RawHalfRow::T*>(row + eb * (H + d0));
+        return r;
+    };
+
+    auto decode_raw = [&](const RawHalfRow& r, float (&x)[D], float (&y)[D]) {
+        if constexpr (F8) {
+            using v2f = float __attribute__((ext_vector_type(2)));
+            if constexpr (D == 8) {
+                const v2f fx0 = __builtin_amdgcn_cvt_pk_f32_fp8(r.x.x, false);
+                const v2f fx1 = __builtin_amdgcn_cvt_pk_f32_fp8(r.x.x, true);
+                const v2f fx2 = __builtin_amdgcn_cvt_pk_f32_fp8(r.x.y, false);
+                const v2f fx3 = __builtin_amdgcn_cvt_pk_f32_fp8(r.x.y, true);
+                const v2f fy0 = __builtin_amdgcn_cvt_pk_f32_fp8(r.y.x, false);
+                const v2f fy1 = __builtin_amdgcn_cvt_pk_f32_fp8(r.y.x, true);
+                const v2f fy2 = __builtin_amdgcn_cvt_pk_f32_fp8(r.y.y, false);
+                const v2f fy3 = __builtin_amdgcn_cvt_pk_f32_fp8(r.y.y, true);
+                x[0] = fx0[0]; x[1] = fx0[1]; x[2] = fx1[0]; x[3] = fx1[1];
+                x[4] = fx2[0]; x[5] = fx2[1]; x[6] = fx3[0]; x[7] = fx3[1];
+                y[0] = fy0[0]; y[1] = fy0[1]; y[2] = fy1[0]; y[3] = fy1[1];
+                y[4] = fy2[0]; y[5] = fy2[1]; y[6] = fy3[0]; y[7] = fy3[1];
+            } else {
+                const v2f fx0 = __builtin_amdgcn_cvt_pk_f32_fp8(r.x, false);
+                const v2f fx1 = __builtin_amdgcn_cvt_pk_f32_fp8(r.x, true);
+                const v2f fy0 = __builtin_amdgcn_cvt_pk_f32_fp8(r.y, false);
+                const v2f fy1 = __builtin_amdgcn_cvt_pk_f32_fp8(r.y, true);
+                x[0] = fx0[0]; x[1] = fx0[1]; x[2] = fx1[0]; x[3] = fx1[1];
+                y[0] = fy0[0]; y[1] = fy0[1]; y[2] = fy1[0]; y[3] = fy1[1];
+            }
+        } else {
+            if constexpr (D == 8) {
+                const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&r.x.x));
+                const float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&r.x.y));
+                const float2 fx2 = __half22float2(*reinterpret_cast<const __half2*>(&r.x.z));
+                const float2 fx3 = __half22float2(*reinterpret_cast<const __half2*>(&r.x.w));
+                const float2 fy0 = __half22float2(*reinterpret_cast<const __half2*>(&r.y.x));
+                const float2 fy1 = __half22float2(*reinterpret_cast<const __half2*>(&r.y.y));
+                const float2 fy2 = __half22float2(*reinterpret_cast<const __half2*>(&r.y.z));
+                const float2 fy3 = __half22float2(*reinterpret_cast<const __half2*>(&r.y.w));
+                x[0] = fx0.x; x[1] = fx0.y; x[2] = fx1.x; x[3] = fx1.y;
+                x[4] = fx2.x; x[5] = fx2.y; x[6] = fx3.x; x[7] = fx3.y;
+                y[0] = fy0.x; y[1] = fy0.y; y[2] = fy1.x; y[3] = fy1.y;
+                y[4] = fy2.x; y[5] = fy2.y; y[6] = fy3.x; y[7] = fy3.y;
+            } else {
+                const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&r.x.x));
+                const float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&r.x.y));
+                const float2 fy0 = __half22float2(*reinterpret_cast<const __half2*>(&r.y.x));
+                const float2 fy1 = __half22float2(*reinterpret_cast<const __half2*>(&r.y.y));
+                x[0] = fx0.x; x[1] = fx0.y; x[2] = fx1.x; x[3] = fx1.y;
+                y[0] = fy0.x; y[1] = fy0.y; y[2] = fy1.x; y[3] = fy1.y;
+            }
+        }
+    };
+
+    const bool do_rot = ONE && (d0 < sh.rot);
+    const int k_first = kmin + kw;
+    if (k_first <= kmax) {
+        int64_t slot = kv_slot(k_first, cache.cap);
+        RawHalfRow cur_k = fetch_raw(static_cast<const uint8_t*>(cache.k) +
+                                     kv_elem(cache.cs, slot, sh.n_kv, h, HD, eb) * eb);
+        RawHalfRow cur_v{};
+        if constexpr (!ONE) {
+            cur_v = fetch_raw(static_cast<const uint8_t*>(cache.v) +
+                              kv_elem(cache.vcs, slot, sh.n_kv, h, HD, eb) * eb);
+        }
+
+        for (int key = k_first; key <= kmax; key += NW_K) {
+            const int next_key = key + NW_K;
+            RawHalfRow nxt_k{}, nxt_v{};
+            if (next_key <= kmax) {
+                const int64_t nslot = kv_slot(next_key, cache.cap);
+                nxt_k = fetch_raw(static_cast<const uint8_t*>(cache.k) +
+                                  kv_elem(cache.cs, nslot, sh.n_kv, h, HD, eb) * eb);
+                if constexpr (!ONE) {
+                    nxt_v = fetch_raw(static_cast<const uint8_t*>(cache.v) +
+                                      kv_elem(cache.vcs, nslot, sh.n_kv, h, HD, eb) * eb);
+                }
+            }
+
+            float kx[D], ky[D], vx[D], vy[D];
+            if constexpr (ONE) {
+                decode_raw(cur_k, vx, vy);
+                float tkx[D], tky[D];
+                if constexpr (KN_IN_LDS) {
+                    const float4 ka0 = sm_kn4[0 * 32 + lane];
+                    const float4 ka1 = sm_kn4[1 * 32 + lane];
+                    const float4 kb0 = sm_kn4[2 * 32 + lane];
+                    const float4 kb1 = sm_kn4[3 * 32 + lane];
+                    tkx[0] = vx[0] * ka0.x; tkx[1] = vx[1] * ka0.y; tkx[2] = vx[2] * ka0.z; tkx[3] = vx[3] * ka0.w;
+                    tkx[4] = vx[4] * ka1.x; tkx[5] = vx[5] * ka1.y; tkx[6] = vx[6] * ka1.z; tkx[7] = vx[7] * ka1.w;
+                    tky[0] = vy[0] * kb0.x; tky[1] = vy[1] * kb0.y; tky[2] = vy[2] * kb0.z; tky[3] = vy[3] * kb0.w;
+                    tky[4] = vy[4] * kb1.x; tky[5] = vy[5] * kb1.y; tky[6] = vy[6] * kb1.z; tky[7] = vy[7] * kb1.w;
+                } else {
+#pragma unroll
+                    for (int c = 0; c < D; ++c) {
+                        tkx[c] = vx[c] * knx[c];
+                        tky[c] = vy[c] * kny[c];
+                    }
+                }
+                if (do_rot) {
+                    const float2* lo = reinterpret_cast<const float2*>(a.rope.lo) + (size_t) (key & 255) * H + d0;
+                    const float2* hi = reinterpret_cast<const float2*>(a.rope.hi) + (size_t) (key >> 8) * H + d0;
+#pragma unroll
+                    for (int c = 0; c < D; ++c) {
+                        const float tx = tkx[c], ty = tky[c];
+                        if (d0 + c < sh.rot) {
+                            const float2 p = hi[c], q = lo[c];
+                            const float co = p.x * q.x - p.y * q.y, si = p.y * q.x + p.x * q.y;
+                            kx[c] = tx * co - ty * si;
+                            ky[c] = ty * co + tx * si;
+                        } else {
+                            kx[c] = tx;
+                            ky[c] = ty;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < D; ++c) {
+                        kx[c] = tkx[c];
+                        ky[c] = tky[c];
+                    }
+                }
+            } else {
+                decode_raw(cur_k, kx, ky);
+            }
+
+            float dot[GB];
+            if constexpr (Q_IN_LDS) {
+#pragma nounroll
+                for (int g = 0; g < GB; ++g) {
+                    const float4 qa0 = sm.q4[((hg * GB + g) * 4 + 0) * 32 + lane];
+                    const float4 qa1 = sm.q4[((hg * GB + g) * 4 + 1) * 32 + lane];
+                    const float4 qb0 = sm.q4[((hg * GB + g) * 4 + 2) * 32 + lane];
+                    const float4 qb1 = sm.q4[((hg * GB + g) * 4 + 3) * 32 + lane];
+                    float acc = 0.f;
+                    acc = fmaf(qa0.x, kx[0], acc); acc = fmaf(qb0.x, ky[0], acc);
+                    acc = fmaf(qa0.y, kx[1], acc); acc = fmaf(qb0.y, ky[1], acc);
+                    acc = fmaf(qa0.z, kx[2], acc); acc = fmaf(qb0.z, ky[2], acc);
+                    acc = fmaf(qa0.w, kx[3], acc); acc = fmaf(qb0.w, ky[3], acc);
+                    acc = fmaf(qa1.x, kx[4], acc); acc = fmaf(qb1.x, ky[4], acc);
+                    acc = fmaf(qa1.y, kx[5], acc); acc = fmaf(qb1.y, ky[5], acc);
+                    acc = fmaf(qa1.z, kx[6], acc); acc = fmaf(qb1.z, ky[6], acc);
+                    acc = fmaf(qa1.w, kx[7], acc); acc = fmaf(qb1.w, ky[7], acc);
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+                    dot[g] = acc;
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < GB; ++g) {
+                    float acc = 0.f;
+#pragma unroll
+                    for (int c = 0; c < D; ++c) {
+                        acc = fmaf(qx[g][c], kx[c], acc);
+                        acc = fmaf(qy[g][c], ky[c], acc);
+                    }
+                    dot[g] = acc;
+                }
+#pragma unroll
+                for (int g = 0; g < GB; ++g) {
+                    float s = dot[g];
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+                    dot[g] = s;
+                }
+            }
+
+            if constexpr (!ONE) {
+                decode_raw(cur_v, vx, vy);
+            }
+
+#pragma unroll
+            for (int g = 0; g < GB; ++g) {
+                const float sc = dot[g] * kLog2e;
+                const float mn = fmaxf(m[g], sc);
+                const float corr = (m[g] == -INFINITY) ? 0.f : exp2f(m[g] - mn);
+                const float pv = exp2f(sc - mn);
+                l[g] = l[g] * corr + pv;
+                m[g] = mn;
+                if (corr != 1.f) {
+#pragma unroll
+                    for (int c = 0; c < D; ++c) {
+                        ox[g][c] = fmaf(vx[c], pv, ox[g][c] * corr);
+                        oy[g][c] = fmaf(vy[c], pv, oy[g][c] * corr);
+                    }
+                } else {
+#pragma unroll
+                    for (int c = 0; c < D; ++c) {
+                        ox[g][c] = fmaf(vx[c], pv, ox[g][c]);
+                        oy[g][c] = fmaf(vy[c], pv, oy[g][c]);
+                    }
+                }
+            }
+
+            cur_k = nxt_k;
+            if constexpr (!ONE) cur_v = nxt_v;
+        }
+    }
+
+    if constexpr (Q_IN_LDS) __syncthreads();  // ensure all warps finished reading sm.q4 before aliasing sm.o
+    __shared__ float sm_m[NHG][NW_K][GB];
+    __shared__ float sm_l[NHG][NW_K][GB];
+
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < GB; ++g) {
+            sm_m[hg][kw][g] = m[g];
+            sm_l[hg][kw][g] = l[g];
+        }
+    }
+
+    // Merge one head-group and one head at a time so LDS stays at NW_K * HD floats.
+#pragma unroll
+    for (int cur_hg = 0; cur_hg < NHG; ++cur_hg) {
+#pragma unroll
+        for (int g = 0; g < GB; ++g) {
+            if (hg == cur_hg) {
+                float* dst_o = sm.o + (size_t) kw * HD;
+                if constexpr (D == 8) {
+                    *reinterpret_cast<float4*>(dst_o + d0)         = make_float4(ox[g][0], ox[g][1], ox[g][2], ox[g][3]);
+                    *reinterpret_cast<float4*>(dst_o + d0 + 4)     = make_float4(ox[g][4], ox[g][5], ox[g][6], ox[g][7]);
+                    *reinterpret_cast<float4*>(dst_o + H + d0)     = make_float4(oy[g][0], oy[g][1], oy[g][2], oy[g][3]);
+                    *reinterpret_cast<float4*>(dst_o + H + d0 + 4) = make_float4(oy[g][4], oy[g][5], oy[g][6], oy[g][7]);
+                } else {
+                    *reinterpret_cast<float4*>(dst_o + d0)     = make_float4(ox[g][0], ox[g][1], ox[g][2], ox[g][3]);
+                    *reinterpret_cast<float4*>(dst_o + H + d0) = make_float4(oy[g][0], oy[g][1], oy[g][2], oy[g][3]);
+                }
+            }
+            __syncthreads();
+
+            if (hg == cur_hg && kw == 0) {
+                float M = -INFINITY;
+#pragma unroll
+                for (int w = 0; w < NW_K; ++w) M = fmaxf(M, sm_m[cur_hg][w][g]);
+                float wt[NW_K];
+                float L = 0.f;
+#pragma unroll
+                for (int w = 0; w < NW_K; ++w) {
+                    const float mw = sm_m[cur_hg][w][g];
+                    wt[w] = (mw == -INFINITY || M == -INFINITY) ? 0.f : exp2f(mw - M);
+                    L += sm_l[cur_hg][w][g] * wt[w];
+                }
+                float ax[D], ay[D];
+#pragma unroll
+                for (int c = 0; c < D; ++c) {
+                    ax[c] = 0.f;
+                    ay[c] = 0.f;
+                }
+#pragma nounroll
+                for (int w = 0; w < NW_K; ++w) {
+                    const float* src_o = sm.o + (size_t) w * HD;
+                    const float ww = wt[w];
+                    if constexpr (D == 8) {
+                        const float4 x0 = *reinterpret_cast<const float4*>(src_o + d0);
+                        const float4 x1 = *reinterpret_cast<const float4*>(src_o + d0 + 4);
+                        const float4 y0 = *reinterpret_cast<const float4*>(src_o + H + d0);
+                        const float4 y1 = *reinterpret_cast<const float4*>(src_o + H + d0 + 4);
+                        ax[0] = fmaf(x0.x, ww, ax[0]); ax[1] = fmaf(x0.y, ww, ax[1]);
+                        ax[2] = fmaf(x0.z, ww, ax[2]); ax[3] = fmaf(x0.w, ww, ax[3]);
+                        ax[4] = fmaf(x1.x, ww, ax[4]); ax[5] = fmaf(x1.y, ww, ax[5]);
+                        ax[6] = fmaf(x1.z, ww, ax[6]); ax[7] = fmaf(x1.w, ww, ax[7]);
+                        ay[0] = fmaf(y0.x, ww, ay[0]); ay[1] = fmaf(y0.y, ww, ay[1]);
+                        ay[2] = fmaf(y0.z, ww, ay[2]); ay[3] = fmaf(y0.w, ww, ay[3]);
+                        ay[4] = fmaf(y1.x, ww, ay[4]); ay[5] = fmaf(y1.y, ww, ay[5]);
+                        ay[6] = fmaf(y1.z, ww, ay[6]); ay[7] = fmaf(y1.w, ww, ay[7]);
+                    } else {
+                        const float4 x0 = *reinterpret_cast<const float4*>(src_o + d0);
+                        const float4 y0 = *reinterpret_cast<const float4*>(src_o + H + d0);
+                        ax[0] = fmaf(x0.x, ww, ax[0]); ax[1] = fmaf(x0.y, ww, ax[1]);
+                        ax[2] = fmaf(x0.z, ww, ax[2]); ax[3] = fmaf(x0.w, ww, ax[3]);
+                        ay[0] = fmaf(y0.x, ww, ay[0]); ay[1] = fmaf(y0.y, ww, ay[1]);
+                        ay[2] = fmaf(y0.z, ww, ay[2]); ay[3] = fmaf(y0.w, ww, ay[3]);
+                    }
+                }
+                const int head = h * G + cur_hg * GB + g;
+                float* out = a.out + (((size_t) r * sh.n_head + head) * kMaxChunks + ch) * (HD + 2);
+                if (lane == 0) {
+                    out[0] = M * 0.6931471805599453f;
+                    out[1] = L;
+                }
+#pragma unroll
+                for (int c = 0; c < D; ++c) {
+                    out[2 + d0 + c] = ax[c];
+                    out[2 + H + d0 + c] = ay[c];
+                }
+            }
+            if (cur_hg + 1 < NHG || g + 1 < GB) __syncthreads();
+        }
+    }
+#else
+    (void) a;
+    (void) rows;
+#endif
+}
+
+template <int HD, int GB, int NHG, int NW_K>
+void launch_decode_gfx12_cfg(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
+    const dim3 blk(NHG * NW_K * 32);
+    const bool f8 = a.kv_type == KvType::F8;
+    const bool one = a.sh.one;
+    if (f8 && one)       bk::launch_pdl(attn_decode_gfx12_kernel<HD, GB, NHG, NW_K, true, true>,   grid, blk, 0, st, a, rows);
+    else if (f8 && !one) bk::launch_pdl(attn_decode_gfx12_kernel<HD, GB, NHG, NW_K, true, false>,  grid, blk, 0, st, a, rows);
+    else if (!f8 && one) bk::launch_pdl(attn_decode_gfx12_kernel<HD, GB, NHG, NW_K, false, true>,  grid, blk, 0, st, a, rows);
+    else                 bk::launch_pdl(attn_decode_gfx12_kernel<HD, GB, NHG, NW_K, false, false>, grid, blk, 0, st, a, rows);
+}
+
+template <int HD>
+void launch_decode_gfx12(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
+    const int G = a.sh.n_head / a.sh.n_kv;
+    if (G == 1)       launch_decode_gfx12_cfg<HD, 1, 1, 4>(a, rows, grid, st);
+    else if (G == 2)  launch_decode_gfx12_cfg<HD, 2, 1, 4>(a, rows, grid, st);
+    else if (G == 4)  launch_decode_gfx12_cfg<HD, 4, 1, 4>(a, rows, grid, st);
+    else if (G == 8)  launch_decode_gfx12_cfg<HD, 8, 1, 4>(a, rows, grid, st);
+    else              launch_decode_gfx12_cfg<HD, 8, 2, 4>(a, rows, grid, st);
+}
 #endif
 
 template <int HD, int RG, int NS, bool DEC, int KK = kKeys>
@@ -1373,9 +1966,9 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) (rows * d.sh.n_kv));
 #if defined(__HIPCC__)
     if (is_gfx12_device()) {
-        if (d.sh.hd == 256) launch<256, 1, 4, true, 16>(a, rows, grid, st);
-        else if (keys > 8192) launch<512, 1, 8, true, 16>(a, rows, grid, st);
-        else launch<512, 1, 4, true, 16>(a, rows, grid, st);
+        (void) keys;
+        if (d.sh.hd == 256) launch_decode_gfx12<256>(a, rows, grid, st);
+        else launch<512, 1, 8, true, 16>(a, rows, grid, st);
     } else {
         if (d.sh.hd == 256) launch<256, 1, 2, true>(a, rows, grid, st);
         else launch<512, 1, 4, true>(a, rows, grid, st);
