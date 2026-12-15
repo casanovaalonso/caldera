@@ -2048,6 +2048,10 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                 }
             }
             const float* tail = reinterpret_cast<const float*>(blob + p.tail_off);
+            const int64_t o0 = n0 + ng_base;
+            const bool vec_ok = ((p.ld_dst & 3) == 0) && (o0 + 3 < out_cols) &&
+                (p.dst_f16 ? ((reinterpret_cast<uintptr_t>(p.dst_f16) & 7u) == 0u)
+                           : ((reinterpret_cast<uintptr_t>(p.dst) & 15u) == 0u));
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int lr_out = (i < 4) ? (m_base0 + i) : (m_base1 + (i - 4));
@@ -2057,13 +2061,29 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                     ? p.gs[(int64_t)((lr_out < 64) ? gtile0 : gtile1) * kTileTokens + (lr_out & 63)]
                     : p.gs[p.ids[row]];
                 const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
+                float v[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int64_t o = n0 + ng_base + j;
-                    if (o < out_cols) {
-                        const float v = eval_act(acc_g[i][j] * gscale, acc_u[i][j] * gscale, p.gelu, p.gate_softcap, p.up_softcap, p.swiglu_limit, tail);
-                        if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v);
-                        else p.dst[dst_row * p.ld_dst + o] = v;
+                    v[j] = (o0 + j < out_cols)
+                        ? eval_act(acc_g[i][j] * gscale, acc_u[i][j] * gscale, p.gelu, p.gate_softcap, p.up_softcap, p.swiglu_limit, tail)
+                        : 0.0f;
+                }
+                if (vec_ok) {
+                    if (p.dst_f16) {
+                        const uint32_t h01 = uint32_t(basalt::kernels::f16_from_f32(v[0])) | (uint32_t(basalt::kernels::f16_from_f32(v[1])) << 16);
+                        const uint32_t h23 = uint32_t(basalt::kernels::f16_from_f32(v[2])) | (uint32_t(basalt::kernels::f16_from_f32(v[3])) << 16);
+                        *reinterpret_cast<uint2*>(p.dst_f16 + dst_row * p.ld_dst + o0) = make_uint2(h01, h23);
+                    } else {
+                        *reinterpret_cast<float4*>(p.dst + dst_row * p.ld_dst + o0) = make_float4(v[0], v[1], v[2], v[3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int64_t o = o0 + j;
+                        if (o < out_cols) {
+                            if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v[j]);
+                            else p.dst[dst_row * p.ld_dst + o] = v[j];
+                        }
                     }
                 }
             }
@@ -2114,6 +2134,11 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                     __syncthreads();
                 }
             }
+            const int64_t o0 = n0 + n_base0;
+            const int64_t o1 = n0 + n_base1;
+            const bool vec_ok = ((p.ld_dst & 3) == 0) && (o0 + 3 < out_cols) && (o1 + 3 < out_cols) &&
+                (p.dst_f16 ? ((reinterpret_cast<uintptr_t>(p.dst_f16) & 7u) == 0u)
+                           : ((reinterpret_cast<uintptr_t>(p.dst) & 15u) == 0u));
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int lr_out = (i < 4) ? (m_base0 + i) : (m_base1 + (i - 4));
@@ -2123,13 +2148,29 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                     ? p.gs[(int64_t)((lr_out < 64) ? gtile0 : gtile1) * kTileTokens + (lr_out & 63)]
                     : p.gs[p.ids[row]];
                 const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
+                if (vec_ok) {
+                    if (p.dst_f16) {
+                        const uint32_t h01 = uint32_t(basalt::kernels::f16_from_f32(acc[i][0] * gscale)) | (uint32_t(basalt::kernels::f16_from_f32(acc[i][1] * gscale)) << 16);
+                        const uint32_t h23 = uint32_t(basalt::kernels::f16_from_f32(acc[i][2] * gscale)) | (uint32_t(basalt::kernels::f16_from_f32(acc[i][3] * gscale)) << 16);
+                        const uint32_t h45 = uint32_t(basalt::kernels::f16_from_f32(acc[i][4] * gscale)) | (uint32_t(basalt::kernels::f16_from_f32(acc[i][5] * gscale)) << 16);
+                        const uint32_t h67 = uint32_t(basalt::kernels::f16_from_f32(acc[i][6] * gscale)) | (uint32_t(basalt::kernels::f16_from_f32(acc[i][7] * gscale)) << 16);
+                        *reinterpret_cast<uint2*>(p.dst_f16 + dst_row * p.ld_dst + o0) = make_uint2(h01, h23);
+                        *reinterpret_cast<uint2*>(p.dst_f16 + dst_row * p.ld_dst + o1) = make_uint2(h45, h67);
+                    } else {
+                        *reinterpret_cast<float4*>(p.dst + dst_row * p.ld_dst + o0) = make_float4(
+                            acc[i][0] * gscale, acc[i][1] * gscale, acc[i][2] * gscale, acc[i][3] * gscale);
+                        *reinterpret_cast<float4*>(p.dst + dst_row * p.ld_dst + o1) = make_float4(
+                            acc[i][4] * gscale, acc[i][5] * gscale, acc[i][6] * gscale, acc[i][7] * gscale);
+                    }
+                } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int64_t o = n0 + (j < 4 ? (n_base0 + j) : (n_base1 + (j - 4)));
-                    if (o < out_cols) {
-                        const float v = acc[i][j] * gscale;
-                        if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v);
-                        else p.dst[dst_row * p.ld_dst + o] = v;
+                    for (int j = 0; j < 8; ++j) {
+                        const int64_t o = n0 + (j < 4 ? (n_base0 + j) : (n_base1 + (j - 4)));
+                        if (o < out_cols) {
+                            const float v = acc[i][j] * gscale;
+                            if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v);
+                            else p.dst[dst_row * p.ld_dst + o] = v;
+                        }
                     }
                 }
             }
@@ -2773,9 +2814,9 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_wide_kernel(Product p
 }
 
 
-// Native gfx12 BM=128, BN=128, BK=32 FP16 WMMA kernel (256 threads = 4x2 warps, 20 KiB LDS -> 2-3 WGs/CU).
-// Doubles weight reuse (128 tokens/WG via blk_off), halves weight loads & dequant, and hoists row pointers.
-template <bool Swiglu>
+// Native gfx12 BM=128, BN=128, BK=32 FP16 WMMA kernel (256 threads = 4x2 warps, 16 KiB XOR-swizzled LDS).
+// Doubles weight reuse (128 tokens/WG via blk_off), halves weight loads & dequant, hoists row pointers, and uses LDS-only barriers.
+template <bool Swiglu, bool Two>
 __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Product p) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const int32_t b0 = p.blk_off[0];
@@ -2799,15 +2840,16 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     const int64_t row_bytes = (p.w_cols / 64) * 36;
     const int64_t nhalf = p.w_cols / 32;
     const bool tiled_src = !(p.ids && !p.tile_off);
-    const int64_t eff_cols = p.two ? (2 * p.w_cols) : p.w_cols;
+    const int64_t eff_cols = Two ? (2 * p.w_cols) : p.w_cols;
     const size_t code_row_bytes  = (size_t)(eff_cols >> 1);
     const size_t scale_row_bytes = (size_t)(eff_cols >> 4);
     const auto* base_a = static_cast<const uint8_t*>(p.a4);
     const uint8_t* base_as = tiled_src ? nullptr : (base_a + tok_scale_off(p.tokens, eff_cols));
     const int32_t gtile0 = tiled_src ? (p.tile_off[e] + blk_in_e * 2) : 0;
 
-    alignas(16) __shared__ _Float16 sa[128][40];
-    alignas(16) __shared__ _Float16 sw[128][40];
+    // 16 KiB total LDS with 16-byte XOR swizzle ((row >> 1) & 3): 0 bank conflicts on ds_load_b128.
+    alignas(16) __shared__ _Float16 sa[128][32];
+    alignas(16) __shared__ _Float16 sw[128][32];
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -2815,17 +2857,23 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     const int wm = warp >> 1;    // 0..3 -> 32 rows each
     const int wn = warp & 1;     // 0..1 -> 64 weight cols each (32 gate + 32 up if Swiglu)
     const int l_row = lane & 15;
-    const int l_hk  = (lane >> 4) * 8;
+    const int l_half = lane >> 4;
+    const int r_swz = (l_row >> 1) & 3;
+    const int k_off0 = ((0 + l_half) ^ r_swz) * 8;
+    const int k_off1 = ((2 + l_half) ^ r_swz) * 8;
 
     // Precompute per-thread activation and weight pointers for BK=32 (1 sub-block of 16 per thread).
     const int lr = tid >> 1;     // 0..127
     const int sl = tid & 1;      // 0..1 sub-block within K=32
+    const int st_swz = (lr >> 1) & 3;
+    const int st_off0 = ((sl * 2 + 0) ^ st_swz) * 8;
+    const int st_off1 = ((sl * 2 + 1) ^ st_swz) * 8;
     const bool a_valid = (lr < blk_rows);
     const uint8_t* a_c_ptr = nullptr;
     const uint8_t* a_s_ptr = nullptr;
     if (a_valid) {
-        const size_t sl_c = (size_t)(p.two ? (2 * sl) : sl) * 8;
-        const size_t sl_s = (size_t)(p.two ? (2 * sl) : sl);
+        const size_t sl_c = (size_t)(Two ? (2 * sl) : sl) * 8;
+        const size_t sl_s = (size_t)(Two ? (2 * sl) : sl);
         if (tiled_src) {
             const int32_t gt = gtile0 + (lr >> 6);
             const int lrt = lr & 63;
@@ -2847,8 +2895,8 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         w_row_ptr = wb0 + gr * row_bytes;
     }
 
-    const size_t a_c_step = p.two ? 32u : 16u;
-    const size_t a_s_step = p.two ? 4u  : 2u;
+    constexpr size_t a_c_step = Two ? 32u : 16u;
+    constexpr size_t a_s_step = Two ? 4u  : 2u;
 
     uint2 ap0{}, ap1{}; uint8_t as0 = 0, as1 = 0;
     uint32_t ww0 = 0, ww1 = 0; uint8_t ws0 = 0;
@@ -2859,7 +2907,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
             const uint8_t* sp = a_s_ptr + (size_t) hb * a_s_step;
             ap0 = *reinterpret_cast<const uint2*>(cp);
             as0 = sp[0];
-            if (p.two) {
+            if constexpr (Two) {
                 ap1 = *reinterpret_cast<const uint2*>(cp + 8);
                 as1 = sp[1];
             }
@@ -2876,24 +2924,26 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     };
 
     auto store_tiles = [&]() {
-        _Float16* da = &sa[lr][sl * 16];
+        _Float16* da0 = &sa[lr][st_off0];
+        _Float16* da1 = &sa[lr][st_off1];
         if (a_valid) {
             v8f16 q0, q1;
             dequant_e2m1_16(ap0, as0, q0, q1);
-            if (p.two) {
+            if constexpr (Two) {
                 v8f16 r0, r1;
                 dequant_e2m1_16(ap1, as1, r0, r1);
                 q0 = q0 + r0;
                 q1 = q1 + r1;
             }
-            *reinterpret_cast<v8f16*>(da)     = q0;
-            *reinterpret_cast<v8f16*>(da + 8) = q1;
+            *reinterpret_cast<v8f16*>(da0) = q0;
+            *reinterpret_cast<v8f16*>(da1) = q1;
         } else {
             const v8f16 z = {0,0,0,0,0,0,0,0};
-            *reinterpret_cast<v8f16*>(da)     = z;
-            *reinterpret_cast<v8f16*>(da + 8) = z;
+            *reinterpret_cast<v8f16*>(da0) = z;
+            *reinterpret_cast<v8f16*>(da1) = z;
         }
-        _Float16* dw = &sw[lr][sl * 16];
+        _Float16* dw0 = &sw[lr][st_off0];
+        _Float16* dw1 = &sw[lr][st_off1];
         if (w_valid) {
             const _Float16 sc = ue4m3_to_f16(ws0);
             const v8f16 vsc = {sc, sc, sc, sc, sc, sc, sc, sc};
@@ -2912,19 +2962,26 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
             v8f16 q0, q1;
             __builtin_memcpy(&q0, u0, 16);
             __builtin_memcpy(&q1, u1, 16);
-            *reinterpret_cast<v8f16*>(dw)     = q0 * vsc;
-            *reinterpret_cast<v8f16*>(dw + 8) = q1 * vsc;
+            *reinterpret_cast<v8f16*>(dw0) = q0 * vsc;
+            *reinterpret_cast<v8f16*>(dw1) = q1 * vsc;
         } else {
             const v8f16 z = {0,0,0,0,0,0,0,0};
-            *reinterpret_cast<v8f16*>(dw)     = z;
-            *reinterpret_cast<v8f16*>(dw + 8) = z;
+            *reinterpret_cast<v8f16*>(dw0) = z;
+            *reinterpret_cast<v8f16*>(dw1) = z;
         }
+    };
+
+    auto lds_sync = []() {
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+        __builtin_amdgcn_s_barrier_signal(-1);
+        __builtin_amdgcn_s_barrier_wait(-1);
+        asm volatile("" ::: "memory");
     };
 
     if (nhalf > 0) {
         prefetch(0);
         store_tiles();
-        __syncthreads();
+        lds_sync();
     }
 
     if constexpr (Swiglu) {
@@ -2933,13 +2990,14 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         for (int64_t hb = 0; hb < nhalf; ++hb) {
             if (hb + 1 < nhalf) prefetch(hb + 1);
 #pragma unroll
-            for (int ks = 0; ks < 32; ks += 16) {
-                const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][ks + l_hk]);
-                const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][ks + l_hk]);
-                const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][ks + l_hk]);
-                const v8f16 bg1 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 16 + l_row][ks + l_hk]);
-                const v8f16 bu0 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 0  + l_row][ks + l_hk]);
-                const v8f16 bu1 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 16 + l_row][ks + l_hk]);
+            for (int ks_i = 0; ks_i < 2; ++ks_i) {
+                const int k_off = (ks_i == 0) ? k_off0 : k_off1;
+                const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
+                const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
+                const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][k_off]);
+                const v8f16 bg1 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 16 + l_row][k_off]);
+                const v8f16 bu0 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 0  + l_row][k_off]);
+                const v8f16 bu1 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 16 + l_row][k_off]);
                 acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg0, acc_g[0][0]);
                 acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg1, acc_g[0][1]);
                 acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
@@ -2950,9 +3008,9 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu1, acc_u[1][1]);
             }
             if (hb + 1 < nhalf) {
-                __syncthreads();
+                lds_sync();
                 store_tiles();
-                __syncthreads();
+                lds_sync();
             }
         }
         const float* tail = p.tail_off ? reinterpret_cast<const float*>(blob + p.tail_off) : nullptr;
@@ -2992,20 +3050,21 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         for (int64_t hb = 0; hb < nhalf; ++hb) {
             if (hb + 1 < nhalf) prefetch(hb + 1);
 #pragma unroll
-            for (int ks = 0; ks < 32; ks += 16) {
-                const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][ks + l_hk]);
-                const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][ks + l_hk]);
+            for (int ks_i = 0; ks_i < 2; ++ks_i) {
+                const int k_off = (ks_i == 0) ? k_off0 : k_off1;
+                const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
+                const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
-                    const v8f16 b = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + nj * 16 + l_row][ks + l_hk]);
+                    const v8f16 b = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + nj * 16 + l_row][k_off]);
                     acc[0][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, acc[0][nj]);
                     acc[1][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, acc[1][nj]);
                 }
             }
             if (hb + 1 < nhalf) {
-                __syncthreads();
+                lds_sync();
                 store_tiles();
-                __syncthreads();
+                lds_sync();
             }
         }
         const int d_col = lane & 15;
@@ -3049,10 +3108,12 @@ void run(const Product& p, void* stream) {
                     const unsigned max_blks = (unsigned) p.blocks;
                     if (p.swiglu) {
                         dim3 grid((unsigned)((out_cols + 63) / 64), max_blks);
-                        moe_fp4_run_wmma_128_gfx12_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+                        if (p.two) moe_fp4_run_wmma_128_gfx12_kernel<true, true><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+                        else moe_fp4_run_wmma_128_gfx12_kernel<true, false><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
                     } else {
                         dim3 grid((unsigned)((out_cols + 127) / 128), max_blks);
-                        moe_fp4_run_wmma_128_gfx12_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+                        if (p.two) moe_fp4_run_wmma_128_gfx12_kernel<false, true><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+                        else moe_fp4_run_wmma_128_gfx12_kernel<false, false><<<grid, 256, 0, (cudaStream_t) stream>>>(p);
                     }
                 } else if (p.swiglu) {
                     dim3 grid((unsigned)((out_cols + 63) / 64), max_tiles);

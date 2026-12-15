@@ -75,7 +75,11 @@ struct Cfg {
     static constexpr bool kAliasSx = (KK > 16 && NS > 1) || (HD == 512 && NS >= 8);
     static constexpr bool kTightAlias = (HD == 512 && KK > 16 && NS > 1);
     static constexpr int kLd = kTightAlias ? HD : HD + 8;       // a tile row in halves (16B aligned)
+#if defined(BASALT_HIP_GFX103)
+    static constexpr int kVLd = kTightAlias ? KK : KK + 8;      // 16B aligned for ds_read_b128
+#else
     static constexpr int kVLd = kTightAlias ? KK : (HD == 512 && KK == 16 ? 20 : KK + 8);
+#endif
     static constexpr int kSLd = kTightAlias ? KK : KK + 4;      // a row of exchanged scores in floats
     // DIRECT: two stages of fp16 key and value tiles; else two stages of raw rows and one of converted tiles (and, `lo`,
     // the derived keys' second fp16 term)
@@ -522,10 +526,21 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
     float* sx_own = Sx + (size_t) (rg * C::DS + ds) * 16 * C::kSLd;
     const float* sx_grp = Sx + (size_t) rg * C::DS * 16 * C::kSLd;
 
-    for (int tile = t0; tile <= t1; ++tile) {
-        if (tile > t0) __syncthreads();
-        load_tile(tile);
+    auto lds_sync = []() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+        __builtin_amdgcn_s_barrier_signal(-1);
+        __builtin_amdgcn_s_barrier_wait(-1);
+        asm volatile("" ::: "memory");
+#else
         __syncthreads();
+#endif
+    };
+
+    for (int tile = t0; tile <= t1; ++tile) {
+        if (tile > t0) lds_sync();
+        load_tile(tile);
+        lds_sync();
 
         // S^T = K * Q^T: lane & 15 = query row l_row, sb = 0..kSub-1, i = 0..7 = 8 keys per sub-tile
         v8f32 s[C::kSub];
@@ -635,7 +650,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
         }
 
         if constexpr (C::DS > 1) {
-            if constexpr (C::kAliasSx) __syncthreads();
+            if constexpr (C::kAliasSx) lds_sync();
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
             for (int sb = 0; sb < C::kSub; ++sb) {
@@ -653,7 +668,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                 }
             }
 #endif
-            __syncthreads();
+            lds_sync();
         }
 
         float mx = -INFINITY;

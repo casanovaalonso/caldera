@@ -282,7 +282,7 @@ Same RDNA 2 ISA as Radeon RX 6700 XT, RX 6800, RX 6800 XT, and RX 6900 XT. Uses 
 | Model | pp4096 (tok/s) | pp16384 (tok/s) | tg conv (tok/s) | tg struct (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
 | Gemma-4-12B-it-F8 | 944 | - | 41.8 | 53.2 |
-| Gemma-4-26B-A4B-it-NVFP4-F8 | 1,703 | 1,298 | - | 84.1 |
+| Gemma-4-26B-A4B-it-NVFP4-F8 | 2,029-2,146 | 1,298 | - | 84.1 |
 | Inkling-2-Mini-NVFP4-MX8 | - | - | 43.4 | - |
 
 ### Comparison vs llama.cpp (ROCm/HIP)
@@ -290,6 +290,8 @@ Same RDNA 2 ISA as Radeon RX 6700 XT, RX 6800, RX 6800 XT, and RX 6900 XT. Uses 
 Measured against `llama.cpp` (`2b4e7f6`, `-DGGML_HIP=ON`, `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -p 4096,16384 -n 128`, with `-ot ".ffn_.*_exps.=CPU"` where `-ngl 99` OOMs) on identical hardware using matching GGUF quantizations (`Gemma-4-12B-it Q8_0` vs `F8`, `Gemma-4-26B-A4B Q4_K_M` vs `NVFP4-F8`, `Qwen4-35B-A3B IQ3_XXS` vs `STQ-3.0bpw-16GB`, `Qwen4-35B-A3B Q4_K_M` vs `NVFP4`).
 
 #### RDNA 4 (`gfx1201` / `gfx1200`)
+
+RDNA 4 (`gfx1201` / `gfx1200`) prefill kernels (`fp8_gemm`, `moe_fp4`, `attn_mma`) include a +1.2% to +1.7% prefill optimization pass over the baseline numbers below.
 
 | GPU | Model | llama.cpp (pp4096 / pp16384 / tg) | Caldera (pp4096 / pp16384 / tg conv-struct) | Speedup (pp4096 / pp16384 / tg) |
 | --- | --- | --- | --- | --- |
@@ -325,7 +327,7 @@ Measured against `llama.cpp` (`2b4e7f6`, `-DGGML_HIP=ON`, `-ngl 99 -fa 1 -ctk q8
 | --- | --- | --- | --- | --- |
 | Ryzen AI 9 HX 370 / Radeon 890M | Gemma-4-12B | 243 / 200 / 7.05 | 369 / 313 / 12.2-11.3 | 1.52x / 1.56x / 1.73x |
 | Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-12B | 1,141 / 976 / 27.9 | 944 / - / 41.8-53.2 | 0.83x / - / 1.50x-1.91x (`v_dot2_f32_f16` + LDS FlashAttention + coalesced FP8 decode) |
-| Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-26B-A4B | 2,005 / 1,756 / 80.4 | 1,703 / 1,298 / 84.1 (struct) | 0.85x / 0.74x / 1.05x (`v_dot2_f32_f16` + NVFP4 MoE + coalesced FP8 decode) |
+| Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-26B-A4B | 2,005 / 1,756 / 80.4 | 2,029-2,146 / 1,298 / 84.1 (struct) | 1.01x-1.07x / 0.74x / 1.05x (`v_dot2_f32_f16` + NVFP4 MoE + coalesced FP8 decode) |
 
 ## Credits
 
