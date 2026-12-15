@@ -331,6 +331,19 @@ RDNA 3 (`gfx1100` / `gfx1101` / `gfx1102`) FP8 prefill kernels (`fp8_gemm`) incl
 | Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-12B | 1,141 / 976 / 27.9 | 944 / - / 41.8-53.2 | 0.83x / - / 1.50x-1.91x (`v_dot2_f32_f16` + LDS FlashAttention + coalesced FP8 decode) |
 | Radeon PRO V620 32 GB (RDNA 2) | Gemma-4-26B-A4B | 2,005 / 1,756 / 80.4 | 2,029-2,146 / 1,298 / 84.1 (struct) | 1.01x-1.07x / 0.74x / 1.05x (`v_dot2_f32_f16` + NVFP4 MoE + coalesced FP8 decode) |
 
+### Comparison vs Strata (ROCm/HIP, Qwen4-35B-A3B on 32 GB Radeon AI PRO R9700)
+
+Measured live on a 32 GB Radeon AI PRO R9700 (`gfx1201`):
+
+| Engine / Config | VRAM | pp4096 (tok/s) | pp16384 (tok/s) | tg (tok/s) |
+| --- | ---: | ---: | ---: | --- |
+| Caldera (`NVFP4.basalt`) | 19.6 GiB | 6,227 | 6,746 | 107.9 (conv) / 309.9 (struct) (speculative ON); 40.7 (conv) / 88.6 (struct) (`--spec 0`) |
+| Caldera (`STQ-3.000bpw-16GB.basalt`) | 14.1 GiB | 4,526 | 6,213 | 112.2 (conv) / 314.4 (struct) (speculative ON); 88.1 (conv) / 39.8 (struct) (`--spec 0`) |
+| Strata `0.1.79` (HIP `rx9070`, `UD-Q4_K_XL` `q4_lite` + `--ple-gguf`, 100% VRAM expert cache, `experts_streamed=0`) | ~28.6 GiB | 5,722 - 6,230 | 6,030 | 185.1 - 185.2 (`struct`, `--spec 2`) |
+| `llama.cpp` (ROCm/HIP, `IQ3_XXS.gguf`) | 26.0 GiB | 2,614 | 2,456 | 30.2 |
+
+Caldera leads on prefill (`6,227 / 6,746` vs `5,722 - 6,230 / 6,030` tok/s), beats Strata by `1.67x - 1.70x` on speculative structured decode (`310 - 314` vs `185` tok/s), and uses `9 GiB` less VRAM (`19.6 GiB` vs `28.6 GiB`, or `14.1 GiB` for STQ 3-bit).
+
 ## Credits
 
 Caldera builds directly on the work of the open-source local inference community:
