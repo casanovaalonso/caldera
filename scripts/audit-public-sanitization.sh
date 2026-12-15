@@ -154,7 +154,17 @@ scan_git_history() {
   trap 'rm -f "${tmp_log}"' RETURN
 
   # Scan commit metadata (author, email, subject, body) and all diffs across every ref.
-  git -C "${repo}" log --all --format='COMMIT %H %an <%ae> %s%n%b' -p > "${tmp_log}" 2>/dev/null || true
+  git -C "${repo}" log --all --format='COMMIT %H %an <%ae> %cn <%ce> %s%n%b' -p > "${tmp_log}" 2>/dev/null || true
+
+  # Reject machine-FQDN commit emails (user@host.domain.tld) other than GitHub noreply.
+  local bad_emails
+  bad_emails="$(git -C "${repo}" log --all --format='%H %ae%n%H %ce' 2>/dev/null | grep -Ev 'users\.noreply\.github\.com$' | grep -E '@[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.[a-zA-Z]{2,}$' || true)"
+  if [[ -n "${bad_emails}" ]]; then
+    while IFS= read -r line; do
+      printf 'FAIL [git-log:machine-fqdn-email] %s\n' "${line}" >&2
+      HITS=$((HITS + 1))
+    done <<< "${bad_emails}"
+  fi
 
   local i name regex out
   for ((i = 0; i < ${#RULE_NAMES[@]}; i++)); do
