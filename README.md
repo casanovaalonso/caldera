@@ -344,6 +344,28 @@ Measured live on a 32 GB Radeon AI PRO R9700 (`gfx1201`):
 
 Caldera leads on prefill (`6,227 / 6,746` vs `5,722 - 6,230 / 6,030` tok/s), beats Strata by `1.67x - 1.70x` on speculative structured decode (`310 - 314` vs `185` tok/s), and uses `9 GiB` less VRAM (`19.6 GiB` vs `28.6 GiB`, or `14.1 GiB` for STQ 3-bit).
 
+### Quantization Quality vs Speed (Qwen4-35B-A3B, WikiText-2)
+
+Evaluated on `wiki.test.raw` (20 chunks x 512 tokens = 10,240 tokens, 5,120 scored) on a 32 GB Radeon AI PRO R9700:
+
+| Engine / Quant | PPL | KLD vs `Q4_K_M` | Top-1 | Footprint / Placement |
+| --- | ---: | ---: | ---: | --- |
+| `llama.cpp Q4_K_M` (reference) | `7.3780` | `0.0000` | `100.0%` | Spills to CPU (`91.4 s/pass`) |
+| **Caldera `NVFP4`** | **`7.4048`** (`+0.45%`) | **`0.0922`** (half of `IQ3_XXS`) | **`87.78%`** | Fits 100% in VRAM (`19.6 GiB`) |
+| **Caldera `STQ-3.0bpw` (16 GB)** | `7.6582` | **`0.1442`** (`-21%` vs `IQ3_XXS`) | **`85.00%`** | Fits in 16 GB (`14.1 GiB`) |
+| `llama.cpp IQ3_XXS` | `7.6187` | `0.1821` | `83.31%` | `26.0 GiB` VRAM |
+
+### Concurrent Serving Throughput (N = 1, 2, 4, 8 on 32 GB Radeon AI PRO R9700)
+
+Aggregate output tok/s (`~600`-token prompt, `128` output tokens, `basalt serve` with HTTP/1.1 chunked SSE vs `llama-server` ROCm/HIP `-ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -np 8`):
+
+| Model (`Caldera` vs `llama-server`) | N=1 | N=2 | N=4 | N=8 | Peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **`Gemma-4-12B`** (`F8` vs `Q8_0`) | **`66.5`** vs `33.0` (`2.02x`) | **`99.7`** vs `58.8` (`1.70x`) | **`132.8`** vs `58.0` (`2.29x`) | **`155.7`** vs `147.2` (`1.06x`) | `13.1-14.1` vs `13.8-13.9 GiB` |
+| **`Gemma-4-26B-A4B`** (`NVFP4-F8` vs `Q4_K_M`) | **`94.9`** vs `78.4` (`1.21x`) | **`146.2`** vs `118.6` (`1.23x`) | **`135.9`** vs `110.4` (`1.23x`) | `160.4` vs **`209.2`** (`0.77x`) | **`15.9-16.6`** vs `17.5-17.6 GiB` |
+
+`basalt serve` leads across all concurrencies on dense 12B and at `N=1..4` on 26B-A4B with `1.1-1.5 GiB` less VRAM, while `llama-server` scales ahead at `N=8` on MoE.
+
 ## Credits
 
 Caldera builds directly on the work of the open-source local inference community:
