@@ -37,7 +37,7 @@ __device__ __forceinline__ void pk_tmax(unsigned long long* t, int slot) { atomi
 
 __device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int* p) {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    return __hip_atomic_load(const_cast<unsigned int*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 #else
     unsigned int v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
@@ -46,14 +46,14 @@ __device__ __forceinline__ unsigned int ld_acquire_gpu(const unsigned int* p) {
 }
 __device__ __forceinline__ void st_release_gpu(unsigned int* p, unsigned int v) {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 #else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #endif
 }
 __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned int v) {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    __atomic_fetch_add(p, v, __ATOMIC_RELEASE);
+    __hip_atomic_fetch_add(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 #else
     asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #endif
@@ -61,7 +61,7 @@ __device__ __forceinline__ void red_release_add_gpu(unsigned int* p, unsigned in
 
 __device__ __forceinline__ unsigned int pk_arrive(unsigned int* p) {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return __atomic_fetch_add(p, 1u, __ATOMIC_ACQ_REL);
+    return __hip_atomic_fetch_add(p, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
 #else
     unsigned int v;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(v) : "l"(p) : "memory");

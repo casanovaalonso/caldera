@@ -1287,7 +1287,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
         unsigned int v, spins = 0;
         while (true) {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-            v = __atomic_load_n(bar, __ATOMIC_ACQUIRE);
+            v = __hip_atomic_load(bar, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 #else
             asm volatile("ld.acquire.gpu.u32 %0, [%1];" : "=r"(v) : "l"(bar) : "memory");
 #endif

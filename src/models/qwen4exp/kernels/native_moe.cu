@@ -132,7 +132,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
 }
 __device__ __forceinline__ unsigned ld_acquire_gpu(const unsigned* p) {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+    return __hip_atomic_load(const_cast<unsigned*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 #else
     unsigned v;
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
@@ -141,7 +141,7 @@ __device__ __forceinline__ unsigned ld_acquire_gpu(const unsigned* p) {
 }
 __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    __atomic_store_n(p, v, __ATOMIC_RELEASE);
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 #else
     asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 #endif
