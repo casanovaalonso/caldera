@@ -1,0 +1,44 @@
+name: GPU Support Request / Report
+description: Request support for an AMD GPU target or report hardware-specific behavior
+labels: ["gpu-support"]
+body:
+  - type: input
+    id: gpu_target
+    attributes:
+      label: GPU model and target (`gfx*`)
+      placeholder: "e.g. AMD Radeon RX 7600 (gfx1102)"
+    validations:
+      required: true
+  - type: input
+    id: os_rocm
+    attributes:
+      label: OS and ROCm / AMD HIP SDK version
+      placeholder: "e.g. Ubuntu 24.04, ROCm 7.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request type
+      options:
+        - New GPU target request
+        - Performance or kernel regression on a supported GPU
+        - Multi-GPU or APU unified memory report
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`bin/caldera doctor` and `rocminfo` / `hipInfo` output"
+      description: Paste `bin/caldera doctor` output and relevant device properties.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details or `caldera-bench` output
+      description: Include benchmark results, VRAM capacity, or build errors if applicable.
+      render: text
+    validations:
+      required: false

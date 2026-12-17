@@ -15,7 +15,7 @@ jobs:
     if: >-
       github.event.issue.pull_request
       && (startsWith(github.event.comment.body, '/review') || startsWith(github.event.comment.body, '/ask'))
-      && github.event.comment.user.login == 'jesdga95'
+      && github.event.comment.user.login == github.repository_owner
       && github.event.comment.author_association == 'OWNER'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -147,8 +147,9 @@ jobs:
               gh pr edit "${PR}" --repo "${GITHUB_REPOSITORY}" --remove-label "$l" || true
             fi
           done
-          if [ "$(jq -r .request_review "$plan")" = true ] && [ "${AUTHOR}" != jesdga95 ]; then
-            gh pr edit "${PR}" --repo "${GITHUB_REPOSITORY}" --add-reviewer jesdga95 || true
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          if [ "$(jq -r .request_review "$plan")" = true ] && [ "${AUTHOR}" != "${OWNER}" ]; then
+            gh pr edit "${PR}" --repo "${GITHUB_REPOSITORY}" --add-reviewer "${OWNER}" || true
           fi
           old="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
             --jq ".[] | select((.user.login == \"${BOT_LOGIN}\" or .user.login == \"github-actions[bot]\") and (.body | startswith(\"${marker}\"))) | .id" | head -n1)"

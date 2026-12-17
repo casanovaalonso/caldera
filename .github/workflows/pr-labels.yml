@@ -28,12 +28,14 @@ jobs:
 
           repo = os.environ["REPO"]
 
-          spark_re = re.compile(r"\b(dgx[\s-]?spark|gb10|sm_121)\b|^spark[-/]", re.I)
-          # Bare "peer" and "peers" count: the word is enough to say the work spans cards. The longer forms the old
-          # pattern listed (peer card, peer tier, peer gpu) already match through it.
+          rdna4_re = re.compile(r"\b(rdna[\s-]?4|gfx120[01]|9070|9060|r9700)\b", re.I)
+          rdna35_re = re.compile(r"\b(rdna[\s-]?3\.?5|gfx115[01]|strix[\s-]?halo|8060s|890m)\b", re.I)
+          rdna3_re = re.compile(r"\b(rdna[\s-]?3|gfx110[012]|7900|7800|7700|7600)\b", re.I)
+          rdna2_re = re.compile(r"\b(rdna[\s-]?2|gfx103[012]|v620|6900|6800|6700|6600)\b", re.I)
+          # Bare "peer" and "peers" count: the word is enough to say the work spans cards.
           multi_re = re.compile(
               r"\b(multi[\s-]?gpu|multi[\s-]?card|peers?|"
-              r"second card|layer[\s-]?split|prompt[\s-]?split|tensor[\s-]?parallel|sm_89|sm_86|sm_80)\b",
+              r"second card|layer[\s-]?split|prompt[\s-]?split|tensor[\s-]?parallel)\b",
               re.I,
           )
 
@@ -77,13 +79,17 @@ jobs:
               # 2. hardware-specific labels (skip community benchmark rows)
               if title.lower().startswith("community:"):
                   return
-              # Title and branch are matched apart, so the branch prefix (^spark-) anchors on the branch.
               def names(rx):
                   return rx.search(title) or rx.search(head)
-              if names(spark_re) and "dgx-spark" not in labels and add_label(num, "dgx-spark"):
-                  print(f"#{num}: +dgx-spark")
-              if names(multi_re) and "multi-card" not in labels and add_label(num, "multi-card"):
-                  print(f"#{num}: +multi-card")
+              for rx, label in (
+                  (rdna4_re, "rdna4"),
+                  (rdna35_re, "rdna3.5"),
+                  (rdna3_re, "rdna3"),
+                  (rdna2_re, "rdna2"),
+                  (multi_re, "multi-card"),
+              ):
+                  if names(rx) and label not in labels and add_label(num, label):
+                      print(f"#{num}: +{label}")
 
           # Every open PR, without polling: a PR whose mergeable GitHub has not computed yet (reading it starts the
           # computation) is labelled by the next sweep.

@@ -1,77 +1,77 @@
-# Contributing to Basalt
+# Contributing to Caldera
 
-Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.
+Caldera is a local LLM inference engine for AMD Radeon RDNA 2, RDNA 3, RDNA 3.5, and RDNA 4 GPUs on Linux (ROCm) and Windows (HIP SDK). Every rule below keeps its models fast and correct across those targets.
 
 ## Scope
 
-- **CUDA on Blackwell only: sm_120, and sm_121 on the integrated Blackwell of an Arm64 machine.** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, no CPU-only main path (a CPU fallback is fine where the GPU path is the default, like the experts held in RAM or `--vision cpu`). The main card is this build's Blackwell, sm_120 or sm_121 on Arm64, and split and tensor need every card the same; an older NVIDIA card (Ada, Ampere, Hopper and earlier) is accepted only in a role that computes no model layers, which is the peer card holding experts or the `--vision` sidecar encoder. Each of those roles is a build option off by default that adds its own cubins and leaves the Blackwell path unchanged (`-DPEER_ADA=ON` is the shipped example). No compatibility layers or `#if` branches for anything else, and pull requests adding a non-CUDA backend will be closed.
-- **Linux and Windows, x64 and Arm64, are all supported.** CI compiles and CPU-tests every one on each pull request. Windows-only issues get a `windows` label, Arm64 ones (the NEON kernels, an integrated GPU's memory) are tested on the machine: a DGX Spark (GB10) or an RTX Spark laptop (N1X).
-- **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; a missing seam is added there with a Linux and a Windows body. See [platforms](docs/platforms.md).
-- **Engine log lines carry their level.** A line to stderr goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn` or `error`), which writes `basalt <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else. Lines are terse facts (what was decided, its value, at most the flag to change it), and the text of lines the server parses does not change.
-- **No run scripts are shipped.** Running, serving, benchmarking and converting go through Basalt's own executables, never a shell, `.bat` or PowerShell wrapper. Repository checks under `tools/` may be scripts.
-- **One fast path.** No per-user tuning flags or alternative kernels selected at run time. A change that wins replaces the old path; a change that doesn't win isn't merged. A/B and diagnostic flags are off by default and are not documented as settings. User-facing settings are limited to model, context, multi-GPU and serving options.
-- **No shims and no dead code.** A removed or renamed flag, option, field or code path is simply gone: no alias, no fallback, no "was retired" message. The normal unknown-flag error covers it. Code nothing uses is deleted in its own commit.
-- **Defaults are measured.** A default, or an automatic pick that replaces one, changes only after a measured run on hardware where it is picked.
-- **No environment-variable knobs.** Everything the engine reads is a command-line flag or a config entry; diagnostics (profiling, timing, logs) are flags too, off by default.
-- **Decode comes first.** A prefill gain never costs decode speed; every prefill change shows a decode number too.
+- **HIP on AMD Radeon GPUs:** Supported targets are RDNA 4 (`gfx1200`, `gfx1201`), RDNA 3.5 (`gfx1150`, `gfx1151`), RDNA 3 (`gfx1100`, `gfx1101`, `gfx1102`), and RDNA 2 (`gfx1030`, `gfx1031`, `gfx1032`). No CPU-only main path (CPU fallback is fine where the GPU path is the default, such as MoE experts held in system RAM or `--vision cpu`).
+- **Linux (ROCm 7.x+) and Windows 10/11 (AMD HIP SDK 7.x+) on x86-64 are supported.** Verify platform-neutrality on both OSes when touching host or platform code.
+- **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; add any missing seam there with both a Linux and a Windows body. See [platforms](docs/platforms.md).
+- **Engine log lines carry their level.** Stderr output goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn`, or `error`). A warning is a fallback or degraded path, an error is a failure or refusal, and everything else is info. `tools/check_stderr_logging.sh` fails if engine code writes to stderr anywhere else.
+- **One fast path.** No per-user tuning flags or alternative kernels selected at run time. A change that wins replaces the old path; a change that does not win is not merged. Diagnostic flags are off by default.
+- **No shims and no dead code.** A removed or renamed flag, option, field, or code path is removed cleanly with no alias or fallback. Delete unused code in its own commit.
+- **Defaults are measured.** A default or automatic heuristic changes only after a measured run on the target hardware.
+- **No environment-variable knobs** for engine behavior (aside from standard runtime selectors like `HIP_VISIBLE_DEVICES`). Engine settings are command-line flags or config entries.
+- **Decode comes first.** A prefill gain must not regress decode speed; every prefill change reports decode numbers too.
 
 ## Code structure
 
-- **Shared code is model-agnostic.** It sees a model only through the adapter, a model's own code stays in `src/models/<model>`, and a change for one model leaves the others' output and speed as they were. See [adding a model](docs/architecture/adding-a-model.md).
-- **Logic exists once.** What two models need lives in shared code and takes each model's numbers as parameters. Follow the existing pattern before adding a new one.
-- **One serving loop** runs every request of every model; a model plugs into it and never forks it. See [persistent serving](docs/architecture/serving.md).
-- **The engine does the work, the server serves.** Tokenizing and per-request work run in C++. `serve/` parses, routes and streams, names no model, and never repairs model output; constrained decoding (grammar) handles structure.
-- **Build structure: no slow TU.** A clean Release build must finish in under 10 minutes on 32 threads, and nvcc compiles a translation unit on one core, so the build takes as long as its slowest `.cu`. Keep every `.cu` to about a minute or two alone: a kernel that is instantiated in several variants (like `dm_peer_kernel`) gets one `.cu` per variant, behind a getter that returns its address (no relocatable device code), and shared device code goes in a header with no kernel in it. A `.cu` does not include another `.cu` (`tools/check_cu_includes.sh` fails on a new one; `tools/cu_includes.allow` lists the few that must inline). Time a new or changed `.cu` alone (`nvcc --time`) and report it with the change.
+- **Shared code is model-agnostic.** It sees a model only through the adapter, a model's own code stays in `src/models/<model>`, and a change for one model leaves the others' output and speed intact. See [adding a model](docs/architecture/adding-a-model.md).
+- **Logic exists once.** What two models share lives in shared code parameterized by model dimensions.
+- **One serving loop** runs every request of every model; a model plugs into it rather than forking it. See [persistent serving](docs/architecture/serving.md).
+- **The engine does the work, the server serves.** Tokenizing and per-request work run in C++. `serve/` handles HTTP routing, streaming, and UI without model-specific logic.
+- **Build structure: no slow TU.** Keep individual kernel translation units small and modular. A `.cu`/`.hip` file must not include another kernel implementation file (`tools/check_cu_includes.sh` enforces this with `tools/cu_includes.allow`).
+
+## Adding GPUs, models, and kernels
+
+- **Adding a GPU target (`gfx*`):**
+  1. Add the target to `CMakePresets.json`, `CMakeLists.txt` (`BASALT_HIP_ARCHES`), and `scripts/install.sh` / `scripts/install.ps1` if needed.
+  2. Gate ISA-specific instructions (for example WMMA on RDNA 3/3.5/4 vs `v_dot2_f32_f16` on RDNA 2) behind explicit architecture guards in the HIP kernels.
+  3. Verify with `bin/caldera doctor`, kernel parity tests, and `bin/caldera-bench` on real hardware.
+- **Adding a model:**
+  1. Implement the model adapter under `src/models/<model>/` and register it in `cmake/models.cmake` and `src/models/registry.cpp`.
+  2. Keep shared code model-agnostic and document the pack layout under `docs/model-file/` and `docs/models/`.
+  3. Note on catalog packs: Caldera's official catalog only ships verified upstream `.basalt` packs. Users can convert local GGUF or EXL3 checkpoints with `tools/convert/convert.py` (see [docs/model-file.md](docs/model-file.md)).
+- **Adding or optimizing a kernel:**
+  1. Keep kernels as `__device__` stage functions with thin `__global__` wrappers.
+  2. Provide a parity test, a microbenchmark, and an ABBA `caldera-bench` run on target hardware.
 
 ## What every change must include
 
-1. **A parity test** for every new or changed kernel: random inputs plus the real model geometry, compared against (a) the current Basalt kernel it replaces and (b) the plain CPU reference for that operation (dequantize, then accumulate in double precision). Report the max absolute and relative error against both. A kernel meant to be bitwise-neutral must match the frozen output hashes of the current kernels. The output for a token must not depend on the batch/window width or the token's position in it; the test must check that.
-2. **A profile.** Give a microbench line for the kernel: µs per call and achieved GB/s (or TFLOP/s) against the bytes or FLOPs it must move. Give an end-to-end number from `basalt-bench`: ms per decode window and passes/s, not only tok/s, which drafting luck moves.
+1. **A parity test** for every new or changed kernel: random inputs plus real model geometry, compared against (a) the current kernel it replaces and (b) a double-precision CPU reference. Report max absolute and relative error against both, and verify invariance across batch/window width and token position.
+2. **A profile.** Report microbench numbers (us per call and achieved GB/s or TFLOP/s against theoretical bytes or FLOPs) and end-to-end `bin/caldera-bench` numbers (`pp4096`, `pp16384`, `tg conv`, `tg struct`, ms per decode window, and passes/s).
 3. **A quality check:**
-   - Bitwise-identical output: show the greedy-identity check against the previous build. Pin the expert tiers, since changes in GPU module size move the auto-sized tiers and change rounding.
-   - Changed numerics (new reduction order, precision, quantization): run the [quality suite](docs/precision/quality-suite.md) against the model's BF16 reference through the decode path, in its paired mode against the previous build. Report mean KLD, top-1 agreement and the PPL ratio with their error bars. Large changes need the full set, not just the smoke slice. The `docs/precision/` page that covers the change is updated in the same change, with fresh numbers where it quotes them.
-   - The bar: a default path is lossless only when mean KLD and top-1 are the same or better than the previous build's (within the suite's paired error bar). A change that costs quality is opt-in (a flag, as `--kv fp8` is) and its precision page states the measured cost.
-   - Activation precision: decode never runs 4-bit activations (W4A4); a change that does is not accepted. Prefill may run W4A4. MoE decode experts run 8-bit (q8_1) or 16-bit activations; a new NVFP4 model uses the 16-bit tensor-core tiles where an ABBA shows they are at least as fast, and keeps q8_1 where they are not.
+   - **Bitwise-neutral changes:** run the greedy-identity check against the baseline build with expert tiers pinned.
+   - **Changed numerics:** run the [quality suite](docs/precision/quality-suite.md) against the BF16 reference in paired mode. Report mean KLD, top-1 agreement, and PPL ratio with error bars, and update the relevant `docs/precision/` page.
+   - **Activation precision:** decode never runs 4-bit activations (W4A4). MoE decode experts use 8-bit (`q8_1`) or 16-bit activations.
 4. **Benchmark hygiene:**
-   - Every performance number states the GPU power limit it was measured at.
-   - A/B comparisons alternate the two builds in the same session (ABBA), with the expert tiers pinned to the same placement in both. Numbers taken in different sessions drift and aren't comparable.
-   - A PR making a performance claim includes verifiable ABBA evidence: the exact candidate and baseline revisions, command and configuration, the four measurements in run order, and the GPU power limit and expert placement. Include the raw output or a durable artifact link so reviewers can check the comparison without requesting it later.
-   - Numbers are cold first runs of the real engine, at a placement real users get. A gain that only exists with experts spilled to the SSD is not a headline.
-   - A claim that something can't get faster comes with a per-step breakdown against the measured hardware limit.
-   - Keep warm-up and fixture order as `basalt-bench` defines them.
-
-## Code style
-
-- Kernels are `__device__` stage functions that take their block/warp index as an argument, with thin `__global__` wrappers, so they can be fused into persistent kernels. Never use `cp.async.bulk.shared::cluster`; use `cp.async.bulk.tensor.*.shared::cta` for TMA.
-- Comments are brief and stateless: what the code does and why. No hardware names, measured numbers, dates or history in comments. Those belong in the commit message or the PR.
-- Keep adapted third-party code's license headers intact (ggml/llama.cpp is MIT).
+   - State the GPU model, `gfx*` target, OS, ROCm or HIP SDK version, and GPU power limit (W).
+   - Run A/B comparisons in alternating ABBA order on the same machine and session with expert placement pinned identically in both builds.
+   - Use cold runs of the real engine at realistic placement (no SSD-spilled headline claims).
 
 ## Commits and pull requests
 
-- Small, logical commits with the message style `area: what it does`. Each commit must build. A small change across areas is one commit.
-- No personal names or serving configurations in commit messages, comments or docs.
-- Ported or adapted work keeps its original authors as `Co-Authored-By` lines.
-- Never amend or force-push shared branches; add new commits.
-- Before opening a PR, search open PRs and issues for the same change. If one already covers it, contribute there or coordinate before opening another.
-- No notes, scratch files or generated reports in the repo.
-- Docs: no file over 300 lines; split a longer topic into a folder of files; keep docs short, stateless and free of duplication. Web UI text uses proper casing ("Basalt") and no em dashes.
-- **An agent-written PR uses the template, in full.** An AI agent that writes a PR description reads `.github/PULL_REQUEST_TEMPLATE.md` and fills every section in order. Write "n/a" and the reason in a section the change does not touch; do not delete it and do not replace the template with a summary of your own.
-- A PR description lists: what changed, the parity results, the microbench and `basalt-bench` before/after (with the power limit), and the quality-check result. Link or attach the underlying evidence; summary claims alone are not sufficient.
-- Performance evidence includes the candidate and baseline revisions, command and configuration, the ABBA measurements in run order, power limit and expert placement, plus raw output or a durable artifact link.
-- For changed numerics, include the full quality-suite results (not only `--smoke`): exact command, candidate and baseline revisions, reference name and checksum, mean KLD, top-1 agreement and PPL ratio with error bars, and raw output or a durable artifact link. The [Basalt quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main) and [KLD bases dataset](https://huggingface.co/datasets/jesdga/basalt-kld-bases) hold the published quality data and reference bases.
+- Use small, logical commits with `area: what it does` titles. Each commit must build.
+- Keep comments and docs concise and stateless: explain what the code does and why. No internal hostnames, private paths, or personal serving configs.
+- Ported or adapted work keeps original authors in `Co-Authored-By` lines.
+- Search open PRs and issues before opening a new PR to avoid duplicate work.
+- Fill `.github/PULL_REQUEST_TEMPLATE.md` in full. Write `n/a` and the reason in any section that does not apply.
 
-## Other ways to help
+## Community benchmark runs
 
-- Cannot contribute code? Add a benchmark run from your hardware to the community table (details in [community runs](docs/community.md)):
-  1. Run `basalt-bench --community --model PACK --submitter YourName`. It writes the row to its own file under `docs/community/runs/` ([building](docs/building.md)).
-  2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
-  3. Commit the new or changed file.
-  4. Open a pull request; the `community` workflow runs the same check.
-  5. Once merged, the row appears on the [runs page](https://basaltllm.com/community/).
-- Any Blackwell (sm_120) machine with spare hours helps; bigger setups help most: 96 GB+ VRAM (single large cards or multi-GPU), quad- or octa-channel DDR5.
-- A few hours of remote access to a machine speeds up development.
-- Or sponsor the project through GitHub Sponsors (the repository's Sponsor button): it pays for tokens for agentic development and for time on different hardware to test on.
+You can contribute benchmark rows from your Radeon hardware to `docs/community/runs/` (see [community runs](docs/community.md)):
+
+1. Stop any running Caldera server so the GPU is idle, then run:
+   ```sh
+   bin/caldera-bench --community --model PACK --submitter YourName
+   ```
+   Set `HIP_VISIBLE_DEVICES=0` for a single-card run on multi-GPU systems.
+2. Review the generated JSON under `docs/community/runs/`, then validate formatting with:
+   ```sh
+   python3 tools/check_benchmarks.py --fix docs/community
+   ```
+3. Commit the new or updated JSON file and open a pull request. The `community` workflow validates the submission automatically.
 
 ## License
 
-Basalt is MIT licensed and is based on Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors). By contributing you agree your contribution is licensed under the same terms. See `LICENSE` and `THIRD_PARTY_LICENSES`.
+Caldera is MIT licensed. It is ported and optimized from [jesdga95/basalt](https://github.com/jesdga95/basalt) (MIT), which is based on [Strata](https://github.com/Niko1221/Strata) (MIT). By contributing, you agree your contribution is licensed under the same terms. See `LICENSE` and `THIRD_PARTY_LICENSES`.

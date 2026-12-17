@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a bug, crash, or incorrect output in Caldera
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, crash, or unexpected output.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: gpu_arch
+    attributes:
+      label: GPU architecture
+      options:
+        - gfx1201 (RDNA 4 - RX 9070 XT / RX 9070 / AI PRO R9700)
+        - gfx1200 (RDNA 4 - RX 9060 XT)
+        - gfx1151 (RDNA 3.5 - Ryzen AI Max+ 395 / Radeon 8060S)
+        - gfx1150 (RDNA 3.5 - Ryzen AI 9 HX 370 / Radeon 890M)
+        - gfx1100 (RDNA 3 - RX 7900 XTX / RX 7900 XT / PRO W7900)
+        - gfx1101 (RDNA 3 - RX 7800 XT / RX 7700 XT)
+        - gfx1102 (RDNA 3 - RX 7600 XT / RX 7600)
+        - gfx1030 (RDNA 2 - RX 6900 XT / RX 6800 XT / RX 6800 / PRO V620)
+        - gfx1031 (RDNA 2 - RX 6700 XT / RX 6750 XT)
+        - gfx1032 (RDNA 2 - RX 6600 XT / RX 6600)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (x86-64)
+        - Windows 10/11 (x64)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: rocm_version
+    attributes:
+      label: ROCm or AMD HIP SDK version
+      placeholder: "e.g. ROCm 7.2 or HIP SDK 7.x"
+    validations:
+      required: true
+  - type: input
+    id: model_pack
+    attributes:
+      label: Model pack and command
+      placeholder: "e.g. Qwen4-35B-A3B-NVFP4.basalt / bin/caldera serve --config examples/config-16gb.json"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`bin/caldera doctor` output"
+      description: Paste the full output of `bin/caldera doctor` (or `.\bin\caldera.cmd doctor` on Windows).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Additional context or logs
+      description: Stack traces, console output, or steps to reproduce.
+      render: text
+    validations:
+      required: false
