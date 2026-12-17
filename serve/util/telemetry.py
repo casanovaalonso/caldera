@@ -1,7 +1,7 @@
 """Hardware readings for GET /metrics, sampled once a second on a background thread.
 
-GPU readings come from NVML through ctypes; CPU, RAM and disk from psutil, falling back to /proc (no disk rate).
-Unreadable values are None and never stop the server.
+GPU readings come from NVML through ctypes (NVIDIA) or the amdgpu sysfs (AMD); CPU, RAM and disk from psutil,
+falling back to /proc (no disk rate). Unreadable values are None and never stop the server.
 """
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import collections
 import ctypes
 import os
 import platform
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -203,9 +205,117 @@ THROTTLE_REASONS = ((0x4, "power cap"), (0x8, "hardware slowdown"), (0x10, "sync
                     (0x40, "hardware thermal"), (0x80, "power brake"))
 
 
+# ------------------------------------------------------------------------------------------------ AMD sysfs
+# Caldera runs on AMD where NVML does not exist; the amdgpu driver exposes what the Hardware tab needs
+# through sysfs (utilization, VRAM) and hwmon (temps, power). Clocks and PCIe throughput are not exposed
+# there, so they stay None and the dashboard shows them as unavailable.
+
+def _amd_cards(root="/sys/class/drm"):
+    """AMD GPUs as DRM device dirs, in PCI-address order (the order rocm-smi numbers a homogeneous fleet)."""
+    out = []
+    base = root
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return out
+    for name in entries:
+        if not (name.startswith("card") and name[4:].isdigit()):
+            continue
+        dev = os.path.join(base, name, "device")
+        try:
+            with open(os.path.join(dev, "vendor"), encoding="ascii") as fp:
+                if fp.read().strip() != "0x1002":
+                    continue
+        except OSError:
+            continue
+        out.append((os.path.basename(os.path.realpath(dev)), dev))
+    out.sort()
+    return [dev for _, dev in out]
+
+
+class _AmdSysfs:
+    """GPU readings from the amdgpu sysfs + hwmon. Same surface as _Nvml: ok(), read(), name(), bus_id().
+    Unreadable values are None and never raise; `index` picks the index-th AMD card."""
+
+    _PCIE_GEN = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}   # link GT/s → PCIe generation
+
+    def __init__(self, index=0, root="/sys/class/drm"):
+        self.dev = self.hwmon = None
+        cards = _amd_cards(root)
+        if 0 <= index < len(cards):
+            self.dev = cards[index]
+            try:
+                # device/hwmon/hwmon<N>/ — pick the first hwmon<N> under the card's hwmon dir
+                for h in sorted(os.listdir(os.path.join(self.dev, "hwmon"))):
+                    if h.startswith("hwmon"):
+                        self.hwmon = os.path.join(self.dev, "hwmon", h)
+                        break
+            except OSError:
+                pass
+
+    def ok(self):
+        return self.dev is not None
+
+    def _read(self, path, scale=1, cast=int):
+        try:
+            with open(path, encoding="ascii") as fp:
+                return cast(fp.read().strip()) * scale
+        except (OSError, ValueError):
+            return None
+
+    def _gen(self, path):
+        """'32.0 GT/s PCIe' → 5; None when the file is missing or unreadable."""
+        try:
+            with open(path, encoding="ascii") as fp:
+                gts = float(fp.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+        return self._PCIE_GEN.get(gts)
+
+    def bus_id(self):
+        """The card's PCI address ('0000:08:00.0'), what the engine's facts name it by."""
+        try:
+            return os.path.basename(os.path.realpath(self.dev))
+        except OSError:
+            return None
+
+    def name(self):
+        """The marketing name via rocm-smi (one shot, at startup); the PCI device ID as fallback."""
+        exe = shutil.which("rocm-smi") or "/opt/rocm/bin/rocm-smi"
+        try:
+            r = subprocess.run([exe, "--showproductname"], capture_output=True, text=True, timeout=10)
+            for line in r.stdout.splitlines():
+                if "Card Series:" in line:
+                    return line.split("Card Series:", 1)[1].strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            with open(os.path.join(self.dev, "device"), encoding="ascii") as fp:
+                return f"AMD GPU ({fp.read().strip()})"
+        except OSError:
+            return "AMD GPU"
+
+    def read(self):
+        d = self.dev
+        out = {"util": self._read(os.path.join(d, "gpu_busy_percent")),
+               "mem_used": self._read(os.path.join(d, "mem_info_vram_used")),
+               "mem_total": self._read(os.path.join(d, "mem_info_vram_total")),
+               "pcie_gen": self._gen(os.path.join(d, "current_link_speed")),
+               "pcie_gen_max": self._gen(os.path.join(d, "max_link_speed")),
+               "pcie_width": self._read(os.path.join(d, "current_link_width")),
+               "temp": None, "power": None, "power_limit": None}     # filled below when hwmon is present
+        if self.hwmon:
+            out["temp"] = self._read(os.path.join(self.hwmon, "temp1_input"), 0.001, float)        # m°C → °C (edge)
+            out["power"] = self._read(os.path.join(self.hwmon, "power1_average"), 1e-6, float)    # µW → W
+            out["power_limit"] = self._read(os.path.join(self.hwmon, "power1_cap"), 1e-6, float)
+        # sm_clock, mem_clock, pcie_rx_mb, pcie_tx_mb, throttle: not exposed by sysfs (reported as None)
+        return out
+
+
 def gpu_reader(index=0):
-    """The card's readings, from NVML."""
-    return _Nvml(index)
+    """The card's readings: NVML on NVIDIA, the amdgpu sysfs on AMD."""
+    g = _Nvml(index)
+    return g if g.ok() else _AmdSysfs(index)
 
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
