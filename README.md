@@ -10,7 +10,7 @@ Forked from [Basalt](https://github.com/jesdga95/basalt), with custom HIP/WMMA k
 
 ## What Caldera Adds Over Upstream
 
-- **Native AMD ROCm/HIP backend** across **RDNA 4** (`gfx1201`, `gfx1200`), **RDNA 3.5** (`gfx1151`, `gfx1150`), **RDNA 3** (`gfx1100`, `gfx1101`, `gfx1102`), and **RDNA 2** (`gfx1030`) on Linux and Windows.
+- **Native AMD ROCm/HIP backend** across **RDNA 4** (`gfx1201`, `gfx1200`), **RDNA 3.5** (`gfx1151`, `gfx1150`), **RDNA 3** (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`), and **RDNA 2** (`gfx1030`, `gfx1031`, `gfx1032`) on Linux and Windows.
 - **Architecture-tuned HIP kernels**: native RDNA 4 FP8/FP4 WMMA prefill, RDNA 3 adaptive `BN=256` WMMA tiling, and RDNA 2 `v_dot2_f32_f16` register-tiled GEMMs + direct LDS FlashAttention + coalesced FP8 decode.
 - **Verified `Qwen3.8-Flash-Next` (`122B-A10B` MoE) on HIP**: fixed hyper-connection 8-bit fallback and agent-scope cross-CU atomics so 122B hybrid GPU+DRAM inference runs coherently across 16-32 GB Radeon cards.
 - **2.6x-3.0x lower host DRAM on 16 GB cards**: `Qwen4-35B-A3B` (`STQ-3.000bpw-16GB`) fits completely in 16 GB VRAM (`15.3-15.5 GiB` VRAM, `8.1-9.4 GiB` DRAM) with no expert streaming thrash.
@@ -21,12 +21,12 @@ Forked from [Basalt](https://github.com/jesdga95/basalt), with custom HIP/WMMA k
 | --- | --- | --- | --- |
 | **RDNA 4** | `gfx1201`, `gfx1200` | Radeon AI PRO R9700 (32 GB), RX 9070 XT (16 GB), RX 9060 XT (16 GB) | Full support (Linux + Windows) |
 | **RDNA 3.5** | `gfx1151`, `gfx1150` | Ryzen AI 9 HX 370 / Radeon 890M, Strix Halo | Supported (UMA iGPU) |
-| **RDNA 3** | `gfx1100`, `gfx1101`, `gfx1102` | RX 7900 XTX (24 GB), RX 7900 XT (20 GB), RX 7800 XT (16 GB) | Full support |
-| **RDNA 2** | `gfx1030` | Radeon PRO V620 (32 GB) / RX 6700 XT, RX 6800 XT, RX 6900 XT ISA | Supported (Gemma 4, Inkling 2) |
+| **RDNA 3** | `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103` | RX 7900 XTX (24 GB), RX 7900 XT (20 GB), RX 7800 XT (16 GB); `gfx1102` (RX 7600 / 7600 XT) and `gfx1103` (Radeon 780M iGPU) share the RDNA 3 WMMA path | Full support (`gfx1102`/`gfx1103` community-tested) |
+| **RDNA 2** | `gfx1030` (`gfx1031`, `gfx1032` in `hip-rdna2`) | Radeon PRO V620 (32 GB), RX 6800 / 6800 XT / 6900 XT (`gfx1030`); RX 6700 XT (`gfx1031`) and RX 6600 XT (`gfx1032`) build targets included | Supported on `gfx1030` (Gemma 4, Inkling 2) |
 
 ## Benchmarks at a Glance
 
-Measured on real AMD Radeon GPUs with `bin/caldera-bench` (`pp4096` / `pp16384` prompt tok/s, `tg` speculative decode tok/s, Peak VRAM and Peak DRAM). Full tables: **[Multi-GPU Benchmarks](docs/benchmarks/index.md)** | **[vs Strata](docs/benchmarks/vs-strata.md)** | **[vs llama.cpp](docs/benchmarks/vs-llamacpp.md)** | **[Precision & Quality](docs/precision/index.md)**.
+Measured on real AMD Radeon GPUs with `bin/basalt-bench` (`pp4096` / `pp16384` prompt tok/s, `tg` speculative decode tok/s, Peak VRAM and Peak DRAM). Full tables: **[Multi-GPU Benchmarks](docs/benchmarks/index.md)** | **[vs Strata](docs/benchmarks/vs-strata.md)** | **[vs llama.cpp](docs/benchmarks/vs-llamacpp.md)** | **[Precision & Quality](docs/precision/index.md)**.
 
 | GPU | Model / Pack | pp4096 | pp16384 | tg (conv / struct) | Peak VRAM | Peak DRAM |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -42,14 +42,34 @@ Measured on real AMD Radeon GPUs with `bin/caldera-bench` (`pp4096` / `pp16384` 
 
 On 16 GB Radeon cards (`RX 9070 XT`, `RX 7800 XT`), Caldera runs **+44% to +67% faster prefill**, **1.7x to 3.7x faster decode**, and uses **2.6x to 3.0x less Peak DRAM** than Strata `0.1.83` (`8.1-9.4 GiB` vs `23.9-24.1 GiB`). See [docs/benchmarks/vs-strata.md](docs/benchmarks/vs-strata.md) and [docs/benchmarks/vs-llamacpp.md](docs/benchmarks/vs-llamacpp.md).
 
+### Where Caldera Fits vs Other AMD Engines
+
+- **16 GB VRAM and lower-RAM hosts:** Caldera's main advantage today is fitting `Qwen4-35B-A3B` (`STQ-3.000bpw-16GB`) completely in 16 GB VRAM with `8.1-9.4 GiB` host DRAM, avoiding the 24+ GiB RAM expert streaming seen with larger Q4 packs, plus native multi-arch HIP/WMMA kernels (RDNA 2/3/3.5/4) and speculative decode in one zero-dependency binary.
+- **Hybrid 122B (`UD-IQ1_S`) tradeoff:** The `Qwen3.8-Flash-Next` (`UD-IQ1_S`) pack is tuned to fit a 122B MoE on 16-32 GB cards without 64-128 GB of system RAM. On 24 GB+ GPUs with plenty of host RAM, larger quants (`IQ4_XS` / `Q3`) on engines such as Strata, Avalon, or Radiance can deliver higher raw prompt-processing throughput.
+- **Radiance comparisons:** Head-to-head RDNA 4 and RDNA 3 benchmarks against Radiance are planned; community benchmark PRs are welcome.
+
 ## Quick Start
 
 ### Linux (ROCm 6.3+ / 7.x)
 
+The fastest way to build for your local GPU (auto-detects your `gfx*` target via `rocminfo`):
+
 ```sh
 git clone https://github.com/yassinsolim/caldera.git
 cd caldera
-cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DAMDGPU_TARGETS="gfx1201;gfx1200;gfx1100;gfx1101;gfx1150;gfx1030"
+./scripts/install.sh
+```
+
+Or use a CMake workflow preset (`hip-rdna4`, `hip-rdna35`, `hip-rdna3`, `hip-rdna2`, or `hip-all-rdna`):
+
+```sh
+cmake --workflow --preset hip-rdna4
+```
+
+Manual CMake build (pass `-DBASALT_HIP_ARCHES`; `-DAMDGPU_TARGETS` is also accepted as an alias):
+
+```sh
+cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_HIP_ARCHES="gfx1201;gfx1200;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1030"
 cmake --build build --target basalt basalt-bench basalt-device -j
 ```
 
@@ -62,7 +82,7 @@ Run the server and open `http://127.0.0.1:8080`:
 ### Windows (AMD HIP SDK)
 
 ```powershell
-cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DAMDGPU_TARGETS="gfx1201;gfx1100"
+cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_HIP_ARCHES="gfx1201;gfx1100"
 cmake --build build --target basalt basalt-bench basalt-device
 .\build\bin\basalt.exe serve models\Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
 ```

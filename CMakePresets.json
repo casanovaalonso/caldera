@@ -50,11 +50,11 @@
     },
     {
       "name": "hip-rdna3",
-      "displayName": "HIP Release (RDNA 3: gfx1100;gfx1101;gfx1102)",
+      "displayName": "HIP Release (RDNA 3: gfx1100;gfx1101;gfx1102;gfx1103)",
       "inherits": "hip-base",
       "cacheVariables": {
-        "BASALT_HIP_ARCHES": "gfx1100;gfx1101;gfx1102",
-        "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1101;gfx1102"
+        "BASALT_HIP_ARCHES": "gfx1100;gfx1101;gfx1102;gfx1103",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1101;gfx1102;gfx1103"
       }
     },
     {
@@ -71,8 +71,8 @@
       "displayName": "HIP Release (All RDNA 2 / 3 / 3.5 / 4)",
       "inherits": "hip-base",
       "cacheVariables": {
-        "BASALT_HIP_ARCHES": "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201",
-        "CMAKE_HIP_ARCHITECTURES": "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201"
+        "BASALT_HIP_ARCHES": "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201"
       }
     }
   ],

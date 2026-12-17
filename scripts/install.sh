@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ALL_RDNA_ARCHS="gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201"
+ALL_RDNA_ARCHS="gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201"
 MIN_CMAKE_VERSION="3.30.0"
 
 ARCH=""
@@ -18,7 +18,7 @@ Usage: ./scripts/install.sh [options]
 Options:
   --arch <targets>     Explicit HIP GPU target(s), semicolon-separated (e.g. gfx1201)
   --all-rdna           Build fat binary for all supported RDNA 2 / 3 / 3.5 / 4 GPUs:
-                       gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201
+                       gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201
   --models <list>      Value for -DBASALT_MODELS (default: all)
   --build-dir <dir>    Build directory when configuring directly (default: build-hip)
   --preset <name>      Use a specific CMake configure/build preset (e.g. hip-release)
@@ -140,7 +140,7 @@ detect_gpu_archs() {
     [[ -n "${line}" ]] || continue
     [[ "${line}" == "gfx000" ]] && continue
     case "${line}" in
-      gfx1030|gfx1031|gfx1032|gfx1100|gfx1101|gfx1102|gfx1150|gfx1151|gfx1200|gfx1201)
+      gfx1030|gfx1031|gfx1032|gfx1100|gfx1101|gfx1102|gfx1103|gfx1150|gfx1151|gfx1200|gfx1201)
         local dup=0 existing
         for existing in "${found[@]:-}"; do
           if [[ "${existing}" == "${line}" ]]; then
