@@ -365,9 +365,20 @@ void dispatch_q8_tree(const void* w0, float* y0, int n0, const void* w1, float* 
 
 bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1,
                            const void* x) noexcept {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    (void) n_in;
+    (void) ncols;
+    (void) n_out0;
+    (void) n_out1;
+    (void) w0;
+    (void) w1;
+    (void) x;
+    return false;
+#else
     return n_in > 0 && n_in % 512 == 0 && ncols > 8 && ncols <= 65535 * 32 && n_out0 >= 1 &&
            (w1 == nullptr || n_out1 >= 1) && w0 != nullptr && ((uintptr_t) w0 & 15) == 0 &&
            (w1 == nullptr || ((uintptr_t) w1 & 15) == 0) && x != nullptr && ((uintptr_t) x & 15) == 0;
+#endif
 }
 
 void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1,

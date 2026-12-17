@@ -141,8 +141,8 @@ __global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int 
 }  // namespace
 
 #ifndef HC_FUSED_READ
-bool hc8_enabled() { return true; }
-bool hc8_only() { return true; }
+bool hc8_enabled() { return false; }
+bool hc8_only() { return false; }
 void hc8_prepare(const uint16_t* w, int rows, int cols) {
     if (w == nullptr || rows <= 0 || cols <= 0 || cols % G8 != 0) return;
     std::lock_guard<std::mutex> lk(g_hc8_mu);

@@ -84,7 +84,7 @@ several slots draft only where the rounds measured more tokens a second that way
 ## Images and video
 
 `--vision dynamic`, a GPU number or `cpu` ([vision](../running.md#vision---vision)). Video works with images on and FFmpeg on the
-machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
+machine; frames decode on the GPU with NVDEC on CUDA, or on the CPU with FFmpeg on HIP ([video](../running.md#video)).
 
 ## Chat, thinking and tools
 
