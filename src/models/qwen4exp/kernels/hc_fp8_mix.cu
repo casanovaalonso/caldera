@@ -84,8 +84,7 @@ HipScratch ensure_hip_scratch() {
         hipDeviceProp_t prop{};
         const bool ok_prop = (hipGetDeviceProperties(&prop, dev) == hipSuccess);
         g_hip_scratch[dev].is_gfx12 = ok_prop && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
-        g_hip_scratch[dev].is_gfx11 = ok_prop && (std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
-                                                  std::strncmp(prop.gcnArchName, "gfx103", 6) == 0);
+        g_hip_scratch[dev].is_gfx11 = ok_prop && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
     }
     return g_hip_scratch[dev];
 }
@@ -278,7 +277,11 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
 #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int j = tid + it * 256;
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+            const v4u32 pv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(w16 + j));
+            const uint4 pk = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
             const std::uint32_t* pk_p = reinterpret_cast<const std::uint32_t*>(w16 + j);
             const uint4 pk = make_uint4(__builtin_nontemporal_load(pk_p + 0), __builtin_nontemporal_load(pk_p + 1),
                                         __builtin_nontemporal_load(pk_p + 2), __builtin_nontemporal_load(pk_p + 3));
@@ -397,7 +400,7 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
                           int T) {
     constexpr int COLS = 16;
     constexpr int kArr = (NT > 0) ? NT : kHipTileT;
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     {
         using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
         using v8f32  = float __attribute__((ext_vector_type(8)));
@@ -426,7 +429,7 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
         v8f32 acc = {0,0,0,0,0,0,0,0};
 #pragma unroll
         for (int kk = 0; kk < 128; kk += 16) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
             const std::uint32_t* wp_p = reinterpret_cast<const std::uint32_t*>(wrow + kk);
             const uint4 wp = make_uint4(__builtin_nontemporal_load(wp_p + 0), __builtin_nontemporal_load(wp_p + 1),
                                         __builtin_nontemporal_load(wp_p + 2), __builtin_nontemporal_load(wp_p + 3));
@@ -511,7 +514,13 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
         const int s = r / COLS;
         const int dd = r - s * COLS;
         const int n = s * kHipWidth + d0 + dd;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        const std::uint64_t pk64 = __builtin_nontemporal_load(
+            reinterpret_cast<const std::uint64_t*>(up_codes + (std::size_t) n * kHipRank) + lane);
+        const uint2 pk = make_uint2((std::uint32_t) pk64, (std::uint32_t) (pk64 >> 32));
+#else
         const uint2 pk = reinterpret_cast<const uint2*>(up_codes + (std::size_t) n * kHipRank)[lane];
+#endif
         float wf0, wf1, wf2, wf3, wf4, wf5, wf6, wf7;
 #if BASALT_HIP_HW_FP8
         hip_e4m3x4_to_f32(pk.x, wf0, wf1, wf2, wf3);
@@ -786,7 +795,7 @@ hip_hc_down_inject_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
                                      float* __restrict__ lo_part,
                                      float* __restrict__ inject_out,
                                      int T) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     using v16bf16 = short __attribute__((ext_vector_type(16)));
     using v8f32   = float __attribute__((ext_vector_type(8)));
     constexpr int kArr = (NT > 0) ? NT : kHipTileT;
@@ -924,7 +933,7 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
                                 const std::uint16_t* __restrict__ up_scales,
                                 float* __restrict__ mixed_out,
                                 int T) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32  = float __attribute__((ext_vector_type(8)));
     constexpr int COLS = 16;
@@ -1028,7 +1037,7 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
 template <int NT>
 void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipFp8Copy& up,
                         const HcFusedArgs& a, int n_tiles, cudaStream_t stream) {
-    if (sc.is_gfx12) {
+    if (sc.is_gfx12 && a.T > 4) {
         const unsigned down_blocks =
             (unsigned) ((kHipRank / 16) * kHipDownKSplit + (a.w_inject != nullptr ? kHipStreams : 0));
         hip_hc_down_inject_wmma_gfx12_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
@@ -1112,12 +1121,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
         default: launch_hip_down_up<0>(sc, down, up, a, n_tiles, stream); break;
     }
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
-    const cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        basalt::log::error("basalt", "hc_fp8_mix (HIP): launch error: %s", cudaGetErrorString(err));
-        return false;
-    }
-    return true;
+    return cudaGetLastError() == cudaSuccess;
 }
 
 }  // namespace basalt::kernels
