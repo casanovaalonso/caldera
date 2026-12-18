@@ -61,6 +61,7 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";
+    bool ple_io_given = false;
     int diag_rows = 0;
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
     int diag_gpu_cut = 0;
@@ -161,11 +162,14 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = 6;
+    bool prompt_cache_given = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = 4096;
+    bool checkpoint_pool_mib_given = false;
     int64_t conversation_cache_prefault_mib = 0; // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
+    bool conversation_cache_mib_given = false;
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)

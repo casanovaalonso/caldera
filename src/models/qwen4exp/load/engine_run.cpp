@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -198,6 +199,23 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks
     basalt::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode ? basalt::prefill::Prefill::kStreamAllMinPeer
                                                                                   : basalt::prefill::Prefill::kStreamAllMinDefault);
+    if (o.serve) {
+        basalt::platform::HostMemory hm;
+        if (basalt::platform::host_available_memory(hm)) {
+            if (hm.available >= (128ULL << 30)) {
+                if (!o.prompt_cache_given) o.prompt_cache = 12;
+                if (!o.checkpoint_pool_mib_given) o.checkpoint_pool_mib = 8192;
+                if (!o.conversation_cache_mib_given) o.conversation_cache_mib = 8192;
+            } else if (hm.available >= (64ULL << 30)) {
+                if (!o.conversation_cache_mib_given) o.conversation_cache_mib = 2048;
+            } else {
+                if (!o.prompt_cache_given) o.prompt_cache = 2;
+                if (!o.checkpoint_pool_mib_given) o.checkpoint_pool_mib = 1024;
+                if (!o.conversation_cache_mib_given) o.conversation_cache_mib = 0;
+            }
+            basalt::log::info("basalt serve", "host-ram tier: %.1f GiB avail -> prompt-cache %d, checkpoint-pool %lld MiB, conversation-cache %lld MiB", (double) hm.available / 1073741824.0, o.prompt_cache, (long long) o.checkpoint_pool_mib, (long long) o.conversation_cache_mib);
+        }
+    }
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;

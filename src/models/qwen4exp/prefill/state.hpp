@@ -118,14 +118,16 @@ struct Prefill::Impl {
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
-    uint16_t* dq_gu[DQ] = {};
-    uint16_t* dq_d[DQ] = {};
-    int dq_of[DQ] = {};   // the expert each ring buffer holds, -1 when it holds none
+    int dq_slots = 8;
+    int dq_batch = 4;
+    uint16_t* dq_gu[kMaxDq] = {};
+    uint16_t* dq_d[kMaxDq] = {};
+    int dq_of[kMaxDq] = {};   // the expert each ring buffer holds, -1 when it holds none
     // The dequantizer runs on its own stream: `dq_done[s]` is recorded when slot s's fp16 weights are made, and the
     // compute stream waits on it before the slot's first GEMM; `dq_free[s]` is recorded after the slot's last GEMM, and
     // the dequantizer waits on it before writing s again.
     cudaStream_t dq_s = nullptr;
-    cudaEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};
+    cudaEvent_t dq_done[kMaxDq] = {}, dq_free[kMaxDq] = {};
     bool dq_live = false;
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)

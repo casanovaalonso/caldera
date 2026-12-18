@@ -545,7 +545,7 @@ struct F16GroupDevItem {
     int ty0;
 };
 struct F16GroupDevArgs {
-    F16GroupDevItem item[4];
+    F16GroupDevItem item[16];
     int n;
 };
 
@@ -1676,7 +1676,7 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
 #if defined(__HIPCC__)
     int dev = 0;
     (void) cudaGetDevice(&dev);
-    if (n > 1 && n <= 4 && (hip_is_gfx11(dev) || hip_is_gfx12(dev) || hip_is_gfx103(dev)) && (K % 32) == 0 && K > 0) {
+    if (n > 1 && n <= 16 && (hip_is_gfx11(dev) || hip_is_gfx12(dev) || hip_is_gfx103(dev)) && (K % 32) == 0 && K > 0) {
         bool aligned = true;
         for (int i = 0; i < n; ++i) {
             if (items[i].T <= 0) continue;
@@ -1691,7 +1691,7 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
             const bool can128 = (N >= 128 && (K % 64) == 0);
             const int b0_min_t = is12 ? 48 : 96;
             // Bucket 0: T >= 96 (gfx11: 128x128x64) or T >= 48 (gfx12: 64x128x64, 2 WGs/CU), Bucket 1: 32 < T < b0_min_t, Bucket 2: T <= 32
-            F16GroupItem b0[4], b1[4], b2[4];
+            F16GroupItem b0[16], b1[16], b2[16];
             int n0 = 0, n1 = 0, n2 = 0;
             int64_t max2 = 0;
             for (int i = 0; i < n; ++i) {

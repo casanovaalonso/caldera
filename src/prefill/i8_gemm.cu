@@ -140,9 +140,8 @@ __device__ __forceinline__ void load_planes_tile_64(
         const int b = (int)(gk >> 5);
         const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
         basalt::kernels::i8p::Block blk;
-        blk.nib = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::nib_at(b));
-        blk.top = *reinterpret_cast<const uint2*>(rowp + basalt::kernels::i8p::top_at(b));
-        blk.low = *reinterpret_cast<const uint2*>(rowp + basalt::kernels::i8p::low_at(b));
+        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
+        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
         uint32_t q[8];
         basalt::kernels::i8p::codes(blk, q);
 #pragma unroll
@@ -348,9 +347,8 @@ __device__ __forceinline__ void load_planes_tile_128(
         const int b = (int)(gk >> 5);
         const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
         basalt::kernels::i8p::Block blk;
-        blk.nib = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::nib_at(b));
-        blk.top = *reinterpret_cast<const uint2*>(rowp + basalt::kernels::i8p::top_at(b));
-        blk.low = *reinterpret_cast<const uint2*>(rowp + basalt::kernels::i8p::low_at(b));
+        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
+        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
         uint32_t q[8];
         basalt::kernels::i8p::codes(blk, q);
 #pragma unroll
@@ -660,9 +658,8 @@ __global__ __launch_bounds__(256) void i8_gemm_hip_fallback_kernel(
                     const int b = (int)(k0 / 32);
                     const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
                     basalt::kernels::i8p::Block blk;
-                    blk.nib = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::nib_at(b));
-                    blk.top = *reinterpret_cast<const uint2*>(rowp + basalt::kernels::i8p::top_at(b));
-                    blk.low = *reinterpret_cast<const uint2*>(rowp + basalt::kernels::i8p::low_at(b));
+                    blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
+                    blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
                     uint32_t q[8];
                     basalt::kernels::i8p::codes(blk, q);
 #pragma unroll
@@ -923,9 +920,8 @@ __device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
     for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
         const int row = it >> 2, j = it & 3;
         basalt::kernels::i8p::Block b;
-        b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
-        b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
-        b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
+        b.hi4 = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
+        b.lo4 = *reinterpret_cast<const uint4*>(ws + sw(row, 64 + 16 * j));
         uint32_t q[8];
         basalt::kernels::i8p::codes(b, q);
         __syncwarp();

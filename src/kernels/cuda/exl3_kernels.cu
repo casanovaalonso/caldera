@@ -1316,7 +1316,7 @@ constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
 constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows
 
-constexpr int kDqBatch = 4;   // experts one dequantizer launch covers
+constexpr int kDqBatch = 16;   // experts one dequantizer launch covers
 
 // One matrix of one expert: its trellis, its two scale vectors and where its rows go.  A launch covers the gate and up
 // matrices of up to kDqBatch experts, or their downs, so one launch has enough tiles to fill the SMs (a single

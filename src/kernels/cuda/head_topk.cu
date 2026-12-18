@@ -6,6 +6,7 @@
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/i8p.cuh"
+#include "basalt/kernels/q80p.cuh"
 #include "basalt/kernels/pdl.hpp"
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
@@ -464,9 +465,8 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
                 return &code_shared[local_row][(((logical >> 4) ^ (local_row & 7)) << 4) + (logical & 15)];
             };
             i8p::Block blk;
-            blk.nib = *reinterpret_cast<const uint4*>(at(128 * tile + 16 * j));
-            blk.top = *reinterpret_cast<const uint2*>(at(128 * tile + 64 + 8 * j));
-            blk.low = *reinterpret_cast<const uint2*>(at(128 * tile + 96 + 8 * j));
+            blk.hi4 = *reinterpret_cast<const uint4*>(at(128 * tile + 16 * j));
+            blk.lo4 = *reinterpret_cast<const uint4*>(at(128 * tile + 64 + 16 * j));
             uint32_t q[8];
             i8p::codes(blk, q);
             __syncwarp();

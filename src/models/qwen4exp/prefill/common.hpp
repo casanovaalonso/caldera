@@ -72,8 +72,8 @@ inline int ring_slots(size_t T) {
 }
 // Dequantized-expert ring (FP16 gate/up + down). Two batches deep: the dequantizer makes the next batch on its own
 // stream while the GEMMs of the one before still read theirs, so a slot is never written while it is being read.
-constexpr int DQ = 8;
-constexpr int DQB = DQ / 2;        // experts one dequantizer launch covers (one half of the ring)
+constexpr int kMaxDq = 32;
+constexpr int kMaxDqBatch = kMaxDq / 2;
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 /// R: the prompt path's BF16 rows or the drafter pass's FP32 rows

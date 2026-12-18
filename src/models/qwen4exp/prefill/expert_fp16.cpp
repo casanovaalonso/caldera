@@ -21,7 +21,9 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::resident_blob(size_t j) {
 
 bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* blob_dev, int slot) {
     const int32_t e = order[j];
-    const int q = (int) (j % DQ);
+    const int dq_slots = m.dq_slots;
+    const int dq_batch = m.dq_batch;
+    const int q = (int) (j % dq_slots);
     if (m.dq_of[q] == -(int) j - 2) return true;   // already computed by a grouped batch
     int grouped_run = 0;
     if (m.dq_of[q] != (int) j) {
@@ -38,25 +40,25 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 const auto L = basalt::kernels::exl3_expert_layout(gt, dt, f.n_embd, f.n_ff);
                 if (!m.dq_live) {
                     if (cudaStreamCreateWithFlags(&m.dq_s, cudaStreamNonBlocking) != cudaSuccess) return false;
-                    for (int i = 0; i < DQ; ++i)
+                    for (int i = 0; i < dq_slots; ++i)
                         if (cudaEventCreateWithFlags(&m.dq_done[i], cudaEventDisableTiming) != cudaSuccess ||
                             cudaEventCreateWithFlags(&m.dq_free[i], cudaEventDisableTiming) != cudaSuccess)
                             return false;
                     m.dq_live = true;
                 }
-                const void* bd[DQB] = {blob_dev};
+                const void* bd[kMaxDqBatch] = {blob_dev};
                 int run = 1;
-                while (run < DQB && j + (size_t) run < order.size() && stage_of[j + run] < 0) {
+                while (run < dq_batch && j + (size_t) run < order.size() && stage_of[j + run] < 0) {
                     const int32_t ne = order[j + (size_t) run];
                     if (lay.gu_type(l, ne) != gt || lay.d_type(l, ne) != dt) break;
                     const uint8_t* nb = resident_blob(j + (size_t) run);
                     if (nb == nullptr) break;
                     bd[run++] = nb;
                 }
-                uint16_t* gu[DQB];
-                uint16_t* dn[DQB];
+                uint16_t* gu[kMaxDqBatch];
+                uint16_t* dn[kMaxDqBatch];
                 for (int i = 0; i < run; ++i) {
-                    const int qi = (int) ((j + (size_t) i) % DQ);
+                    const int qi = (int) ((j + (size_t) i) % dq_slots);
                     gu[i] = m.dq_gu[qi];
                     dn[i] = m.dq_d[qi];
                     cudaStreamWaitEvent(m.dq_s, m.dq_free[qi], 0);   // an unrecorded event is no wait
@@ -65,7 +67,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.dq_s);
                 basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.dq_s);
                 for (int i = 0; i < run; ++i) {
-                    const int qi = (int) ((j + (size_t) i) % DQ);
+                    const int qi = (int) ((j + (size_t) i) % dq_slots);
                     cudaEventRecord(m.dq_done[qi], m.dq_s);
                     m.dq_of[qi] = (int) (j + (size_t) i);
                 }
@@ -86,18 +88,18 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         m.dq_of[q] = (int) j;
     }
     if (grouped_run > 1) {
-        const int q_last = (int) ((j + (size_t) (grouped_run - 1)) % DQ);
+        const int q_last = (int) ((j + (size_t) (grouped_run - 1)) % dq_slots);
         cudaStreamWaitEvent(m.cs, m.dq_done[q_last], 0);
-        Gemm::F16GroupItem gu_items[DQB], dn_items[DQB];
+        Gemm::F16GroupItem gu_items[kMaxDqBatch], dn_items[kMaxDqBatch];
         for (int i = 0; i < grouped_run; ++i) {
             const int32_t ei = order[j + (size_t) i];
-            const int qi = (int) ((j + (size_t) i) % DQ);
+            const int qi = (int) ((j + (size_t) i) % dq_slots);
             const int64_t o0 = m.off[(size_t) ei], ne = m.cnt[(size_t) ei];
             gu_items[i] = {m.Xs + o0 * N, m.dq_gu[qi], m.GU + o0 * 2 * FF, ne};
             dn_items[i] = {m.Hh + o0 * FF, m.dq_d[qi], m.Dm + o0 * N, ne};
         }
         m.gemm.f16_grouped(gu_items, grouped_run, 2 * FF, N);
-        SwigluGroupItem sg_items[DQB];
+        SwigluGroupItem sg_items[kMaxDqBatch];
         for (int i = 0; i < grouped_run; ++i) {
             const int32_t ei = order[j + (size_t) i];
             const int64_t o0 = m.off[(size_t) ei], ne = m.cnt[(size_t) ei];
@@ -106,7 +108,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         swiglu_interleaved_grouped(sg_items, grouped_run, m.cs);
         m.gemm.f16_grouped(dn_items, grouped_run, N, FF);
         for (int i = 0; i < grouped_run; ++i) {
-            const int qi = (int) ((j + (size_t) i) % DQ);
+            const int qi = (int) ((j + (size_t) i) % dq_slots);
             cudaEventRecord(m.dq_free[qi], m.cs);
             m.dq_of[qi] = -(int) (j + (size_t) i) - 2;
         }

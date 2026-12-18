@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/platform/memory.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -23,6 +24,13 @@ int vision(Context& context) {
     const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
     basalt::kernels::PleConsts ple_consts;
     if (has_ple) {
+        if (!o.ple_io_given && !o.diag_rows) {
+            basalt::platform::HostMemory hm;
+            if (basalt::platform::host_available_memory(hm) && hm.available >= (96ULL << 30)) {
+                o.ple_io = "ram";
+                basalt::log::info("basalt generate", "ple-io: auto -> ram (%.1f GiB host RAM available)", (double) hm.available / 1073741824.0);
+            }
+        }
         std::string perr;
         try {
             perr = basalt::kernels::ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ple_consts);
@@ -39,6 +47,13 @@ int vision(Context& context) {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (has_ple) {
+        if (!o.ple_io_given && !o.diag_rows) {
+            basalt::platform::HostMemory hm;
+            if (basalt::platform::host_available_memory(hm) && hm.available >= (96ULL << 30)) {
+                o.ple_io = "ram";
+                basalt::log::info("basalt generate", "ple-io: auto -> ram (%.1f GiB host RAM available)", (double) hm.available / 1073741824.0);
+            }
+        }
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";

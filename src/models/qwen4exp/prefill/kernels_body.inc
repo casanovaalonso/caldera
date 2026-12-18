@@ -1259,9 +1259,9 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     reinterpret_cast<uint32_t*>(h16)[i2] = (uint32_t) h0 | ((uint32_t) h1 << 16);
 }
 struct SwigluIlBatch {
-    const float* gu[4];
-    uint16_t* h16[4];
-    int64_t n2[4];
+    const float* gu[16];
+    uint16_t* h16[16];
+    int64_t n2[16];
 };
 __global__ void swiglu_il_grouped_kernel(SwigluIlBatch b) {
     const int idx = (int) blockIdx.y;
@@ -1719,8 +1719,8 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     check("swiglu_interleaved");
 }
 void swiglu_interleaved_grouped(const SwigluGroupItem* items, int count, void* stream) {
-    for (int off = 0; off < count; off += 4) {
-        const int chunk = (count - off) < 4 ? (count - off) : 4;
+    for (int off = 0; off < count; off += 16) {
+        const int chunk = (count - off) < 16 ? (count - off) : 16;
         SwigluIlBatch b{};
         int64_t max_n2 = 0;
         for (int i = 0; i < chunk; ++i) {
