@@ -486,6 +486,41 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(float& d0, float& d1, float
     const int t = lane & 3;
     const int n0 = (2 * t) * 4;
     const int n1 = (2 * t + 1) * 4;
+#if defined(BASALT_HIP_GFX103)
+    using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t ua0 = __shfl(a0, g * 4 + s, 32);
+        const uint32_t ua1 = __shfl(a1, g * 4 + s, 32);
+        const uint32_t ub0 = __shfl(b0, n0 + s, 32);
+        const uint32_t ub1 = __shfl(b0, n1 + s, 32);
+        v2f16 va0, va1, vb0, vb1;
+        __builtin_memcpy(&va0, &ua0, 4);
+        __builtin_memcpy(&va1, &ua1, 4);
+        __builtin_memcpy(&vb0, &ub0, 4);
+        __builtin_memcpy(&vb1, &ub1, 4);
+        d0 = __builtin_amdgcn_fdot2(va0, vb0, d0, false);
+        d1 = __builtin_amdgcn_fdot2(va0, vb1, d1, false);
+        d2 = __builtin_amdgcn_fdot2(va1, vb0, d2, false);
+        d3 = __builtin_amdgcn_fdot2(va1, vb1, d3, false);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t ua2 = __shfl(a2, g * 4 + s, 32);
+        const uint32_t ua3 = __shfl(a3, g * 4 + s, 32);
+        const uint32_t ub0 = __shfl(b1, n0 + s, 32);
+        const uint32_t ub1 = __shfl(b1, n1 + s, 32);
+        v2f16 va2, va3, vb0, vb1;
+        __builtin_memcpy(&va2, &ua2, 4);
+        __builtin_memcpy(&va3, &ua3, 4);
+        __builtin_memcpy(&vb0, &ub0, 4);
+        __builtin_memcpy(&vb1, &ub1, 4);
+        d0 = __builtin_amdgcn_fdot2(va2, vb0, d0, false);
+        d1 = __builtin_amdgcn_fdot2(va2, vb1, d1, false);
+        d2 = __builtin_amdgcn_fdot2(va3, vb0, d2, false);
+        d3 = __builtin_amdgcn_fdot2(va3, vb1, d3, false);
+    }
+#else
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
         const uint32_t ua0 = __shfl(a0, g * 4 + s, 32);
@@ -516,6 +551,7 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(float& d0, float& d1, float
         d2 = fmaf(fa3.x, fb0.x, fmaf(fa3.y, fb0.y, d2));
         d3 = fmaf(fa3.x, fb1.x, fmaf(fa3.y, fb1.y, d3));
     }
+#endif
 #endif
 }
 
