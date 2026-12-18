@@ -446,6 +446,128 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
+#if defined(BASALT_HIP_GFX11)
+    constexpr int GP_LD = 2 * GP_HV + 8;
+    constexpr int GP_JW = (2 * GP_HV) / 16;
+    constexpr int GP_KS = 32;
+    union Smem {
+        struct {
+            uint16_t ws[2 * GP_HV][GP_KS];
+            uint16_t xs[GP_TT][GP_KS];
+            uint16_t xs_lo[GP_TT][GP_KS];
+        } k;
+        float part[GP_TT * GP_LD];
+    };
+    __shared__ __align__(16) Smem smem;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int l_row = lane & 15, l_half = lane >> 4;
+    const int64_t tile0 = (int64_t) blockIdx.x * GP_TT;
+
+    basalt::gpu::wmma_v8f32 acc[GP_JW];
+#pragma unroll
+    for (int j = 0; j < GP_JW; ++j) acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int64_t k0 = 0; k0 < K; k0 += GP_KS) {
+        {
+            constexpr int W_CH = (2 * GP_HV) * 4;
+#pragma unroll
+            for (int u = 0; u < W_CH; u += 128) {
+                const int id = tid + u;
+                const int r = id >> 2, c4 = id & 3;
+                const int sw = c4 ^ (r & 3);
+                *reinterpret_cast<uint4*>(&smem.k.ws[r][sw * 8]) =
+                    *reinterpret_cast<const uint4*>(w + (int64_t) r * K + k0 + c4 * 8);
+            }
+        }
+        if constexpr (sizeof(In) == 2) {
+#pragma unroll
+            for (int u = 0; u < 256; u += 128) {
+                const int id = tid + u;
+                const int r = id >> 2, c4 = id & 3;
+                const int sw = c4 ^ (r & 3);
+                const int64_t t = min(tile0 + r, T - 1);
+                *reinterpret_cast<uint4*>(&smem.k.xs[r][sw * 8]) =
+                    *reinterpret_cast<const uint4*>(x + t * K + k0 + c4 * 8);
+            }
+        } else {
+#pragma unroll
+            for (int u = 0; u < 512; u += 128) {
+                const int id = tid + u;
+                const int r = id >> 3, c8 = id & 7;
+                const int c4 = c8 >> 1, sub = c8 & 1;
+                const int sw = c4 ^ (r & 3);
+                const int64_t t = min(tile0 + r, T - 1);
+                const float4 fx = *reinterpret_cast<const float4*>(x + t * K + k0 + c8 * 4);
+                const __nv_bfloat162 h0 = __floats2bfloat162_rn(fx.x, fx.y);
+                const __nv_bfloat162 h1 = __floats2bfloat162_rn(fx.z, fx.w);
+                const __nv_bfloat162 l0 = __floats2bfloat162_rn(fx.x - __low2float(h0), fx.y - __high2float(h0));
+                const __nv_bfloat162 l1 = __floats2bfloat162_rn(fx.z - __low2float(h1), fx.w - __high2float(h1));
+                const uint2 hi_u = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+                const uint2 lo_u = make_uint2(*reinterpret_cast<const unsigned*>(&l0), *reinterpret_cast<const unsigned*>(&l1));
+                *reinterpret_cast<uint2*>(&smem.k.xs[r][sw * 8 + sub * 4]) = hi_u;
+                *reinterpret_cast<uint2*>(&smem.k.xs_lo[r][sw * 8 + sub * 4]) = lo_u;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int c0 = kk * 2;
+            const int ar = warp * 16 + l_row;
+            const int asw0 = c0 ^ (ar & 3), asw1 = (c0 + 1) ^ (ar & 3);
+            basalt::gpu::wmma_v16bf16 va_hi, va_lo;
+            {
+                uint4 p[2] = {
+                    *reinterpret_cast<const uint4*>(&smem.k.xs[ar][asw0 * 8]),
+                    *reinterpret_cast<const uint4*>(&smem.k.xs[ar][asw1 * 8])
+                };
+                __builtin_memcpy(&va_hi, p, 32);
+            }
+            if constexpr (sizeof(In) == 4) {
+                uint4 p[2] = {
+                    *reinterpret_cast<const uint4*>(&smem.k.xs_lo[ar][asw0 * 8]),
+                    *reinterpret_cast<const uint4*>(&smem.k.xs_lo[ar][asw1 * 8])
+                };
+                __builtin_memcpy(&va_lo, p, 32);
+            }
+#pragma unroll
+            for (int j = 0; j < GP_JW; ++j) {
+                const int br = j * 16 + l_row;
+                const int bsw0 = c0 ^ (br & 3), bsw1 = (c0 + 1) ^ (br & 3);
+                basalt::gpu::wmma_v16bf16 vb;
+                uint4 p[2] = {
+                    *reinterpret_cast<const uint4*>(&smem.k.ws[br][bsw0 * 8]),
+                    *reinterpret_cast<const uint4*>(&smem.k.ws[br][bsw1 * 8])
+                };
+                __builtin_memcpy(&vb, p, 32);
+                if constexpr (sizeof(In) == 4) {
+                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va_lo, vb, acc[j]);
+                }
+                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va_hi, vb, acc[j]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < GP_JW; ++j) {
+        const int col = j * 16 + l_row;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tl = warp * 16 + l_half + 2 * i;
+            smem.part[tl * GP_LD + col] = acc[j][i];
+        }
+    }
+    __syncthreads();
+    for (int idx = tid; idx < GP_TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const float a = smem.part[tl * GP_LD + h];
+        const float b = smem.part[tl * GP_LD + GP_HV + h];
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+#else
 #if !defined(__HIPCC__)
     namespace cg = cooperative_groups;
 #endif
@@ -616,6 +738,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
+#endif
 #endif
 }
 

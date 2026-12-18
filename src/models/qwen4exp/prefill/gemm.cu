@@ -952,6 +952,9 @@ static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
         const int gx = (int) ((N + 31) / 32), gy = (int) ((T + 15) / 16);
         if (try_splitk(16, 32, 64, gx, gy)) return;
         f16_wmma_gfx11_kernel<16, 32, 1, 1, 32, IsBF16><<<dim3((unsigned) gx, (unsigned) gy), 64, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+    } else if (!is12 && T >= 96 && N >= 4096 && (K % 64) == 0) {
+        const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
+        f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (T <= 128) {
         const dim3 grid((unsigned) ((N + 31) / 32), (unsigned) ((T + 31) / 32));
         f16_wmma_gfx11_kernel<32, 32, 1, 1, 32, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
