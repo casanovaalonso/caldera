@@ -26,7 +26,7 @@ Forked from [Basalt](https://github.com/jesdga95/basalt), with custom HIP/WMMA k
 
 ## Benchmarks at a Glance
 
-Measured on real AMD Radeon GPUs with `bin/basalt-bench` (`pp4096` / `pp16384` prompt tok/s, `tg` speculative decode tok/s, Peak VRAM and Peak DRAM). Full tables: **[Multi-GPU Benchmarks](docs/benchmarks/index.md)** | **[vs Strata](docs/benchmarks/vs-strata.md)** | **[vs llama.cpp](docs/benchmarks/vs-llamacpp.md)** | **[Precision & Quality](docs/precision/index.md)**.
+Measured on real AMD Radeon GPUs with `bin/basalt-bench` (`pp4096` / `pp16384` prompt tok/s, `tg` speculative decode tok/s, Peak VRAM and Peak DRAM). Full tables: **[Multi-GPU Benchmarks](docs/benchmarks/index.md)** | **[vs Radiance](docs/benchmarks/vs-radiance.md)** | **[vs Strata](docs/benchmarks/vs-strata.md)** | **[vs llama.cpp](docs/benchmarks/vs-llamacpp.md)** | **[Precision & Quality](docs/precision/index.md)**.
 
 | GPU | Model / Pack | pp4096 | pp16384 | tg (conv / struct) | Peak VRAM | Peak DRAM |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -46,7 +46,7 @@ On 16 GB Radeon cards (`RX 9070 XT`, `RX 7800 XT`), Caldera runs **+44% to +67% 
 
 - **16 GB VRAM and lower-RAM hosts:** Caldera's main advantage today is fitting `Qwen4-35B-A3B` (`STQ-3.000bpw-16GB`) completely in 16 GB VRAM with `8.1-9.4 GiB` host DRAM, avoiding the 24+ GiB RAM expert streaming seen with larger Q4 packs, plus native multi-arch HIP/WMMA kernels (RDNA 2/3/3.5/4) and speculative decode in one zero-dependency binary.
 - **Hybrid 122B (`UD-IQ1_S`) tradeoff:** The `Qwen3.8-Flash-Next` (`UD-IQ1_S`) pack is tuned to fit a 122B MoE on 16-32 GB cards without 64-128 GB of system RAM. On 24 GB+ GPUs with plenty of host RAM, larger quants (`IQ4_XS` / `Q3`) on engines such as Strata, Avalon, or Radiance can deliver higher raw prompt-processing throughput.
-- **Radiance comparisons:** Head-to-head RDNA 4 and RDNA 3 benchmarks against Radiance are planned; community benchmark PRs are welcome.
+- **vs Radiance (`2.10.1`, Linux ROCm 7.2):** Radiance leads in raw RDNA 4 prefill (`11.2-12.1K` vs `4.4-7.1K tok/s`) and non-speculative/general decode (`144-154` / `212-224 tok/s`), while Caldera uses **4.1x-5.0x less host DRAM** (`7.8-9.4 GiB` vs `38.6-38.8 GiB`), stays within `6%` on RDNA 3 16K prefill (`3,603` vs `3,830 tok/s`), leads on structured speculative decode (`254-322 tok/s`), and supports both Linux and Windows out of the box. See [docs/benchmarks/vs-radiance.md](docs/benchmarks/vs-radiance.md).
 
 ## Quick Start
 
@@ -110,7 +110,7 @@ Multimodal vision and video input is supported through the OpenAI-compatible API
 ## Documentation
 
 - [Building Caldera](docs/building.md) | [Running & API](docs/running.md) | [Platforms](docs/platforms.md)
-- [Multi-GPU Benchmarks](docs/benchmarks/index.md) | [vs Strata](docs/benchmarks/vs-strata.md) | [vs llama.cpp](docs/benchmarks/vs-llamacpp.md)
+- [Multi-GPU Benchmarks](docs/benchmarks/index.md) | [vs Radiance](docs/benchmarks/vs-radiance.md) | [vs Strata](docs/benchmarks/vs-strata.md) | [vs llama.cpp](docs/benchmarks/vs-llamacpp.md)
 - [Precision & Quality](docs/precision/index.md) | [Model Files (.basalt)](docs/model-file.md) | [About](docs/about.md)
 - [Community](docs/community.md) | [Contributing](CONTRIBUTING.md) | [Security](SECURITY.md)
 

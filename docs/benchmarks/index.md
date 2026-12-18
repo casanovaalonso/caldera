@@ -6,8 +6,10 @@ All numbers below were measured on real AMD Radeon hardware with `bin/caldera-be
 bin/caldera-bench models/Qwen4-35B-A3B-NVFP4.basalt
 ```
 
+- **[Caldera vs Radiance (ROCm)](vs-radiance.md)**: head-to-head `Qwen4-35B-A3B` prefill, decode (spec ON / OFF), Peak VRAM, and Peak DRAM across RDNA 4 (`R9700`, `RX 9070 XT`) and RDNA 3 (`RX 7800 XT`).
 - **[Caldera vs Strata (ROCm/HIP)](vs-strata.md)**: head-to-head `Qwen4-35B-A3B` throughput, Peak VRAM, and Peak DRAM across RDNA 4, RDNA 3, RDNA 3.5, and RDNA 2.
 - **[Caldera vs llama.cpp (ROCm/HIP)](vs-llamacpp.md)**: head-to-head prefill and decode across RDNA 4, RDNA 3, RDNA 3.5, and RDNA 2.
+
 - **[Precision and Quality](../precision/index.md)**: perplexity, KL divergence, and pack quality benchmarks.
 
 ## Qwen3.8-Flash-Next (`UD-IQ1_S`, 122B-A10B MoE)
