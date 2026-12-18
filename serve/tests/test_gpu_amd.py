@@ -171,6 +171,10 @@ GPU[1]\t\t: Card Series: \t\tRadeon 680M
         text = "GPU[0]\t\t: PCI Bus: 0000:03:00.0\nGPU[0]\t\t: Card Series: \t\tRadeon RX 7900 XTX\n"
         self.assertEqual(_parse_rocm_smi(text), {"0000:03:00.0": "Radeon RX 7900 XTX"})
 
+    def test_normalizes_uppercase_pci_bus_hex(self):
+        text = "GPU[0]\t\t: PCI Bus: 0000:E3:00.0\nGPU[0]\t\t: Card Series: \t\tAMD Radeon AI PRO R9700\n"
+        self.assertEqual(_parse_rocm_smi(text), {"0000:e3:00.0": "AMD Radeon AI PRO R9700"})
+
     def test_empty_or_junk_yields_nothing(self):
         self.assertEqual(_parse_rocm_smi(""), {})
         self.assertEqual(_parse_rocm_smi("WARNING: deprecated\nno gpu lines here\n"), {})

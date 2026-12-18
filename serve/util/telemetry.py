@@ -247,7 +247,7 @@ def _parse_rocm_smi(text):
             continue
         idx = s[s.index("[") + 1:s.index("]")]
         if "PCI Bus:" in s:
-            bus_of[idx] = s.split("PCI Bus:", 1)[1].strip()
+            bus_of[idx] = s.split("PCI Bus:", 1)[1].strip().lower()
         elif "Card Series:" in s:
             name_of[idx] = s.split("Card Series:", 1)[1].strip()
     return {bus_of[i]: name_of[i] for i in bus_of if i in name_of}
@@ -365,8 +365,10 @@ class _AmdSysfs:
         bus = self.bus_id()
         if bus:
             names = _rocm_smi_names()
-            if bus in names:
-                return names[bus]
+            key = bus.lower()
+            if key in names:
+                return names[key]
+
         try:
             with open(os.path.join(self.dev, "device"), encoding="ascii") as fp:
                 return f"AMD GPU ({fp.read().strip()})"
