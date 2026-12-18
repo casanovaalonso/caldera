@@ -733,7 +733,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                 else
                     i8_gemm_wmma_16x64_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(
                         seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
-            } else if (tokens >= 128 && seg[i].rows >= 128) {
+            } else if (tokens >= 128 && seg[i].rows >= 128 && (((seg[i].rows + 127) / 128) * ((tokens + 127) / 128) >= 128)) {
                 dim3 grid((unsigned)((seg[i].rows + 127) / 128), (unsigned)((tokens + 127) / 128));
                 if (seg[i].planes)
                     i8_gemm_wmma_128x128_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(

@@ -1526,9 +1526,7 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 
 bool dense_tc_supported(int t, int n_in) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    (void) t;
-    (void) n_in;
-    return false;
+    return t == kNativeI8Row && (n_in == 2048 || n_in == 4096);
 #else
     return n_in > 0 && n_in % 512 == 0 &&
            (t == 12 || t == 13 || t == 14 || t == 23 || t == 21 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
@@ -1537,13 +1535,16 @@ bool dense_tc_supported(int t, int n_in) noexcept {
 
 bool dense_tc_supported(int t, int n_in, int n_out, const void* w) noexcept {
     if (w == nullptr || n_out < 1 || ((uintptr_t) w & 3) != 0) return false;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    return t == kNativeI8Row && dense_sk_supported(n_in, 1, n_out, 0, w, nullptr, w);
+#else
     return dense_tc_supported(t, n_in);
+#endif
 }
 
 bool dense_tc_type_on(int t) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    (void) t;
-    return false;
+    return t == kNativeI8Row;
 #else
     if (t == kNativeI8Row) return true;
     constexpr int m = 255;   // Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_S, Q3_K, Q2_0, Q8_0
@@ -1622,10 +1623,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    (void) t0;
-    (void) t1;
-    (void) n_in;
-    return false;
+    return t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 4096);
 #else
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
@@ -1718,19 +1716,11 @@ void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
 }
 
 int dense_tc_pair_mask() {
-#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return 0;
-#else
     return g_pair;
-#endif
 }
 
 int dense_tc_mask() {
-#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return 0;
-#else
     return 29;   // DEC_DTC 1 | 4 | 8 | 16 (see src/core/verify/)
-#endif
 }
 
 #endif
