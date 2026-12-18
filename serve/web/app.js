@@ -483,7 +483,7 @@ function drawPanes() {
 }
 
 /* ---- Slots: 1 slot is one card across the panel, 2 side by side, 4 a 2x2 grid; past 4, two columns of compact rows ---- */
-const link = g => num(g.pcie_gen_max ?? g.pcie_gen) ? `Gen${g.pcie_gen_max ?? g.pcie_gen}${num(g.pcie_width) ? ` x${g.pcie_width}` : ""}` : "";
+const link = g => num(g.pcie_gen ?? g.pcie_gen_max) ? `Gen${g.pcie_gen ?? g.pcie_gen_max}${num(g.pcie_width) ? ` x${g.pcie_width}` : ""}` : "";
 const bar = f => `<div class="bar4"><i style="width:${(clamp(f || 0, 0, 1) * 100).toFixed(1)}%"></i></div>`;
 const kc = n => n >= 1e6 ? `${n / 1048576 >= 10 ? Math.round(n / 1048576) : +(n / 1048576).toFixed(1)}M` : kt(n).replace("k", "K");
 const kn = n => n >= 1e6 ? kc(n) : kt(n);   // a slot's context: 262k, 1M from a million up
@@ -794,7 +794,7 @@ function gpuDetail(g) {
   return cells([when(sm, [esc(BTI18N.t('hardware.smClock')), `${fmt(sm)} <span class="u">MHz</span>`]), when(mem, [esc(BTI18N.t('hardware.memoryClock')), `${fmt(mem)} <span class="u">MHz</span>`]),
     link(g) ? [esc(BTI18N.t('hardware.pcieLink')), esc(link(g))] : null,
     when(h2d, [esc(BTI18N.t('hardware.hostToGpu')), `${h2d} <span class="u">GB/s</span>`, BTI18N.t('hardware.measuredHostToDevice')]),
-    [esc(BTI18N.t('hardware.trafficIn')), mb(g.pcie_rx_mb)], [esc(BTI18N.t('hardware.trafficOut')), mb(g.pcie_tx_mb)],
+    when(g.pcie_rx_mb, [esc(BTI18N.t('hardware.trafficIn')), mb(g.pcie_rx_mb)]), when(g.pcie_tx_mb, [esc(BTI18N.t('hardware.trafficOut')), mb(g.pcie_tx_mb)]),
     when(held, [esc(BTI18N.t('hardware.expertsHeld')), fmt(held)]), when(thr, [esc(BTI18N.t('hardware.throttling')), thr || esc(BTI18N.t('hardware.throttleNone'))])]);
 }
 function gpuRich(g, h, name, cls) {

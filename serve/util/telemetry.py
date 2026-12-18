@@ -207,8 +207,8 @@ THROTTLE_REASONS = ((0x4, "power cap"), (0x8, "hardware slowdown"), (0x10, "sync
 
 # ------------------------------------------------------------------------------------------------ AMD sysfs
 # Caldera runs on AMD where NVML does not exist; the amdgpu driver exposes what the Hardware tab needs
-# through sysfs (utilization, VRAM) and hwmon (temps, power). Clocks and PCIe throughput are not exposed
-# there, so they stay None and the dashboard shows them as unavailable.
+# through sysfs (utilization, VRAM) and hwmon (temps, power, clocks). PCIe throughput and throttle reasons
+# are not exposed there, so they stay None and the dashboard shows them as unavailable.
 
 def _amd_cards(root="/sys/class/drm"):
     """AMD GPUs as DRM device dirs, in PCI-address order (the order rocm-smi numbers a homogeneous fleet)."""
@@ -231,6 +231,42 @@ def _amd_cards(root="/sys/class/drm"):
         out.append((os.path.basename(os.path.realpath(dev)), dev))
     out.sort()
     return [dev for _, dev in out]
+
+
+# rocm-smi product names, run once and cached: {pci_bus: card_name}. Heterogeneous fleets (iGPU+dGPU) list
+# several GPU[N] blocks, so each name is matched to its own bus instead of grabbing the first one.
+_ROCM_NAMES_CACHE = None
+
+
+def _parse_rocm_smi(text):
+    """{pci_bus: card_name} from `rocm-smi --showproductname --showbus` output. Pure; no subprocess."""
+    bus_of, name_of = {}, {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("GPU[") or "]" not in s:
+            continue
+        idx = s[s.index("[") + 1:s.index("]")]
+        if "PCI Bus:" in s:
+            bus_of[idx] = s.split("PCI Bus:", 1)[1].strip()
+        elif "Card Series:" in s:
+            name_of[idx] = s.split("Card Series:", 1)[1].strip()
+    return {bus_of[i]: name_of[i] for i in bus_of if i in name_of}
+
+
+def _rocm_smi_names():
+    """The cached {pci_bus: card_name}; empty when rocm-smi is absent or fails."""
+    global _ROCM_NAMES_CACHE
+    if _ROCM_NAMES_CACHE is not None:
+        return _ROCM_NAMES_CACHE
+    cache = {}
+    exe = shutil.which("rocm-smi") or "/opt/rocm/bin/rocm-smi"
+    try:
+        r = subprocess.run([exe, "--showproductname", "--showbus"], capture_output=True, text=True, timeout=10)
+        cache = _parse_rocm_smi(r.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _ROCM_NAMES_CACHE = cache
+    return cache
 
 
 class _AmdSysfs:
@@ -263,14 +299,58 @@ class _AmdSysfs:
         except (OSError, ValueError):
             return None
 
-    def _gen(self, path):
-        """'32.0 GT/s PCIe' → 5; None when the file is missing or unreadable."""
+    def _gts(self, path):
+        """'32.0 GT/s PCIe' → 32.0 (the link speed in GT/s); None when missing or unreadable."""
         try:
             with open(path, encoding="ascii") as fp:
-                gts = float(fp.read().split()[0])
+                return float(fp.read().split()[0])
         except (OSError, ValueError, IndexError):
             return None
-        return self._PCIE_GEN.get(gts)
+
+    def _gen(self, path):
+        """'32.0 GT/s PCIe' → 5; None when the file is missing or unreadable."""
+        return self._PCIE_GEN.get(self._gts(path))
+
+    @staticmethod
+    def _is_pci_addr(name):
+        """True for a PCI device address like '0000:08:00.0' (domain:bus:device.function)."""
+        return bool(name) and len(name) == 12 and name.count(":") == 2 and name.count(".") == 1
+
+    def _pci_cur_link(self, addr):
+        """(link speed in GT/s, lane width) for one PCI address from sysfs; (None, None) if unreadable."""
+        d = f"/sys/bus/pci/devices/{addr}"
+        return self._gts(os.path.join(d, "current_link_speed")), self._read(os.path.join(d, "current_link_width"))
+
+    def _pci_parent(self, addr):
+        """The parent PCI address (bridge / root port) one level up the sysfs tree, or None."""
+        try:
+            nxt = os.path.basename(os.path.realpath(f"/sys/bus/pci/devices/{addr}/.."))
+        except OSError:
+            return None
+        return nxt if self._is_pci_addr(nxt) else None
+
+    def _pcie_effective(self):
+        """The PCIe link the card actually runs at, end-to-end.
+
+        Walks up the sysfs PCI tree (card -> bridges -> root port) keeping the minimum current
+        link speed and width, so a card behind a PCIe switch or seated in a slower slot reports
+        its real negotiated link (the bottleneck to the host) instead of its local segment or
+        its theoretical maximum. Returns (gen, width); (None, None) when it cannot be determined.
+        """
+        addr = self.bus_id()
+        if not self._is_pci_addr(addr):
+            return None, None
+        min_gts = min_width = None
+        seen = set()
+        while addr and addr not in seen:
+            seen.add(addr)
+            g, w = self._pci_cur_link(addr)
+            if g is not None:
+                min_gts = g if min_gts is None else min(min_gts, g)
+            if w is not None:
+                min_width = w if min_width is None else min(min_width, w)
+            addr = self._pci_parent(addr)
+        return (self._PCIE_GEN.get(min_gts) if min_gts is not None else None), min_width
 
     def bus_id(self):
         """The card's PCI address ('0000:08:00.0'), what the engine's facts name it by."""
@@ -280,15 +360,13 @@ class _AmdSysfs:
             return None
 
     def name(self):
-        """The marketing name via rocm-smi (one shot, at startup); the PCI device ID as fallback."""
-        exe = shutil.which("rocm-smi") or "/opt/rocm/bin/rocm-smi"
-        try:
-            r = subprocess.run([exe, "--showproductname"], capture_output=True, text=True, timeout=10)
-            for line in r.stdout.splitlines():
-                if "Card Series:" in line:
-                    return line.split("Card Series:", 1)[1].strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
+        """The marketing name for THIS card's bus (rocm-smi cached once); the PCI device ID as fallback.
+        Matching by bus keeps heterogeneous fleets (iGPU+dGPU) from all reporting the first card's name."""
+        bus = self.bus_id()
+        if bus:
+            names = _rocm_smi_names()
+            if bus in names:
+                return names[bus]
         try:
             with open(os.path.join(self.dev, "device"), encoding="ascii") as fp:
                 return f"AMD GPU ({fp.read().strip()})"
@@ -297,18 +375,29 @@ class _AmdSysfs:
 
     def read(self):
         d = self.dev
+        eff_gen, eff_width = self._pcie_effective()                      # real negotiated link, end-to-end
+        if eff_gen is None:
+            eff_gen = self._gen(os.path.join(d, "current_link_speed"))    # fall back to the card's local link
+        if eff_width is None:
+            eff_width = self._read(os.path.join(d, "current_link_width"))
         out = {"util": self._read(os.path.join(d, "gpu_busy_percent")),
                "mem_used": self._read(os.path.join(d, "mem_info_vram_used")),
                "mem_total": self._read(os.path.join(d, "mem_info_vram_total")),
-               "pcie_gen": self._gen(os.path.join(d, "current_link_speed")),
+               "pcie_gen": eff_gen,
                "pcie_gen_max": self._gen(os.path.join(d, "max_link_speed")),
-               "pcie_width": self._read(os.path.join(d, "current_link_width")),
-               "temp": None, "power": None, "power_limit": None}     # filled below when hwmon is present
+               "pcie_width": eff_width,
+               "temp": None, "power": None, "power_limit": None,
+               "sm_clock": None, "mem_clock": None}     # filled below when hwmon is present
         if self.hwmon:
             out["temp"] = self._read(os.path.join(self.hwmon, "temp1_input"), 0.001, float)        # m°C → °C (edge)
-            out["power"] = self._read(os.path.join(self.hwmon, "power1_average"), 1e-6, float)    # µW → W
+            power = self._read(os.path.join(self.hwmon, "power1_average"), 1e-6, float)            # µW → W
+            if power is None:
+                power = self._read(os.path.join(self.hwmon, "power1_input"), 1e-6, float)          # newer kernels/APUs: input only
+            out["power"] = power
             out["power_limit"] = self._read(os.path.join(self.hwmon, "power1_cap"), 1e-6, float)
-        # sm_clock, mem_clock, pcie_rx_mb, pcie_tx_mb, throttle: not exposed by sysfs (reported as None)
+            out["sm_clock"] = self._read(os.path.join(self.hwmon, "freq1_input"), 1e-6, float)     # sclk Hz → MHz
+            out["mem_clock"] = self._read(os.path.join(self.hwmon, "freq2_input"), 1e-6, float)    # mclk Hz → MHz
+        # pcie_rx_mb, pcie_tx_mb, throttle: not exposed by sysfs (reported as None)
         return out
 
 
