@@ -41,9 +41,14 @@ inline bool any_integrated_device() {
 /// waits for no non-blocking stream.
 inline cudaError_t device_copy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
     const cudaError_t e = cudaMemcpy(dst, src, count, kind);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    (void) kind;
+    return e;
+#else
     if (e != cudaSuccess || kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice || !any_integrated_device())
         return e;
     return cudaStreamSynchronize(nullptr);   // the default stream: the staged bytes have reached the device
+#endif
 }
 
 /// Drains the latched CUDA error and reports it under `what`: true when the latch was empty.  The latch holds
