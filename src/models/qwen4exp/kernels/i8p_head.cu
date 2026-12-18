@@ -38,45 +38,39 @@ struct VScratch {   // the screen's last block clears the histogram and the coun
 // prefill/i8_gemm's epilogue (i8_value): the int32 sum, then the token's scale, then the row's
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
 
-// lane L's blocks of a row (L and L + 32): bits 2..7, and with Low bits 0..1
+// lane L's blocks of a row (L and L + 32): bits 4..7, and with Low bits 0..3
 template <bool Low, bool Stream>
 __device__ __forceinline__ void load_row(const uint8_t* __restrict__ row, int lane, i8p::Block (&b)[2]) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int blk = lane + 32 * i;
-        const uint4* n = reinterpret_cast<const uint4*>(row + i8p::nib_at(blk));
-        const uint2* t = reinterpret_cast<const uint2*>(row + i8p::top_at(blk));
-        const uint2* l = reinterpret_cast<const uint2*>(row + i8p::low_at(blk));
+        const uint4* h = reinterpret_cast<const uint4*>(row + i8p::hi4_at(blk));
+        const uint4* l = reinterpret_cast<const uint4*>(row + i8p::lo4_at(blk));
         if constexpr (Stream) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
             using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
-            const v4u32 nv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(n));
-            b[i].nib = make_uint4(nv[0], nv[1], nv[2], nv[3]);
-            const uint64_t tv = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(t));
-            b[i].top = make_uint2(uint32_t(tv), uint32_t(tv >> 32));
+            const v4u32 hv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(h));
+            b[i].hi4 = make_uint4(hv[0], hv[1], hv[2], hv[3]);
             if constexpr (Low) {
-                const uint64_t lv = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(l));
-                b[i].low = make_uint2(uint32_t(lv), uint32_t(lv >> 32));
+                const v4u32 lv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(l));
+                b[i].lo4 = make_uint4(lv[0], lv[1], lv[2], lv[3]);
             }
 #elif defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-            const uint32_t* n32 = reinterpret_cast<const uint32_t*>(n);
-            b[i].nib = make_uint4(__builtin_nontemporal_load(n32 + 0), __builtin_nontemporal_load(n32 + 1),
-                                  __builtin_nontemporal_load(n32 + 2), __builtin_nontemporal_load(n32 + 3));
-            const uint32_t* t32 = reinterpret_cast<const uint32_t*>(t);
-            b[i].top = make_uint2(__builtin_nontemporal_load(t32 + 0), __builtin_nontemporal_load(t32 + 1));
+            const uint32_t* h32 = reinterpret_cast<const uint32_t*>(h);
+            b[i].hi4 = make_uint4(__builtin_nontemporal_load(h32 + 0), __builtin_nontemporal_load(h32 + 1),
+                                  __builtin_nontemporal_load(h32 + 2), __builtin_nontemporal_load(h32 + 3));
             if constexpr (Low) {
                 const uint32_t* l32 = reinterpret_cast<const uint32_t*>(l);
-                b[i].low = make_uint2(__builtin_nontemporal_load(l32 + 0), __builtin_nontemporal_load(l32 + 1));
+                b[i].lo4 = make_uint4(__builtin_nontemporal_load(l32 + 0), __builtin_nontemporal_load(l32 + 1),
+                                      __builtin_nontemporal_load(l32 + 2), __builtin_nontemporal_load(l32 + 3));
             }
 #else
-            b[i].nib = __ldcs(n);
-            b[i].top = __ldcs(t);
-            if constexpr (Low) b[i].low = __ldcs(l);
+            b[i].hi4 = __ldcs(h);
+            if constexpr (Low) b[i].lo4 = __ldcs(l);
 #endif
         } else {
-            b[i].nib = __ldg(n);
-            b[i].top = __ldg(t);
-            if constexpr (Low) b[i].low = __ldg(l);
+            b[i].hi4 = __ldg(h);
+            if constexpr (Low) b[i].lo4 = __ldg(l);
         }
     }
 }
@@ -221,7 +215,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
                                                     const int8_t* x, const float* xs, float* __restrict__ y, int n_out,
                                                     const int* __restrict__ k, VScratch* __restrict__ vs) {
     __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
-    __shared__ int off[kCols][2];   // the sum's offsets of the lower and the upper edge: -128 sum x + 3 sum_{x<0|x>0} x
+    __shared__ int off[kCols][2];   // the sum's offsets of the lower and the upper edge: -128 sum x + 15 sum_{x<0|x>0} x
     __shared__ float sa[kCols];
     __shared__ int bad[kCols];
     __shared__ bool last;
@@ -256,8 +250,8 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
         sum = __reduce_add_sync(0xffffffffu, sum);
         sabs = __reduce_add_sync(0xffffffffu, sabs);
         if (lane == 0) {   // sum_{x<0} x = (sum - sum |x|) / 2, sum_{x>0} x = (sum + sum |x|) / 2: both exact
-            off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
-            off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
+            off[j][0] = -128 * sum + 15 * ((sum - sabs) / 2);
+            off[j][1] = -128 * sum + 15 * ((sum + sabs) / 2);
         }
     }
     __syncthreads();
@@ -271,9 +265,9 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     for (int row = row0; row < n_out; row += stride) {
         if (row + stride < n_out) load_row<false, true>(w + (size_t) (row + stride) * i8p::kRowBytes, lane, nxt);
         uint32_t h[2][8];
-        i8p::hi6(cur[0], h[0]);
-        i8p::hi6(cur[1], h[1]);
-        int c = 0;   // lane j: column j's sum of (u >> 2) x
+        i8p::hi4(cur[0], h[0]);
+        i8p::hi4(cur[1], h[1]);
+        int c = 0;   // lane j: column j's sum of (u >> 4) x
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
             int v = dot_block(h[0], sx[j][0][lane], sx[j][1][lane], 0);
@@ -283,8 +277,8 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
         }
         if (lane < NC) {
             const float swr = __ldg(sw + row);
-            y[(size_t) lane * n_out + row] = i8_value(4 * c + hi, sal, swr);
-            const float l = i8_value(4 * c + lo, sal, swr);
+            y[(size_t) lane * n_out + row] = i8_value(16 * c + hi, sal, swr);
+            const float l = i8_value(16 * c + lo, sal, swr);
 #pragma unroll
             for (int j = 0; j < NC; ++j)
                 if (lane == j) lmax[j] = fmaxf(lmax[j], l);
@@ -429,33 +423,21 @@ __global__ void __launch_bounds__(NT) i8p_pack_kernel(uint8_t* __restrict__ w, i
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int blk = lane + 32 * i;
-        uint32_t nib[4], top[2], low[2];
+        uint32_t hi4[4], lo4[4];
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            uint32_t x = 0;
+            uint32_t h = 0, l = 0;
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                x |= ((uint32_t) ((u[i][8 * p + j] >> 2) & 15u) | ((uint32_t) ((u[i][8 * p + 4 + j] >> 2) & 15u) << 4))
+            for (int j = 0; j < 4; ++j) {
+                h |= ((uint32_t) ((u[i][8 * p + j] >> 4) & 15u) | ((uint32_t) ((u[i][8 * p + 4 + j] >> 4) & 15u) << 4))
                      << (8 * j);
-            nib[p] = x;
+                l |= ((uint32_t) (u[i][8 * p + j] & 15u) | ((uint32_t) (u[i][8 * p + 4 + j] & 15u) << 4)) << (8 * j);
+            }
+            hi4[p] = h;
+            lo4[p] = l;
         }
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            uint32_t t = 0, l = 0;
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const uint32_t v = u[i][16 * h + 4 * k + j];
-                    t |= (v >> 6) << (8 * j + 2 * k);
-                    l |= (v & 3u) << (8 * j + 2 * k);
-                }
-            top[h] = t;
-            low[h] = l;
-        }
-        *reinterpret_cast<uint4*>(row + i8p::nib_at(blk)) = make_uint4(nib[0], nib[1], nib[2], nib[3]);
-        *reinterpret_cast<uint2*>(row + i8p::top_at(blk)) = make_uint2(top[0], top[1]);
-        *reinterpret_cast<uint2*>(row + i8p::low_at(blk)) = make_uint2(low[0], low[1]);
+        *reinterpret_cast<uint4*>(row + i8p::hi4_at(blk)) = make_uint4(hi4[0], hi4[1], hi4[2], hi4[3]);
+        *reinterpret_cast<uint4*>(row + i8p::lo4_at(blk)) = make_uint4(lo4[0], lo4[1], lo4[2], lo4[3]);
     }
 }
 
