@@ -1037,7 +1037,7 @@ hip_hc_up_mix_wmma_gfx11_kernel(const std::uint16_t* __restrict__ xn,
 template <int NT>
 void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipFp8Copy& up,
                         const HcFusedArgs& a, int n_tiles, cudaStream_t stream) {
-    if (sc.is_gfx12 && a.T > 4) {
+    if (sc.is_gfx12) {
         const unsigned down_blocks =
             (unsigned) ((kHipRank / 16) * kHipDownKSplit + (a.w_inject != nullptr ? kHipStreams : 0));
         hip_hc_down_inject_wmma_gfx12_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
