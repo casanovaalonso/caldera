@@ -441,6 +441,7 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
             const v2i32 b2 = *reinterpret_cast<const v2i32*>(&sw[wn * 64 + 32 + l_row][ks + l_hk]);
             const v2i32 b3 = *reinterpret_cast<const v2i32*>(&sw[wn * 64 + 48 + l_row][ks + l_hk]);
 
+            __builtin_amdgcn_s_setprio(1);
             acc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, acc[0][0], false);
             acc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b1, acc[0][1], false);
             acc[0][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b2, acc[0][2], false);
@@ -449,6 +450,7 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
             acc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, acc[1][1], false);
             acc[1][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b2, acc[1][2], false);
             acc[1][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b3, acc[1][3], false);
+            __builtin_amdgcn_s_setprio(0);
 #else
             const v4i32 a0 = *reinterpret_cast<const v4i32*>(&sa[wm * 32 + 0  + l_row][ks]);
             const v4i32 a1 = *reinterpret_cast<const v4i32*>(&sa[wm * 32 + 16 + l_row][ks]);
