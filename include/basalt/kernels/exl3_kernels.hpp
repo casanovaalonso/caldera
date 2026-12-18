@@ -88,5 +88,10 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
                                void* stream);
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
+/// Direct EXL3/STQ-PAIR1 dequantization to row-major FP8 (e4m3) with per-128-K-block FP32 scales (gfx12).
+void exl3_dequant_gu_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst_fp8,
+                               float* const* dst_scales, int n, void* stream);
+void exl3_dequant_down_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst_fp8,
+                                 float* const* dst_scales, int n, void* stream);
 
 }  // namespace basalt::kernels

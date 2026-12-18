@@ -9,6 +9,7 @@
 
 #include "basalt/gpu/runtime.hpp"
 #include <cstdint>
+#include "basalt/gpu/runtime.hpp"
 
 namespace basalt::kernels::i8p {
 

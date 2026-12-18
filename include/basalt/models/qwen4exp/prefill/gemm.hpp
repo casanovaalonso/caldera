@@ -77,6 +77,17 @@ public:
     };
     void f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K);
 
+    /// Up to 16 FP8 (e4m3) block-128 weight GEMMs sharing (N, K), beta = 0, ldy = N (gfx12 native fp8 WMMA).
+    /// X is FP16 [T, K] (quantized on-the-fly per 128-K block), W is FP8 [N, K], Ws is FP32 [N, K/128], Y is FP32 [T, N].
+    struct Fp8W128GroupItem {
+        const uint16_t* X;
+        const uint8_t* W;
+        const float* Ws;
+        float* Y;
+        int64_t T;
+    };
+    void fp8_w128_grouped(const Fp8W128GroupItem* items, int n, int64_t N, int64_t K);
+
     /// W given as native GGUF blocks of `ggml_type`, X in FP16: Q8_0 through `q8_multi`, any other type dequantized
     /// to FP16 in the scratch against X.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,

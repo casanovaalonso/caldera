@@ -1674,6 +1674,235 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     product(CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, "cublasGemmEx f16");
 }
 
+#if defined(__HIPCC__)
+struct Fp8W128GroupDevItem {
+    const uint16_t* X;
+    const uint8_t* W;
+    const float* Ws;
+    float* Y;
+    int T;
+    int tile_y0;
+};
+
+struct Fp8W128GroupDevArgs {
+    Fp8W128GroupDevItem item[16];
+    int n;
+};
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+using fp8_g_v2i32 = int __attribute__((ext_vector_type(2)));
+using fp8_g_v8f32 = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint32_t pack4_fp8_e4m3_f32(float a0, float a1, float a2, float a3) {
+    uint32_t p = __builtin_amdgcn_cvt_pk_fp8_f32(a0, a1, 0u, false);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(a2, a3, p, true);
+}
+
+__device__ __forceinline__ uint4 quant16_f16_to_fp8(uint4 r0, uint4 r1, float inv) {
+    const __half* h0 = reinterpret_cast<const __half*>(&r0);
+    const __half* h1 = reinterpret_cast<const __half*>(&r1);
+    auto qf = [&](__half h) {
+        return fmaxf(-448.0f, fminf(448.0f, __half2float(h) * inv));
+    };
+    uint4 out;
+    out.x = pack4_fp8_e4m3_f32(qf(h0[0]), qf(h0[1]), qf(h0[2]), qf(h0[3]));
+    out.y = pack4_fp8_e4m3_f32(qf(h0[4]), qf(h0[5]), qf(h0[6]), qf(h0[7]));
+    out.z = pack4_fp8_e4m3_f32(qf(h1[0]), qf(h1[1]), qf(h1[2]), qf(h1[3]));
+    out.w = pack4_fp8_e4m3_f32(qf(h1[4]), qf(h1[5]), qf(h1[6]), qf(h1[7]));
+    return out;
+}
+
+__device__ __forceinline__ float amax8_f16(uint4 r) {
+    const __half* h = reinterpret_cast<const __half*>(&r);
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(__half2float(h[i])));
+    return m;
+}
+#endif
+
+// Native gfx12 FP8 (e4m3) grouped WMMA GEMM with block-128 weight scales and on-the-fly block-128 X quantization.
+// Supports (BM=64, BN=128, WM=2, WN=2) and (BM=16, BN=128, WM=1, WN=4), both 128 threads (4 warps), BK=128.
+template<int BM, int BN, int WM, int WN>
+__global__ void __launch_bounds__(WM * WN * 32)
+fp8_wmma_gfx12_grouped_kernel(Fp8W128GroupDevArgs args, int N, int K) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int BK = 128;
+    constexpr int MT = (BM / WM) / 16;
+    constexpr int NT = (BN / WN) / 16;
+    const int by = (int) blockIdx.y;
+    int gi = 0;
+    while (gi + 1 < args.n && by >= args.item[gi + 1].tile_y0) ++gi;
+    const Fp8W128GroupDevItem& it = args.item[gi];
+    const int T = it.T;
+    const int m0 = (by - it.tile_y0) * BM;
+    const int n0 = (int) blockIdx.x * BN;
+    if (m0 >= T || n0 >= N) return;
+
+    __shared__ __align__(16) uint8_t As[BM][BK];
+    __shared__ __align__(16) uint8_t Bs[BN][BK];
+    __shared__ float xs[BM];
+    __shared__ float ws[BN];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp / WN;
+    const int wn = warp % WN;
+    const int m_warp = wm * (BM / WM);
+    const int n_warp = wn * (BN / WN);
+    const int l_row = lane & 15;
+    const int l_hk = (lane >> 4) * 8;
+    const int d_col = lane & 15;
+    const int d_r0 = (lane >> 4) * 8;
+
+    fp8_g_v8f32 acc_tot[MT][NT];
+#pragma unroll
+    for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+        for (int nj = 0; nj < NT; ++nj)
+            acc_tot[mi][nj] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const int nkb = K / BK;
+    for (int kb = 0; kb < nkb; ++kb) {
+        const int k0 = kb * BK;
+
+        // 1. Load & quantize X [BM, 128] FP16 -> FP8 into XOR-swizzled As[BM][128] + xs[BM]
+        if constexpr (BM == 64) {
+            const int r = tid >> 1;
+            const int seg = tid & 1;   // 0: k 0..63, 1: k 64..127
+            const int gr = m0 + r;
+            uint4 raw[8];
+            if (gr < T) {
+                const uint4* xp = reinterpret_cast<const uint4*>(it.X + (size_t) gr * K + k0 + seg * 64);
+#pragma unroll
+                for (int u = 0; u < 8; ++u) raw[u] = xp[u];
+            } else {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) raw[u] = {0u, 0u, 0u, 0u};
+            }
+            float amax = 0.0f;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) amax = fmaxf(amax, amax8_f16(raw[u]));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            if (seg == 0) xs[r] = amax * (1.0f / 448.0f);
+            const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int blk = seg * 4 + u;
+                const int swz = (blk ^ (r & 7)) * 16;
+                *reinterpret_cast<uint4*>(&As[r][swz]) = quant16_f16_to_fp8(raw[2 * u], raw[2 * u + 1], inv);
+            }
+        } else {
+            // BM == 16: 8 threads per row, each thread handles 16 FP16s (1 uint4 of FP8)
+            const int r = tid >> 3;
+            const int seg = tid & 7;
+            const int gr = m0 + r;
+            uint4 r0 = {0u, 0u, 0u, 0u}, r1 = {0u, 0u, 0u, 0u};
+            if (gr < T) {
+                const uint4* xp = reinterpret_cast<const uint4*>(it.X + (size_t) gr * K + k0 + seg * 16);
+                r0 = xp[0];
+                r1 = xp[1];
+            }
+            float amax = fmaxf(amax8_f16(r0), amax8_f16(r1));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+            if (seg == 0) xs[r] = amax * (1.0f / 448.0f);
+            const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+            const int swz = (seg ^ (r & 7)) * 16;
+            *reinterpret_cast<uint4*>(&As[r][swz]) = quant16_f16_to_fp8(r0, r1, inv);
+        }
+
+        // 2. Load W [128, 128] FP8 into XOR-swizzled Bs[128][128] + ws[128] (1 row per thread, burst-loaded)
+        {
+            const int gn = n0 + tid;
+            if (gn < N) {
+                const uint4* wp = reinterpret_cast<const uint4*>(it.W + (size_t) gn * K + k0);
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int swz = (u ^ (tid & 7)) * 16;
+                    *reinterpret_cast<uint4*>(&Bs[tid][swz]) = wp[u];
+                }
+                ws[tid] = it.Ws[(size_t) gn * nkb + kb];
+            } else {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const int swz = (u ^ (tid & 7)) * 16;
+                    *reinterpret_cast<uint4*>(&Bs[tid][swz]) = {0u, 0u, 0u, 0u};
+                }
+                ws[tid] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // 3. Compute 8 x 16-K FP8 WMMA steps into block accumulator, then scale-accumulate
+        fp8_g_v8f32 acc_blk[MT][NT];
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+            for (int nj = 0; nj < NT; ++nj)
+                acc_blk[mi][nj] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        __builtin_amdgcn_s_setprio(1);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            fp8_g_v2i32 a[MT], b[NT];
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                const int ar = m_warp + mi * 16 + l_row;
+                a[mi] = *reinterpret_cast<const fp8_g_v2i32*>(&As[ar][((u ^ (ar & 7)) * 16) + l_hk]);
+            }
+#pragma unroll
+            for (int nj = 0; nj < NT; ++nj) {
+                const int br = n_warp + nj * 16 + l_row;
+                b[nj] = *reinterpret_cast<const fp8_g_v2i32*>(&Bs[br][((u ^ (br & 7)) * 16) + l_hk]);
+            }
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+                for (int nj = 0; nj < NT; ++nj)
+                    acc_blk[mi][nj] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[mi], b[nj], acc_blk[mi][nj]);
+        }
+        __builtin_amdgcn_s_setprio(0);
+
+        float sw[NT];
+#pragma unroll
+        for (int nj = 0; nj < NT; ++nj) sw[nj] = ws[n_warp + nj * 16 + d_col];
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float sx = xs[m_warp + mi * 16 + d_r0 + i];
+#pragma unroll
+                for (int nj = 0; nj < NT; ++nj)
+                    acc_tot[mi][nj][i] = fmaf(acc_blk[mi][nj][i], sx * sw[nj], acc_tot[mi][nj][i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 4. Epilogue: store FP32 Y
+#pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int gr = m0 + m_warp + mi * 16 + d_r0 + i;
+            if (gr >= T) continue;
+            float* yp = it.Y + (size_t) gr * N;
+#pragma unroll
+            for (int nj = 0; nj < NT; ++nj) {
+                const int gc = n0 + n_warp + nj * 16 + d_col;
+                if (gc < N) yp[gc] = acc_tot[mi][nj][i];
+            }
+        }
+    }
+#else
+    (void) args; (void) N; (void) K;
+#endif
+}
+#endif
+
 void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
     if (n <= 0 || N <= 0) return;
 #if defined(__HIPCC__)
@@ -1746,6 +1975,39 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
     }
 #endif
     for (int i = 0; i < n; ++i) f16(items[i].X, items[i].W, items[i].Y, items[i].T, N, K);
+}
+
+void Gemm::fp8_w128_grouped(const Fp8W128GroupItem* items, int n, int64_t N, int64_t K) {
+    if (n <= 0 || N <= 0 || K <= 0) return;
+#if defined(__HIPCC__)
+    const cudaStream_t s = (cudaStream_t) stream_;
+    Fp8W128GroupItem b_big[16], b_sml[16];
+    int n_big = 0, n_sml = 0;
+    for (int i = 0; i < n && i < 16; ++i) {
+        if (items[i].T <= 0) continue;
+        if (items[i].T >= 32) b_big[n_big++] = items[i];
+        else b_sml[n_sml++] = items[i];
+    }
+    auto dispatch = [&](const Fp8W128GroupItem* b, int nb, int bm) {
+        if (nb <= 0) return;
+        Fp8W128GroupDevArgs args{};
+        args.n = nb;
+        int ty = 0;
+        for (int i = 0; i < nb; ++i) {
+            args.item[i] = {b[i].X, b[i].W, b[i].Ws, b[i].Y, (int) b[i].T, ty};
+            ty += (int) ((b[i].T + bm - 1) / bm);
+        }
+        const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ty);
+        if (bm == 64)
+            fp8_wmma_gfx12_grouped_kernel<64, 128, 2, 2><<<grid, 128, 0, s>>>(args, (int) N, (int) K);
+        else
+            fp8_wmma_gfx12_grouped_kernel<16, 128, 1, 4><<<grid, 128, 0, s>>>(args, (int) N, (int) K);
+    };
+    dispatch(b_big, n_big, 64);
+    dispatch(b_sml, n_sml, 16);
+#else
+    (void) items; (void) n; (void) N; (void) K;
+#endif
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,

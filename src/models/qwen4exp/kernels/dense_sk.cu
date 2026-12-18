@@ -30,6 +30,20 @@ namespace {
 constexpr int kRowsPerCta = 8;   // a warp a row
 constexpr int kQ81B = 36;        // q8_1 block: half2 (d, sum), 32 codes
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+__device__ __forceinline__ uint4 dense_stream16(const void* p) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+    const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(p);
+    return make_uint4(__builtin_nontemporal_load(q + 0), __builtin_nontemporal_load(q + 1),
+                      __builtin_nontemporal_load(q + 2), __builtin_nontemporal_load(q + 3));
+#endif
+}
+#endif
+
 // The lanes' share of a row: CH 16-byte chunks (NBL = CH / 2 blocks).  K = 4096: lane L holds logical warp
 // (q, h)'s chunk c = L / 4 (h = L % 4) whole; K = 2048: lanes 2 G and 2 G + 1 split chunk-quarter G's four blocks.
 // A logical warp's chain runs through its lanes in order: step(L) is the lane's place in it, pred(L) the lane before.
@@ -62,6 +76,9 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     // doubling workgroup occupancy on RDNA3/4 (64 KiB LDS/CU) with identical weight memory traffic.
     __shared__ __align__(16) int8_t codes[TB][K];
     __shared__ float dsc[TB][NB];
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    __shared__ int smem_dot[kRowsPerCta][NB];
+#endif
     __shared__ float part[kRowsPerCta][TB][32];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     // blockIdx.y: the window's tile of T columns (a column's dots and sums are its own: its bits do not depend on the tile)
@@ -71,11 +88,20 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
     uint4 wv[CH];
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    // Issue all CH coalesced 512-byte nontemporal weight loads in flight simultaneously (no serial LDS transpose stalls).
+    if (g < n0 + n1) {
+        const uint4* wr4 = reinterpret_cast<const uint4*>(wm + (size_t) row * K);
+#pragma unroll
+        for (int c = 0; c < CH; ++c) wv[c] = dense_stream16(wr4 + c * 32 + lane);
+    }
+#else
     if (g < n0 + n1) {
         const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * CH * 16;
 #pragma unroll
         for (int i = 0; i < CH; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
     }
+#endif
     const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
     pdl_wait();
     pdl_launch_dependents();
@@ -93,12 +119,40 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
             uint4 a0, a1;
             a0.x = q[0]; a0.y = q[1]; a0.z = q[2]; a0.w = q[3];
             a1.x = q[4]; a1.y = q[5]; a1.z = q[6]; a1.w = q[7];
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+            uint4* c4 = reinterpret_cast<uint4*>(codes[tt]);
+            c4[2 * b] = a0;
+            c4[2 * b + 1] = a1;
+#else
             *reinterpret_cast<uint4*>(&codes[tt][C::chunk_off(b / NBL, 2 * (b % NBL))]) = a0;
             *reinterpret_cast<uint4*>(&codes[tt][C::chunk_off(b / NBL, 2 * (b % NBL) + 1)]) = a1;
+#endif
         }
         __syncthreads();
         if (g < n0 + n1) {
             int dot[TB][NBL];
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#pragma unroll
+            for (int tt = 0; tt < TB; ++tt) {
+                if (tt < nt) {
+                    const uint4* c4 = reinterpret_cast<const uint4*>(codes[tt]);
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) {
+                        const uint4 a = c4[c * 32 + lane];
+                        const uint4 b = wv[c];
+                        int s = __dp4a((int) b.x, (int) a.x, 0);
+                        s = __dp4a((int) b.y, (int) a.y, s);
+                        s = __dp4a((int) b.z, (int) a.z, s);
+                        s = __dp4a((int) b.w, (int) a.w, s);
+                        s += __shfl_xor_sync(0xffffffffu, s, 1);
+                        if ((lane & 1) == 0) smem_dot[warp][c * 16 + (lane >> 1)] = s;
+                    }
+                    __syncwarp();
+#pragma unroll
+                    for (int k = 0; k < NBL; ++k) dot[tt][k] = smem_dot[warp][lane * NBL + k];
+                }
+            }
+#else
 #pragma unroll
             for (int tt = 0; tt < TB; ++tt) {
                 if (tt < nt) {
@@ -119,6 +173,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                     }
                 }
             }
+#endif
             float acc[TB];
 #pragma unroll
             for (int tt = 0; tt < TB; ++tt) acc[tt] = 0.0f;

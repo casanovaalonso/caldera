@@ -3160,7 +3160,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
                 const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
                 int v = DP4A(int(wq[i].x), u[0], DP4A(int(wq[i].y), u[1], DP4A(int(wq[i].z), u[2], DP4A(int(wq[i].w), u[3], 0))));
                 const float dx = __low2float(xb->ds);
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
                 acc[c] = fmaf(dx, float(v), acc[c]);
 #else
                 v += __shfl_xor_sync(0xffffffffu, v, 1);
@@ -3177,7 +3177,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     const float sc = valid ? __ldg(m.s[k] + row) : 0.0f;
 #pragma unroll
     for (int c = 0; c < NC; ++c) {   // lane i holds chain i: (c0 + c1) + (c2 + c3)
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
         float a = acc[c];
         a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1));
         a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2));

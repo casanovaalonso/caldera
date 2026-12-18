@@ -954,6 +954,9 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const LW lw(lane, n);
     const int nb = n_in / kHad;
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    const int W = n >> 1;
+    const int w_r = lane >> 2;
+    const int w_c = lane & 3;
     const int l_r = lane & 15, l_h = lane >> 4;
     const int tok = NARROW ? (l_r & 3) : (l_r & 7);
     const bool is_lo = NARROW ? ((l_r & 4) != 0) : (l_r >= 8);
@@ -962,8 +965,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const float* __restrict__ inv = x.inv + (row0 + min(tok, nc - 1)) * (size_t) nb;
     // Reuse this warp's 512-byte part[8][16] slice as 16x8 uint32 LDS transpose scratch (zero extra LDS).
     uint32_t (* const sa)[8] = reinterpret_cast<uint32_t (*)[8]>(part);
-    const int w_r = lane >> 2;
-    const int w_c0 = (lane & 3) ^ (w_r & 4);
+    const int w_c0 = w_c ^ (w_r & 4);
     const int w_c1 = w_c0 ^ 4;
     const int r_c = (l_r & 4) ^ (l_h << 2);
     basalt::gpu::wmma_v8f32 r_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -974,30 +976,58 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll 1
         for (int half = 0; half < 2; ++half) {
             const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
-            uint32_t w[4][LW::NW];
             uint4 xv[4];
+            if (W <= 32) {
+                uint32_t tw[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < 4; ++i)
+                    tw[i] = (lane < W) ? __builtin_nontemporal_load(th + (size_t) i * (size_t) n + lane) : 0u;
 #pragma unroll
-                for (int j = 0; j < LW::NW; ++j)
-                    w[i][j] = __builtin_nontemporal_load(th + (size_t) i * (size_t) n + lw.idx[j]);
+                for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t wi[LW::NW];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                uint32_t a[4];
-                lw.frag(w[i], mult, mask0, mask1, a);
-                sa[w_r][w_c0] = a[0];
-                sa[w_r + 8][w_c0] = a[1];
-                sa[w_r][w_c1] = a[2];
-                sa[w_r + 8][w_c1] = a[3];
-                __builtin_amdgcn_wave_barrier();
-                const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[l_r][r_c]);
-                basalt::gpu::wmma_v8f16 va;
-                __builtin_memcpy(&va, &va_u4, 16);
-                basalt::gpu::wmma_v8f16 vb;
-                __builtin_memcpy(&vb, &xv[i], 16);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+                    for (int j = 0; j < LW::NW; ++j) wi[j] = __shfl(tw[i], lw.idx[j], 32);
+                    uint32_t a[4];
+                    lw.frag(wi, mult, mask0, mask1, a);
+                    sa[w_r][w_c0] = a[0];
+                    sa[w_r + 8][w_c0] = a[1];
+                    sa[w_r][w_c1] = a[2];
+                    sa[w_r + 8][w_c1] = a[3];
+                    __builtin_amdgcn_wave_barrier();
+                    const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[l_r][r_c]);
+                    basalt::gpu::wmma_v8f16 va;
+                    __builtin_memcpy(&va, &va_u4, 16);
+                    basalt::gpu::wmma_v8f16 vb;
+                    __builtin_memcpy(&vb, &xv[i], 16);
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+                }
+            } else {
+                uint32_t w[4][LW::NW];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j)
+                        w[i][j] = __builtin_nontemporal_load(th + (size_t) i * (size_t) n + lw.idx[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t a[4];
+                    lw.frag(w[i], mult, mask0, mask1, a);
+                    sa[w_r][w_c0] = a[0];
+                    sa[w_r + 8][w_c0] = a[1];
+                    sa[w_r][w_c1] = a[2];
+                    sa[w_r + 8][w_c1] = a[3];
+                    __builtin_amdgcn_wave_barrier();
+                    const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[l_r][r_c]);
+                    basalt::gpu::wmma_v8f16 va;
+                    __builtin_memcpy(&va, &va_u4, 16);
+                    basalt::gpu::wmma_v8f16 vb;
+                    __builtin_memcpy(&vb, &xv[i], 16);
+                    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+                }
             }
         }
         const float s = __ldg(inv + b);
@@ -1326,6 +1356,7 @@ struct DqMat {
     const __half* suh;
     const __half* svh;
     uint16_t* dst;
+    float* scales;
     int n_in, n_out, row_mul, row_add;
     int nkb, blocks, base;   // input blocks, tiles, and this matrix's first tile in the launch
 };
@@ -1359,7 +1390,7 @@ __device__ __forceinline__ int dq_sm_idx(int r, int c) {
 #endif
 }
 
-template<int K2, int N>
+template<int K2, int N, bool FP8 = false>
 __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     const uint32_t* __restrict__ w = M.w;
     const __half* __restrict__ suh = M.suh;
@@ -1429,6 +1460,65 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
         for (int m = 0; m < 32; ++m) sm[dq_sm_idx(r0 + (m & 7), c0 + (m >> 3) * 32)] = v[m];
     }
     __syncthreads();
+    if constexpr (FP8) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        // Write final dequantized floats back into sm[] in place (zero extra VGPRs), then 1 warp/row coalesced FP8 store.
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = t + kDqT * i;
+            const int k = idx & 127, j = idx >> 7;
+            float v[16];
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                v[m] = sm[dq_sm_idx(8 * m + j, k)];
+                v[8 + m] = sm[dq_sm_idx(kDqHalf + 8 * m + j, k)];
+            }
+            dq_bfly<8>(v);
+            dq_bfly<8>(v + 8);
+            const int c = kb * kHad + k;
+            const float sc = 0.0078125f * __half2float(suh[c]);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int r_loc = 8 * m + j;
+                const int r = nb * kHad + r_loc;
+                const float a = v[m], b = v[8 + m];
+                sm[dq_sm_idx(r_loc, k)] = (a + b) * sc * __half2float(svh[r]);
+                sm[dq_sm_idx(r_loc + kDqHalf, k)] = (a - b) * sc * __half2float(svh[r + kDqHalf]);
+            }
+        }
+        __syncthreads();
+        const int warp = t >> 5;
+        constexpr int nwarps = kDqT >> 5;
+        uint8_t* const dst_u8 = reinterpret_cast<uint8_t*>(dst);
+        float* const sc_out = M.scales;
+        const int nkb = M.nkb;
+        const int c_off = kb * kHad + lane * 4;
+#pragma unroll
+        for (int r_loc = warp; r_loc < kHad; r_loc += nwarps) {
+            const float v0 = sm[dq_sm_idx(r_loc, lane * 4 + 0)];
+            const float v1 = sm[dq_sm_idx(r_loc, lane * 4 + 1)];
+            const float v2 = sm[dq_sm_idx(r_loc, lane * 4 + 2)];
+            const float v3 = sm[dq_sm_idx(r_loc, lane * 4 + 3)];
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+            const float q0 = fmaxf(-448.0f, fminf(448.0f, v0 * inv));
+            const float q1 = fmaxf(-448.0f, fminf(448.0f, v1 * inv));
+            const float q2 = fmaxf(-448.0f, fminf(448.0f, v2 * inv));
+            const float q3 = fmaxf(-448.0f, fminf(448.0f, v3 * inv));
+            uint32_t packed = __builtin_amdgcn_cvt_pk_fp8_f32(q0, q1, 0u, false);
+            packed = __builtin_amdgcn_cvt_pk_fp8_f32(q2, q3, packed, true);
+            const int out_row = row_mul * (nb * kHad + r_loc) + row_add;
+            *reinterpret_cast<uint32_t*>(dst_u8 + (size_t) out_row * n_in + c_off) = packed;
+            if (lane == 0) sc_out[(size_t) out_row * nkb + kb] = amax * (1.0f / 448.0f);
+        }
+#endif
+        return;
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {   // an input's 16 outputs 8 apart: stages 8 to 32, then 64, the scales, the rounding
         const int idx = t + kDqT * i;
@@ -1457,24 +1547,24 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     }
 }
 
-template<int K2, int N>
+template<int K2, int N, bool FP8 = false>
 __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
     int i = 0;   // the matrix this tile belongs to (the launch's tiles are one flat list)
     while (i + 1 < a.nm && blockIdx.x >= a.m[i].base + a.m[i].blocks) ++i;
     const DqMat& M = a.m[i];
     const int idx = (int) blockIdx.x - M.base;
-    exl3_dequant_stage<K2, N>(M, idx % M.nkb, idx / M.nkb);
+    exl3_dequant_stage<K2, N, FP8>(M, idx % M.nkb, idx / M.nkb);
 }
 
 // the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory (per device)
-template<int K2, int N>
+template<int K2, int N, bool FP8 = false>
 void set_smem() {
 #if !defined(__HIPCC__)
     int dev = 0;
     (void) cudaGetDevice(&dev);
     static std::atomic<uint64_t> done_mask{0};
     if (dev >= 0 && dev < 64 && (done_mask.load(std::memory_order_acquire) & (1ull << dev))) return;
-    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N, FP8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) kDqSmem);
     check("exl3 dequantizer shared memory");
     if (dev >= 0 && dev < 64) done_mask.fetch_or(1ull << dev, std::memory_order_release);
@@ -1564,6 +1654,7 @@ size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
 // Matrices of one type in the original basis: matrix m's row r is dst row (r * row_mul + row_add), n_in values, laid
 // out as one flat list of (input block, output block) tiles.
+template<bool FP8 = false>
 void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     int base = 0;
     for (int i = 0; i < nm; ++i) {
@@ -1579,8 +1670,8 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
         switch (cpu::stq_pair_n(type)) {
 #define X(N)                                                                                        \
     case N:                                                                                         \
-        set_smem<0, N>();                                                                           \
-        exl3_dequant_kernel<0, N><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                        \
+        set_smem<0, N, FP8>();                                                                      \
+        exl3_dequant_kernel<0, N, FP8><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                   \
         break;
             STQ_PAIR_RATES(X)
 #undef X
@@ -1592,8 +1683,8 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     switch (cpu::exl3_k2(type)) {
 #define X(K2)                                                                                 \
     case K2:                                                                                  \
-        set_smem<K2, 0>();                                                                    \
-        exl3_dequant_kernel<K2, 0><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                 \
+        set_smem<K2, 0, FP8>();                                                               \
+        exl3_dequant_kernel<K2, 0, FP8><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);            \
         break;
         EXL3_RATES(X)
 #undef X
@@ -1902,6 +1993,48 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_gu_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst_fp8,
+                               float* const* dst_scales, int n, void* stream) {
+    if (n <= 0) return;
+    n = std::min(n, kDqBatch);
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    DqArgs a{};
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = (const uint8_t*) blobs[i];
+        const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
+        for (int mat = 0; mat < 2; ++mat) {
+            DqMat& M = a.m[2 * i + mat];
+            M.w = (const uint32_t*) (b + (mat ? L.up_off : 0));
+            M.suh = vec + (mat ? ne + nf : 0);
+            M.svh = vec + ne + (mat ? ne + nf : 0);
+            M.dst = reinterpret_cast<uint16_t*>(dst_fp8[i]);
+            M.scales = dst_scales[i];
+            M.n_in = ne; M.n_out = nf; M.row_mul = 2; M.row_add = mat;
+        }
+    }
+    dequant_matrices<true>(L.gu_type, a, 2 * n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_down_fp8_multi(const NativeExpertLayout& L, const void* const* blobs, uint8_t* const* dst_fp8,
+                                 float* const* dst_scales, int n, void* stream) {
+    if (n <= 0) return;
+    n = std::min(n, kDqBatch);
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    DqArgs a{};
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* b = (const uint8_t*) blobs[i];
+        const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf)) + 2 * (ne + nf);
+        DqMat& M = a.m[i];
+        M.w = (const uint32_t*) (b + L.down_off);
+        M.suh = vec;
+        M.svh = vec + nf;
+        M.dst = reinterpret_cast<uint16_t*>(dst_fp8[i]);
+        M.scales = dst_scales[i];
+        M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
+    }
+    dequant_matrices<true>(L.d_type, a, n, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels
