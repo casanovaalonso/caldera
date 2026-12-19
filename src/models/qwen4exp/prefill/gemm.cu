@@ -1020,6 +1020,222 @@ bool hip_is_gfx103(int dev) {
 }
 
 template <bool IsBF16>
+__device__ __forceinline__ void gfx103_load4(const uint16_t* p, int64_t rem_k, bool aligned8, float out[4]) {
+    if (aligned8 && rem_k >= 4) {
+        const uint2 v = *reinterpret_cast<const uint2*>(p);
+        if constexpr (IsBF16) {
+            const uint32_t b0 = (v.x & 0xffffu) << 16;
+            const uint32_t b1 = (v.x & 0xffff0000u);
+            const uint32_t b2 = (v.y & 0xffffu) << 16;
+            const uint32_t b3 = (v.y & 0xffff0000u);
+            __builtin_memcpy(&out[0], &b0, 4);
+            __builtin_memcpy(&out[1], &b1, 4);
+            __builtin_memcpy(&out[2], &b2, 4);
+            __builtin_memcpy(&out[3], &b3, 4);
+        } else {
+            __half2 h0, h1;
+            __builtin_memcpy(&h0, &v.x, 4);
+            __builtin_memcpy(&h1, &v.y, 4);
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            out[0] = f0.x;
+            out[1] = f0.y;
+            out[2] = f1.x;
+            out[3] = f1.y;
+        }
+        return;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i < rem_k) {
+            if constexpr (IsBF16) {
+                const uint32_t b = (uint32_t) p[i] << 16;
+                __builtin_memcpy(&out[i], &b, 4);
+            } else {
+                out[i] = __half2float(*reinterpret_cast<const __half*>(&p[i]));
+            }
+        } else {
+            out[i] = 0.0f;
+        }
+    }
+}
+
+template <int BM, int BN, int BK, bool IsBF16>
+__global__ void __launch_bounds__((BM / 4) * (BN / 4))
+f16_tiled_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                        float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                        float beta, bool aligned8) {
+    constexpr int STR = BK + 4;
+    __shared__ __align__(16) float As[BM * STR];
+    __shared__ __align__(16) float Bs[BN * STR];
+    const int tid = (int) threadIdx.x;
+    const int tx = tid & ((BN / 4) - 1);
+    const int ty = tid / (BN / 4);
+    const int64_t t0 = (int64_t) blockIdx.y * BM;
+    const int64_t n0 = (int64_t) blockIdx.x * BN;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = 0.0f;
+
+    const int lr = tid >> 2;
+    const int lc = (tid & 3) * 4;
+    constexpr int NTH = (BM / 4) * (BN / 4);
+    constexpr int ROWS_PER_STEP = NTH / (BK / 4);
+
+    for (int64_t kt = 0; kt < K; kt += BK) {
+        const int64_t rem = K - kt - lc;
+        #pragma unroll
+        for (int r = lr; r < BM; r += ROWS_PER_STEP) {
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (t0 + r < T && rem > 0) {
+                gfx103_load4<IsBF16>(X + (t0 + r) * K + kt + lc, rem, aligned8, v);
+            }
+            *reinterpret_cast<float4*>(&As[r * STR + lc]) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+        #pragma unroll
+        for (int r = lr; r < BN; r += ROWS_PER_STEP) {
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (n0 + r < N && rem > 0) {
+                gfx103_load4<IsBF16>(W + (n0 + r) * K + kt + lc, rem, aligned8, v);
+            }
+            *reinterpret_cast<float4*>(&Bs[r * STR + lc]) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[(ty * 4 + i) * STR + k];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[(tx * 4 + j) * STR + k];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t t = t0 + ty * 4 + i;
+        if (t >= T) continue;
+        float* yr = Y + t * ldy;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t n = n0 + tx * 4 + j;
+            if (n < N) {
+                yr[n] = (beta == 0.0f) ? acc[i][j] : (acc[i][j] + beta * yr[n]);
+            }
+        }
+    }
+}
+
+template <int BM, int BN, int BK>
+__global__ void __launch_bounds__((BM / 4) * (BN / 4))
+f16_tiled_gfx103_grouped_kernel(F16GroupDevArgs args, int N, int K, bool aligned8) {
+    constexpr int STR = BK + 4;
+    __shared__ __align__(16) float As[BM * STR];
+    __shared__ __align__(16) float Bs[BN * STR];
+    const int tid = (int) threadIdx.x;
+    const int tx = tid & ((BN / 4) - 1);
+    const int ty = tid / (BN / 4);
+    const int by = (int) blockIdx.y;
+
+    int idx = 0;
+    for (int i = 1; i < args.n; ++i) {
+        if (by >= args.item[i].ty0) idx = i;
+    }
+    const auto& it = args.item[idx];
+    const int T = it.T;
+    const int64_t t0 = (int64_t) (by - it.ty0) * BM;
+    const int64_t n0 = (int64_t) blockIdx.x * BN;
+    const uint16_t* __restrict__ X = it.X;
+    const uint16_t* __restrict__ W = it.W;
+    float* __restrict__ Y = it.Y;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc[i][j] = 0.0f;
+
+    const int lr = tid >> 2;
+    const int lc = (tid & 3) * 4;
+    constexpr int NTH = (BM / 4) * (BN / 4);
+    constexpr int ROWS_PER_STEP = NTH / (BK / 4);
+
+    for (int kt = 0; kt < K; kt += BK) {
+        const int rem = K - kt - lc;
+        #pragma unroll
+        for (int r = lr; r < BM; r += ROWS_PER_STEP) {
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (t0 + r < T && rem > 0) {
+                gfx103_load4<false>(X + (t0 + r) * K + kt + lc, rem, aligned8, v);
+            }
+            *reinterpret_cast<float4*>(&As[r * STR + lc]) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+        #pragma unroll
+        for (int r = lr; r < BN; r += ROWS_PER_STEP) {
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (n0 + r < N && rem > 0) {
+                gfx103_load4<false>(W + (n0 + r) * K + kt + lc, rem, aligned8, v);
+            }
+            *reinterpret_cast<float4*>(&Bs[r * STR + lc]) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            float a[4], b[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[(ty * 4 + i) * STR + k];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[(tx * 4 + j) * STR + k];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t t = t0 + ty * 4 + i;
+        if (t >= T) continue;
+        float* yr = Y + t * N;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t n = n0 + tx * 4 + j;
+            if (n < N) yr[n] = acc[i][j];
+        }
+    }
+}
+
+template <bool IsBF16>
+void launch_f16_tiled_gfx103(const uint16_t* X, const uint16_t* W, float* Y,
+                             int64_t T, int64_t N, int64_t K, int64_t ldy,
+                             float beta, cudaStream_t s) {
+    const bool aligned8 = ((K & 3) == 0) && (((uintptr_t) X & 7) == 0) && (((uintptr_t) W & 7) == 0);
+    if (T <= 32) {
+        const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 31) / 32));
+        f16_tiled_gfx103_kernel<32, 64, 16, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, T, N, K, ldy, beta, aligned8);
+    } else {
+        const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
+        f16_tiled_gfx103_kernel<64, 64, 16, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, T, N, K, ldy, beta, aligned8);
+    }
+}
+
+template <bool IsBF16>
 __global__ void f16_fallback_gfx103_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
                                            float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                                            float beta) {
@@ -1541,8 +1757,16 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         return;
     }
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if ((type == CUDA_R_16F || type == CUDA_R_16BF) && hip_is_gfx103(device_)) {
+        const cudaStream_t s = (cudaStream_t) stream_;
+        if (type == CUDA_R_16BF)
+            launch_f16_tiled_gfx103<true>(X, W, Y, T, N, K, ldy, beta, s);
+        else
+            launch_f16_tiled_gfx103<false>(X, W, Y, T, N, K, ldy, beta, s);
+        return;
+    }
     if ((type == CUDA_R_16F || type == CUDA_R_16BF) &&
-        (hip_is_gfx11(device_) || hip_is_gfx12(device_) || hip_is_gfx103(device_)) && (K % 32) == 0 &&
+        (hip_is_gfx11(device_) || hip_is_gfx12(device_)) && (K % 32) == 0 &&
         ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 && (beta == 0.0f || beta == 1.0f)) {
         const cudaStream_t s = (cudaStream_t) stream_;
         const bool is12 = hip_is_gfx12(device_);
@@ -1550,14 +1774,6 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
             launch_wmma_gfx11<true>(X, W, Y, T, N, K, ldy, beta, workspace_, ws_bytes_, s, is12);
         else
             launch_wmma_gfx11<false>(X, W, Y, T, N, K, ldy, beta, workspace_, ws_bytes_, s, is12);
-        return;
-    }
-    if (hip_is_gfx103(device_)) {
-        const dim3 grid((unsigned) ((N + 255) / 256), (unsigned) T);
-        if (type == CUDA_R_16BF)
-            f16_fallback_gfx103_kernel<true><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, beta);
-        else
-            f16_fallback_gfx103_kernel<false><<<grid, 256, 0, (cudaStream_t) stream_>>>(X, W, Y, T, N, K, ldy, beta);
         return;
     }
     hip_lt_gemm((cublasLtHandle_t) lt_, (cudaDataType_t) type, N, T, K, W, X, Y, ldy, beta, workspace_, ws_bytes_,
@@ -1911,7 +2127,49 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
 #if defined(__HIPCC__)
     int dev = 0;
     (void) cudaGetDevice(&dev);
-    if (n > 1 && n <= 16 && (hip_is_gfx11(dev) || hip_is_gfx12(dev) || hip_is_gfx103(dev)) && (K % 32) == 0 && K > 0) {
+    if (n > 1 && n <= 16 && hip_is_gfx103(dev) && K > 0) {
+        const cudaStream_t s = (cudaStream_t) stream_;
+        bool aligned8 = (K & 3) == 0;
+        if (aligned8) {
+            for (int i = 0; i < n; ++i) {
+                if (items[i].T <= 0) continue;
+                if ((((uintptr_t) items[i].X | (uintptr_t) items[i].W) & 7u) != 0) {
+                    aligned8 = false;
+                    break;
+                }
+            }
+        }
+        F16GroupItem b0[16], b1[16];
+        int n0 = 0, n1 = 0;
+        for (int i = 0; i < n; ++i) {
+            if (items[i].T <= 0) continue;
+            if (items[i].T > 32) b0[n0++] = items[i];
+            else b1[n1++] = items[i];
+        }
+        auto dispatch_gfx103 = [&](const F16GroupItem* b, int nb, int bm, int nth) {
+            if (nb <= 0) return;
+            if (nb == 1) {
+                launch_f16_tiled_gfx103<false>(b[0].X, b[0].W, b[0].Y, b[0].T, N, K, N, 0.0f, s);
+                return;
+            }
+            F16GroupDevArgs args{};
+            args.n = nb;
+            int ty = 0;
+            for (int i = 0; i < nb; ++i) {
+                args.item[i] = {b[i].X, b[i].W, b[i].Y, (int) b[i].T, ty};
+                ty += (int) ((b[i].T + bm - 1) / bm);
+            }
+            const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ty);
+            if (bm == 64)
+                f16_tiled_gfx103_grouped_kernel<64, 64, 16><<<grid, nth, 0, s>>>(args, (int) N, (int) K, aligned8);
+            else
+                f16_tiled_gfx103_grouped_kernel<32, 64, 16><<<grid, nth, 0, s>>>(args, (int) N, (int) K, aligned8);
+        };
+        dispatch_gfx103(b0, n0, 64, 256);
+        dispatch_gfx103(b1, n1, 32, 128);
+        return;
+    }
+    if (n > 1 && n <= 16 && (hip_is_gfx11(dev) || hip_is_gfx12(dev)) && (K % 32) == 0 && K > 0) {
         bool aligned = true;
         for (int i = 0; i < n; ++i) {
             if (items[i].T <= 0) continue;
