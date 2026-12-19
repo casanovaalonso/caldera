@@ -741,7 +741,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
             if constexpr (DEC) __builtin_memcpy(ql_v, &ql_k, 32);
 #pragma unroll
             for (int sb = 0; sb < C::kSub; ++sb) {
-#pragma unroll
+#pragma unroll(DEC ? 1 : 8)
                 for (int i = 0; i < 8; ++i) {
                     const int k_row = sb * 16 + half + 2 * i;
                     const __half* kp = Kt + (size_t) k_row * C::kLd + ds * C::SW + ks * 16;
@@ -989,7 +989,7 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                 for (int sb = 0; sb < C::kSub; ++sb) {
                     v2f16 pf_v[8];
                     __builtin_memcpy(pf_v, &pf[sb], 32);
-#pragma unroll
+#pragma unroll(DEC ? 1 : 8)
                     for (int i = 0; i < 8; ++i) {
                         const int d_i = ds * C::SW + dt * 16 + half + 2 * i;
                         const __half* vp = Vt + (size_t) d_i * C::kVLd + sb * 16;
