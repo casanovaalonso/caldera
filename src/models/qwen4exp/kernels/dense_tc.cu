@@ -1526,7 +1526,7 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 
 bool dense_tc_supported(int t, int n_in) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return t == kNativeI8Row && (n_in == 2048 || n_in == 3072 || n_in == 4096);
+    return t == kNativeI8Row && (n_in == 2048 || n_in == 2560 || n_in == 3072 || n_in == 4096 || n_in == 6144);
 #else
     return n_in > 0 && n_in % 512 == 0 &&
            (t == 12 || t == 13 || t == 14 || t == 23 || t == 21 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
@@ -1623,7 +1623,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    return t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 3072 || n_in == 4096);
+    return t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 2560 || n_in == 3072 || n_in == 4096 || n_in == 6144);
 #else
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;

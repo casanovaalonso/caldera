@@ -88,6 +88,11 @@ const Case CASES[] = {
     {"tail IQ3_S", 21, 1536, 999, 110, {0, -1}},
     {"wide IQ3_S", 21, 7168, 512, 110, {0, -1}},
     {"ring IQ3_S", 21, 7680, 999, 110, {0, -1}},
+    // Flash-Next int8-row projections
+    {"FN qkv I8ROW", 1001, 2560, 10240, 32, {-1, -1}},
+    {"FN z I8ROW", 1001, 2560, 6144, 32, {-1, -1}},
+    {"FN out I8ROW", 1001, 6144, 2560, 32, {-1, -1}},
+    {"FN q I8ROW", 1001, 2560, 12288, 32, {-1, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -702,7 +707,7 @@ int main(int argc, char** argv) {
             for (const Case& c : CASES)
                 if (match_cases(c.name, parity_pick)) ok = parity(c, s) && ok;
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}};
+                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}, {48, 49}};
         for (const auto& pr : pairs)
             if (match_cases(CASES[pr[0]].name, parity_pick) || match_cases(CASES[pr[1]].name, parity_pick))
                 ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
@@ -715,12 +720,15 @@ int main(int argc, char** argv) {
                 ok = i8_wide_identity(c, nullptr, s) && ok;
         const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
         const Case* q8 = nullptr; const Case* z8 = nullptr;
+        const Case* fn_q = nullptr; const Case* fn_z = nullptr;
         for (const Case& c : CASES) {
             if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
             if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
             if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
             if (std::strcmp(c.name, "qkv Q8_0") == 0) q8 = &c;
             if (std::strcmp(c.name, "z Q8_0") == 0) z8 = &c;
+            if (std::strcmp(c.name, "FN qkv I8ROW") == 0) fn_q = &c;
+            if (std::strcmp(c.name, "FN z I8ROW") == 0) fn_z = &c;
         }
         if (match_cases(q->name, parity_pick) || match_cases(z->name, parity_pick))
             ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
@@ -728,6 +736,8 @@ int main(int argc, char** argv) {
             ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
         if (match_cases(q8->name, parity_pick) || match_cases(z8->name, parity_pick))
             ok = i8_wide_identity(*q8, z8, s) && ok;   // the Q8_0 GDN qkv and z pair
+        if (match_cases(fn_q->name, parity_pick) || match_cases(fn_z->name, parity_pick))
+            ok = i8_wide_identity(*fn_q, fn_z, s) && ok;   // Flash-Next GDN qkv and z pair
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);

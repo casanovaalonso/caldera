@@ -3408,6 +3408,11 @@ if(BUILD_TESTING)
     target_link_libraries(dense_ops_parity PRIVATE kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME dense_ops_parity COMMAND dense_ops_parity)
 
+    add_executable(flash_next_i8_parity tests/kernels/flash_next_i8_parity.cpp)
+    target_include_directories(flash_next_i8_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(flash_next_i8_parity PRIVATE kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME flash_next_i8_parity COMMAND flash_next_i8_parity)
+
     add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
     target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})

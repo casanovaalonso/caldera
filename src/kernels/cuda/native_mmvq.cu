@@ -3021,17 +3021,22 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
         for (int b = 0; b < B; ++b) {
             if (kb0 + 8 * b >= nb) break;
             const int kbx = kb0 + 8 * b + gi;
+            const bool active = kbx < nb;
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const Q81Block* xb = p.x + (size_t) c * nb + kbx;
-                const int2 u = *reinterpret_cast<const int2*>(xb->qs + 8 * q);
-                const float sc = __fmul_rn(dw[b], __low2float(xb->ds));
-                int v = DP4A(wq[b].x, u.x, DP4A(wq[b].y, u.y, 0));
+                int v = 0;
+                float sc = 0.0f;
+                if (active) {
+                    const Q81Block* xb = p.x + (size_t) c * nb + kbx;
+                    const int2 u = *reinterpret_cast<const int2*>(xb->qs + 8 * q);
+                    sc = __fmul_rn(dw[b], __low2float(xb->ds));
+                    v = DP4A(wq[b].x, u.x, DP4A(wq[b].y, u.y, 0));
+                }
                 v += __shfl_xor_sync(0xffffffffu, v, 2);
                 v += __shfl_xor_sync(0xffffffffu, v, 1);
                 const int v_hi = __shfl_down_sync(0xffffffffu, v, 16);
                 const float sc_hi = __shfl_down_sync(0xffffffffu, sc, 16);
-                acc[c] = fmaf(sc_hi, float(v_hi), fmaf(sc, float(v), acc[c]));
+                if (active) acc[c] = fmaf(sc_hi, float(v_hi), fmaf(sc, float(v), acc[c]));
             }
         }
     }
@@ -3102,7 +3107,11 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     extern __shared__ Q81Block i8row_xs[];
     const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
     const int lane = threadIdx.x & 31, row = (bx - (k == 0 ? 0 : m.end[k - 1])) * 4 + int(threadIdx.x >> 5);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const int n_out = m.n_out[k], nb = n_in / 32, steps = (n_in + 511) / 512;
+#else
     const int n_out = m.n_out[k], nb = n_in / 32, steps = n_in / 512;
+#endif
     const bool valid = row < n_out;
     const int r = valid ? row : n_out - 1;
     const uint8_t* wr = reinterpret_cast<const uint8_t*>(m.w[k] + (size_t) r * n_in) + 16 * lane;
@@ -3115,7 +3124,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
         uint4 wq[B];
 #pragma unroll
         for (int i = 0; i < B; ++i)
-            if (s0 + i < steps) wq[i] = i8_stream16(wr + (size_t) (s0 + i) * 512);
+            if (s0 + i < steps && (s0 + i) * 16 + b < nb) wq[i] = i8_stream16(wr + (size_t) (s0 + i) * 512);
         if (s0 == 0) {
             pdl_launch_dependents();
             pdl_wait();
@@ -3154,14 +3163,19 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
         for (int i = 0; i < B; ++i) {
             if (s0 + i >= steps) break;
             const int kb = (s0 + i) * 16 + b;
+            const bool active = kb < nb;
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const Q81Block* xb = x + (size_t) c * nb + kb;
-                const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
-                int v = DP4A(int(wq[i].x), u[0], DP4A(int(wq[i].y), u[1], DP4A(int(wq[i].z), u[2], DP4A(int(wq[i].w), u[3], 0))));
-                const float dx = __low2float(xb->ds);
+                int v = 0;
+                float dx = 0.0f;
+                if (active) {
+                    const Q81Block* xb = x + (size_t) c * nb + kb;
+                    const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
+                    v = DP4A(int(wq[i].x), u[0], DP4A(int(wq[i].y), u[1], DP4A(int(wq[i].z), u[2], DP4A(int(wq[i].w), u[3], 0))));
+                    dx = __low2float(xb->ds);
+                }
 #if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
-                acc[c] = fmaf(dx, float(v), acc[c]);
+                if (active) acc[c] = fmaf(dx, float(v), acc[c]);
 #else
                 v += __shfl_xor_sync(0xffffffffu, v, 1);
 #pragma unroll
@@ -3227,17 +3241,6 @@ int sm_count() {
 // columns); every shape gives a value the same chain.
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap) {
-    if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
-    // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
-    int shape = 3;
-    if (ncols > 16) {
-        constexpr int sr[3] = {128, 64, 64}, sc[3] = {64, 64, 32};
-        for (int c = 0; c < 3 && shape == 3; ++c) {
-            long blocks = 0;
-            for (int i = 0; i < n_seg; ++i) blocks += (n_out[i] + sr[c] - 1) / sr[c];
-            if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
-        }
-    }
 #if defined(BASALT_BACKEND_HIP)
     static std::atomic<int> hip_major[64];
     int dev = 0;
@@ -3250,10 +3253,23 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
     }
     const int gemv_max_cols = (maj == 12) ? 8 : 3;
     const bool use_gfx11_small = (maj == 11 && ncols > 3 && ncols <= 8);
+    if (n_in % 32 != 0 || (ncols > gemv_max_cols && n_in % 256 != 0))
+        throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
 #else
     constexpr int gemv_max_cols = 3;
     constexpr bool use_gfx11_small = false;
+    if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
 #endif
+    // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
+    int shape = 3;
+    if (ncols > 16) {
+        constexpr int sr[3] = {128, 64, 64}, sc[3] = {64, 64, 32};
+        for (int c = 0; c < 3 && shape == 3; ++c) {
+            long blocks = 0;
+            for (int i = 0; i < n_seg; ++i) blocks += (n_out[i] + sr[c] - 1) / sr[c];
+            if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
+        }
+    }
     const int rows = ncols <= gemv_max_cols ? 4 : use_gfx11_small ? 16 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     int end = 0;
@@ -3340,10 +3356,11 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     validate_stream(stream);
 #if defined(BASALT_BACKEND_HIP)
     constexpr int kI8GemvMaxCols = 8;
+    if (ncols > kI8GemvMaxCols) {
 #else
     constexpr int kI8GemvMaxCols = 3;
-#endif
     if (ncols > kI8GemvMaxCols || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
+#endif
         for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
         return;
     }
@@ -3383,7 +3400,7 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
 
 bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights) {
 #if defined(BASALT_BACKEND_HIP)
-    if (ncols < 1 || ncols > 8 || n_in % 512 != 0 || n_in > 8192 || ((uintptr_t) weights & 15) != 0) return false;
+    if (ncols < 1 || ncols > 8 || n_in <= 0 || n_in % 32 != 0 || n_in > 8192 || ((uintptr_t) weights & 15) != 0) return false;
     return std::size_t(ncols) * (std::size_t(n_in) / 32) * sizeof(Q81Block) <= 48 * 1024;
 #else
     return ncols >= 1 && ncols <= 3 && n_in % 512 == 0 && n_in <= 8192 && ((uintptr_t) weights & 15) == 0;
@@ -3436,7 +3453,7 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     const auto* codes = static_cast<const int8_t*>(weights);
     const auto* rs = reinterpret_cast<const float*>(codes + std::size_t(n_out) * n_in);
 #if defined(BASALT_BACKEND_HIP)
-    if (ncols <= 8 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
+    if (ncols <= 8 && ((uintptr_t) weights & 15) == 0) {
 #else
     if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
 #endif
