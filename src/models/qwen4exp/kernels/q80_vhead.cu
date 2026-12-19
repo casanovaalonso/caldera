@@ -394,7 +394,7 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_wmma_gfx11_kernel
             const Q81Block* xg = x + (size_t) cg * 16 * NB;
             const bool ok = l_row < nc;
             float stack[5][8];
-#pragma unroll
+#pragma unroll 1
             for (int k = 0; k < 32; ++k) {
                 const int s = (k & 1) << 4 | (k & 2) << 2 | (k & 4) | (k & 8) >> 2 | (k & 16) >> 4;
                 float acc[8];
