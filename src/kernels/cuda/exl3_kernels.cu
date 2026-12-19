@@ -963,8 +963,8 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const size_t xrow = (row0 + min(tok, nc - 1)) * (size_t) n_in;
     const uint4* __restrict__ xp = (const uint4*) ((is_lo ? x.lo : x.hi) + xrow) + l_h;
     const float* __restrict__ inv = x.inv + (row0 + min(tok, nc - 1)) * (size_t) nb;
-    // Reuse this warp's 512-byte part[8][16] slice as 16x8 uint32 LDS transpose scratch (zero extra LDS).
-    uint32_t (* const sa)[8] = reinterpret_cast<uint32_t (*)[8]>(part);
+    // Reuse this warp's 1024-byte part[16][16] slice as double-buffered 2x16x8 uint32 LDS transpose scratch.
+    uint32_t (* const sa)[16][8] = reinterpret_cast<uint32_t (*)[16][8]>(part);
     const int w_c0 = w_c ^ (w_r & 4);
     const int w_c1 = w_c0 ^ 4;
     const int r_c = (l_r & 4) ^ (l_h << 2);
@@ -973,38 +973,70 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     for (int b = b0; b < b1; ++b) {
         const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * (size_t) n;
         basalt::gpu::wmma_v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll 1
-        for (int half = 0; half < 2; ++half) {
-            const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
-            uint4 xv[4];
-            if (W <= 32) {
-                uint32_t tw[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    tw[i] = (lane < W) ? __builtin_nontemporal_load(th + (size_t) i * (size_t) n + lane) : 0u;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+        if (W <= 32) {
+            uint32_t tw0[4], tw1[4];
+            if (lane < W) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
+                    tw0[i] = __builtin_nontemporal_load(tb + (size_t) i * (size_t) n + lane);
+                    tw1[i] = __builtin_nontemporal_load(tb + (size_t) (4 + i) * (size_t) n + lane);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { tw0[i] = 0u; tw1[i] = 0u; }
+            }
+            const float s = __ldg(inv + b);
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* tw = (half == 0) ? tw0 : tw1;
+                uint4 xv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+                {
                     uint32_t wi[LW::NW];
 #pragma unroll
-                    for (int j = 0; j < LW::NW; ++j) wi[j] = __shfl(tw[i], lw.idx[j], 32);
-                    uint32_t a[4];
-                    lw.frag(wi, mult, mask0, mask1, a);
-                    sa[w_r][w_c0] = a[0];
-                    sa[w_r + 8][w_c0] = a[1];
-                    sa[w_r][w_c1] = a[2];
-                    sa[w_r + 8][w_c1] = a[3];
+                    for (int j = 0; j < LW::NW; ++j) wi[j] = __shfl(tw[0], lw.idx[j], 32);
+                    uint32_t a0[4];
+                    lw.frag(wi, mult, mask0, mask1, a0);
+                    sa[0][w_r][w_c0] = a0[0];
+                    sa[0][w_r + 8][w_c0] = a0[1];
+                    sa[0][w_r][w_c1] = a0[2];
+                    sa[0][w_r + 8][w_c1] = a0[3];
                     __builtin_amdgcn_wave_barrier();
-                    const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[l_r][r_c]);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int cur = i & 1;
+                    const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[cur][l_r][r_c]);
+                    if (i < 3) {
+                        const int nxt = cur ^ 1;
+                        uint32_t wi[LW::NW];
+#pragma unroll
+                        for (int j = 0; j < LW::NW; ++j) wi[j] = __shfl(tw[i + 1], lw.idx[j], 32);
+                        uint32_t an[4];
+                        lw.frag(wi, mult, mask0, mask1, an);
+                        sa[nxt][w_r][w_c0] = an[0];
+                        sa[nxt][w_r + 8][w_c0] = an[1];
+                        sa[nxt][w_r][w_c1] = an[2];
+                        sa[nxt][w_r + 8][w_c1] = an[3];
+                    }
                     basalt::gpu::wmma_v8f16 va;
                     __builtin_memcpy(&va, &va_u4, 16);
                     basalt::gpu::wmma_v8f16 vb;
                     __builtin_memcpy(&vb, &xv[i], 16);
                     acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+                    if (i < 3) __builtin_amdgcn_wave_barrier();
                 }
-            } else {
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) r_acc[r] = fmaf(acc[r], s, r_acc[r]);
+        } else {
+            const float s = __ldg(inv + b);
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
                 uint32_t w[4][LW::NW];
+                uint4 xv[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
 #pragma unroll
@@ -1012,27 +1044,39 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                         w[i][j] = __builtin_nontemporal_load(th + (size_t) i * (size_t) n + lw.idx[j]);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) xv[i] = __ldg(xp + 16 * b + 8 * half + 2 * i);
+                {
+                    uint32_t a0[4];
+                    lw.frag(w[0], mult, mask0, mask1, a0);
+                    sa[0][w_r][w_c0] = a0[0];
+                    sa[0][w_r + 8][w_c0] = a0[1];
+                    sa[0][w_r][w_c1] = a0[2];
+                    sa[0][w_r + 8][w_c1] = a0[3];
+                    __builtin_amdgcn_wave_barrier();
+                }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    uint32_t a[4];
-                    lw.frag(w[i], mult, mask0, mask1, a);
-                    sa[w_r][w_c0] = a[0];
-                    sa[w_r + 8][w_c0] = a[1];
-                    sa[w_r][w_c1] = a[2];
-                    sa[w_r + 8][w_c1] = a[3];
-                    __builtin_amdgcn_wave_barrier();
-                    const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[l_r][r_c]);
+                    const int cur = i & 1;
+                    const uint4 va_u4 = *reinterpret_cast<const uint4*>(&sa[cur][l_r][r_c]);
+                    if (i < 3) {
+                        const int nxt = cur ^ 1;
+                        uint32_t an[4];
+                        lw.frag(w[i + 1], mult, mask0, mask1, an);
+                        sa[nxt][w_r][w_c0] = an[0];
+                        sa[nxt][w_r + 8][w_c0] = an[1];
+                        sa[nxt][w_r][w_c1] = an[2];
+                        sa[nxt][w_r + 8][w_c1] = an[3];
+                    }
                     basalt::gpu::wmma_v8f16 va;
                     __builtin_memcpy(&va, &va_u4, 16);
                     basalt::gpu::wmma_v8f16 vb;
                     __builtin_memcpy(&vb, &xv[i], 16);
                     acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(va, vb, acc);
+                    if (i < 3) __builtin_amdgcn_wave_barrier();
                 }
             }
-        }
-        const float s = __ldg(inv + b);
 #pragma unroll
-        for (int r = 0; r < 8; ++r) r_acc[r] = fmaf(acc[r], s, r_acc[r]);
+            for (int r = 0; r < 8; ++r) r_acc[r] = fmaf(acc[r], s, r_acc[r]);
+        }
     }
     const int xor_mask = NARROW ? 4 : 8;
     const int row_base = l_h * 8;
@@ -1171,7 +1215,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #endif
 }
 
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
 constexpr int kPairPartRows = 16;
 #else
 constexpr int kPairPartRows = 8;
@@ -1266,6 +1310,8 @@ struct PairV8DevArgs {
 template<int NWARP>
 #if defined(BASALT_HIP_GFX11)
 __global__ void __launch_bounds__(32 * NWARP) exl3_pair_rows_v8_dev_kernel(
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : 4) exl3_pair_rows_v8_dev_kernel(
 #elif defined(__HIPCC__)
 __global__ void __launch_bounds__(32 * NWARP, 4) exl3_pair_rows_v8_dev_kernel(
 #else
