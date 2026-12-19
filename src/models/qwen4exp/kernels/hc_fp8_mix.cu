@@ -248,7 +248,11 @@ hip_hc_combine_norm_kernel(HipInputs in, std::uint16_t* __restrict__ xn_out) {
 }
 
 template <int NT>
+#if defined(BASALT_HIP_GFX103)
+__global__ void __launch_bounds__(256, 4)
+#else
 __global__ void __launch_bounds__(256)
+#endif
 hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
                                const std::uint8_t* __restrict__ down_codes,
                                const std::uint16_t* __restrict__ down_scales,
@@ -274,7 +278,11 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
         const int row = b;
         const uint4* w16 = reinterpret_cast<const uint4*>(down_codes + (std::size_t) row * kHipTotal);
         // 256 threads * 16 bytes = 4096 bytes/iter -> 2 iterations cover all 8192 bytes!
+#if defined(BASALT_HIP_GFX103)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int it = 0; it < 2; ++it) {
             const int j = tid + it * 256;
 #if defined(__gfx1200__) || defined(__gfx1201__)

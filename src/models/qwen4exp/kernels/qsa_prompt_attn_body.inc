@@ -354,7 +354,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         for (int nt = 0; nt < CH / 32; ++nt) {
             const int cb = (warp + 4 * nt) * 8;
             float sc[4] = {0.f, 0.f, 0.f, 0.f};
+#if defined(BASALT_HIP_GFX103)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int g = 0; g < NG; ++g) {
                 float tg[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -745,13 +749,31 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     // kernel. The same fwht256_regs and the same order, so the same bits.
     constexpr bool ROT = KIND == KV3_NVFP4 && GATE;
     constexpr int NQ = (G + NWARP - 1) / NWARP;   // this warp's q rows
+#if defined(BASALT_HIP_GFX103)
+    float* const qr_smem = reinterpret_cast<float*>(&S.stage[0][0][0]);
+#else
     float qr[ROT ? NQ : 1][8];
+#endif
     // q: power-of-two prescale over all 12 heads (keeps the FP16 products in range), then FP16 rows in k-step order;
     // rows 12..15 are zero. The max reads q in float4s (it is 16-byte aligned and G * HD is a multiple of 4, and the
     // max is order-independent, so the value is the same as the 4-byte loop's); ROT takes it over its rotated
     // registers, the values it stages.
     float qm = 0.0f;
     if constexpr (ROT) {
+#if defined(BASALT_HIP_GFX103)
+        for (int j = 0; j < NQ; ++j) {
+            const int r = warp + NWARP * j;   // rows G..15 are never staged from qr (they are zero)
+            float qr_row[8];
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) qr_row[k] = r < G ? q[(size_t) r * HD + 32 * k + lane] : 0.0f;
+            fwht256_regs(qr_row, lane, 1.0f / 16.0f);
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) {
+                qm = fmaxf(qm, fabsf(qr_row[k]));
+                if (r < G) qr_smem[(size_t) r * HD + 32 * k + lane] = qr_row[k];
+            }
+        }
+#else
 #pragma unroll
         for (int j = 0; j < NQ; ++j) {
             const int r = warp + NWARP * j;   // rows G..15 are never staged from qr (they are zero)
@@ -761,6 +783,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
 #pragma unroll
             for (int k = 0; k < HD / 32; ++k) qm = fmaxf(qm, fabsf(qr[j][k]));
         }
+#endif
     } else {
         const float4* const qv = reinterpret_cast<const float4*>(q);
 #pragma unroll
@@ -779,6 +802,17 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
     if constexpr (ROT) {   // the rotated rows from the registers; d = lane + 32 * k is the element qr[j][k] holds.
                            // Two loops so the pad rows G..15 never index past qr.
+#if defined(BASALT_HIP_GFX103)
+        for (int j = 0; j < NQ; ++j) {
+            const int r = warp + NWARP * j;
+#pragma unroll
+            for (int k = 0; k < HD / 32; ++k) {
+                const int d = lane + 32 * k, e = q_position(d);
+                const float v = r < G ? qr_smem[(size_t) r * HD + d] * qup : 0.0f;
+                *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(v);
+            }
+        }
+#else
 #pragma unroll
         for (int j = 0; j < NQ; ++j) {
             const int r = warp + NWARP * j;
@@ -789,6 +823,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(v);
             }
         }
+#endif
 #pragma unroll
         for (int j = NQ; j < 16 / NWARP; ++j) {   // the pad rows: zeros
             const int r = warp + NWARP * j;
@@ -964,7 +999,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         for (int nt = 0; nt < 2; ++nt) score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
         if constexpr (KIND == KV3_FP16) {   // K rows as stored: the B fragments of both 8-cell halves from one ldmatrix
             const int k_row = (lane & 7) + ((lane >> 4) << 3), k_half = (lane >> 3) & 1;
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
 #pragma unroll 1
 #else
 #pragma unroll
@@ -976,7 +1011,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 mma161616(score[0], score[1], a, b, b + 2);
             }
         } else if constexpr (KIND == KV3_INT8) {
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
 #pragma unroll 1
 #else
 #pragma unroll
@@ -1020,7 +1055,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             float score_odd[2][4];
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) score_odd[nt][0] = score_odd[nt][1] = score_odd[nt][2] = score_odd[nt][3] = 0.0f;
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
 #pragma unroll 1
 #else
 #pragma unroll

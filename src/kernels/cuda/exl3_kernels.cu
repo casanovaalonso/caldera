@@ -1179,6 +1179,21 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll 1
         for (int half = 0; half < 2; ++half) {
             const uint32_t* __restrict__ th = tb + (size_t) (4 * half) * (size_t) n;
+#if defined(BASALT_HIP_GFX103)
+#pragma unroll 1
+            for (int i = 0; i < 4; ++i) {
+                uint32_t w[LW::NW];
+#pragma unroll
+                for (int j = 0; j < LW::NW; ++j) w[j] = __ldg(th + (size_t) i * (size_t) n + lw.idx[j]);
+                const uint2 hi = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                uint2 lo{};
+                if constexpr (!NARROW) lo = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                uint32_t a[4];
+                lw.frag(w, mult, mask0, mask1, a);
+                mma16816(dh, a, hi.x, hi.y);
+                if constexpr (!NARROW) mma16816(dl, a, lo.x, lo.y);
+            }
+#else
             uint32_t w[4][LW::NW];
             uint2 h[4], l[4];
 #pragma unroll
@@ -1197,6 +1212,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                 mma16816(dh, a, h[i].x, h[i].y);
                 if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
             }
+#endif
         }
         const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
 #pragma unroll
@@ -1312,6 +1328,8 @@ template<int NWARP>
 __global__ void __launch_bounds__(32 * NWARP) exl3_pair_rows_v8_dev_kernel(
 #elif defined(__gfx1200__) || defined(__gfx1201__)
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : 4) exl3_pair_rows_v8_dev_kernel(
+#elif defined(BASALT_HIP_GFX103)
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
 #elif defined(__HIPCC__)
 __global__ void __launch_bounds__(32 * NWARP, 4) exl3_pair_rows_v8_dev_kernel(
 #else
