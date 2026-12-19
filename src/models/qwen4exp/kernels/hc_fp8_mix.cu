@@ -1107,6 +1107,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     in.T = a.T;
     in.mode = !a.apply ? 0 : (a.c_parts != nullptr ? 2 : 1);
 
+    (void) cudaGetLastError();
     const int n_tiles = (a.T + kHipTileT - 1) / kHipTileT;
     hip_hc_combine_norm_kernel<<<dim3(kHipStreams, (unsigned) a.T, 1u), dim3(256u), 0, stream>>>(in, sc.xn);
     switch (a.T) {
