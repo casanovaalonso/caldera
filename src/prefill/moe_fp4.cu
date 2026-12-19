@@ -711,7 +711,7 @@ __device__ __forceinline__ void store_w_tile_128(_Float16 (&sw)[128][72], const 
 // Native gfx1201 FP16 WMMA v3 fused gate+up+SwiGLU: BM=64, BN_feat=64 (128 w_rows), BK=64, 4 warps (2x2).
 // Halves global activation reads and boosts WMMA/LDS-load ratio from 0.80 to 1.33 while fitting 2 WGs/CU (27 KiB LDS).
 __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
     const int32_t t0 = b.tile_off[0];
     const int32_t total_tiles = b.tile_off[b.n] - t0;
     const int32_t tile_id = (int32_t) blockIdx.y;
@@ -741,7 +741,9 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
     const int wm = warp >> 1;    // 0..1 (32 rows of M)
     const int wn = warp & 1;     // 0..1 (32 features of N)
     const int l_row = lane & 15;
+#if defined(__gfx1200__) || defined(__gfx1201__)
     const int l_hk  = (lane >> 4) * 8;
+#endif
 
     v8f32 acc_g[2][2] = {
         { {0,0,0,0,0,0,0,0}, {0,0,0,0,0,0,0,0} },
@@ -822,6 +824,7 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
         }
 #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
             const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][ks + l_hk]);
             const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][ks + l_hk]);
             const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][ks + l_hk]);
@@ -837,6 +840,23 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
             acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu1, acc_u[0][1]);
             acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu0, acc_u[1][0]);
             acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu1, acc_u[1][1]);
+#else
+            const v16f16 a0  = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 0  + l_row][ks]);
+            const v16f16 a1  = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 16 + l_row][ks]);
+            const v16f16 bg0 = *reinterpret_cast<const v16f16*>(&sw[wn * 32 + 0  + l_row][ks]);
+            const v16f16 bg1 = *reinterpret_cast<const v16f16*>(&sw[wn * 32 + 16 + l_row][ks]);
+            const v16f16 bu0 = *reinterpret_cast<const v16f16*>(&sw[64 + wn * 32 + 0  + l_row][ks]);
+            const v16f16 bu1 = *reinterpret_cast<const v16f16*>(&sw[64 + wn * 32 + 16 + l_row][ks]);
+
+            acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg0, acc_g[0][0]);
+            acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bg1, acc_g[0][1]);
+            acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg0, acc_g[1][0]);
+            acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bg1, acc_g[1][1]);
+            acc_u[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu0, acc_u[0][0]);
+            acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, bu1, acc_u[0][1]);
+            acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu0, acc_u[1][0]);
+            acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, bu1, acc_u[1][1]);
+#endif
         }
         if (blk + 1 < nblk) {
             __syncthreads();
@@ -848,7 +868,11 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
 
     const float* tail = reinterpret_cast<const float*>(blob + b.tail_off);
     const int d_col = lane & 15;
+#if defined(__gfx1200__) || defined(__gfx1201__)
     const int d_r0  = (lane >> 4) * 8;
+#else
+    const int d_r0  = (lane >> 4);
+#endif
     const int64_t o0 = n0 + wn * 32 + d_col;
     const int64_t o1 = n0 + wn * 32 + 16 + d_col;
 
@@ -856,7 +880,11 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
     for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
             const int lr = wm * 32 + mi * 16 + d_r0 + i;
+#else
+            const int lr = wm * 32 + mi * 16 + d_r0 + 2 * i;
+#endif
             if (lr < tile_rows) {
                 const int32_t row = row_base + lr;
                 const float gscale = b.gsx[b.ids[row]];
@@ -897,7 +925,7 @@ __device__ __forceinline__ void load_w_raw_128_single(
 // Native gfx1201 FP16 WMMA v3 down projection: BM=64, BN=128, BK=64, 4 warps (2x2), each warp computes 32x64.
 // Halves a4h global reads and dequant work while fitting 2 WGs/CU (27 KiB LDS).
 __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
     const int32_t t0 = b.tile_off[0];
     const int32_t total_tiles = b.tile_off[b.n] - t0;
     const int32_t tile_id = (int32_t) blockIdx.y;
@@ -926,7 +954,9 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
     const int wm = warp >> 1;    // 0..1 (32 rows of M)
     const int wn = warp & 1;     // 0..1 (64 cols of N)
     const int l_row = lane & 15;
+#if defined(__gfx1200__) || defined(__gfx1201__)
     const int l_hk  = (lane >> 4) * 8;
+#endif
 
     v8f32 acc[2][4];
 #pragma unroll
@@ -951,6 +981,7 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
         }
 #pragma unroll
         for (int ks = 0; ks < 64; ks += 16) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
             const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][ks + l_hk]);
             const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][ks + l_hk]);
             const v8f16 b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0  + l_row][ks + l_hk]);
@@ -966,6 +997,23 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
             acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, acc[1][1]);
             acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b2, acc[1][2]);
             acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b3, acc[1][3]);
+#else
+            const v16f16 a0 = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 0  + l_row][ks]);
+            const v16f16 a1 = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 16 + l_row][ks]);
+            const v16f16 b0 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 0  + l_row][ks]);
+            const v16f16 b1 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 16 + l_row][ks]);
+            const v16f16 b2 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 32 + l_row][ks]);
+            const v16f16 b3 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 48 + l_row][ks]);
+
+            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+            acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b2, acc[0][2]);
+            acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b3, acc[0][3]);
+            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+            acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b2, acc[1][2]);
+            acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b3, acc[1][3]);
+#endif
         }
         if (blk + 1 < nblk) {
             __syncthreads();
@@ -976,12 +1024,20 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
     }
 
     const int d_col = lane & 15;
+#if defined(__gfx1200__) || defined(__gfx1201__)
     const int d_r0  = (lane >> 4) * 8;
+#else
+    const int d_r0  = (lane >> 4);
+#endif
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
             const int lr = wm * 32 + mi * 16 + d_r0 + i;
+#else
+            const int lr = wm * 32 + mi * 16 + d_r0 + 2 * i;
+#endif
             if (lr >= tile_rows) continue;
             const int32_t row = row_base + lr;
             const float gscale = b.gsh[(int64_t) gtile * kTileTokens + lr];
@@ -1565,7 +1621,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_kernel(Product p) {
     const int64_t n0 = (int64_t) blockIdx.x * (Swiglu ? 64 : 128);
     const int64_t row_bytes = (p.w_cols / 64) * 36;
     const int64_t nblk = p.w_cols / 64;
-    const bool tiled_src = !(p.ids && !p.tile_off);
+    const bool tiled_src = (p.ids == nullptr);
     const int64_t eff_cols = Two ? (2 * p.w_cols) : p.w_cols;
     const auto* base_a = static_cast<const uint8_t*>(p.a4);
     const uint8_t* base_as = tiled_src ? nullptr : (base_a + tok_scale_off(p.tokens, eff_cols));
@@ -1805,7 +1861,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
     const int64_t n0 = (int64_t) blockIdx.x * (Swiglu ? 64 : 128);
     const int64_t nblk = p.w_cols / 64;   // number of BK=64 blocks
     const int64_t row_bytes = nblk * 36;
-    const bool tiled_src = !(p.ids && !p.tile_off);
+    const bool tiled_src = (p.ids == nullptr);
     const int64_t eff_cols = Two ? (2 * p.w_cols) : p.w_cols;
     const size_t t_stride = tile_stride_bytes(eff_cols);
     const size_t code_row_bytes  = (size_t)(eff_cols >> 1);
@@ -2686,7 +2742,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_wide_kernel(Product p
     GBytePtr w = reinterpret_cast<GBytePtr>(blob_u + p.w_off);
     const int64_t row_bytes = (p.w_cols / 64) * 36;
     const int64_t nblk = p.w_cols / 64;
-    const bool tiled_src = !(p.ids && !p.tile_off);
+    const bool tiled_src = (p.ids == nullptr);
     const int64_t eff_cols = p.two ? (2 * p.w_cols) : p.w_cols;
     const auto* base_a = static_cast<const uint8_t*>(p.a4);
     const uint8_t* base_as = tiled_src ? nullptr : (base_a + tok_scale_off(p.tokens, eff_cols));
@@ -2839,7 +2895,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     GBytePtr w = reinterpret_cast<GBytePtr>(blob_u + p.w_off);
     const int64_t row_bytes = (p.w_cols / 64) * 36;
     const int64_t nhalf = p.w_cols / 32;
-    const bool tiled_src = !(p.ids && !p.tile_off);
+    const bool tiled_src = (p.ids == nullptr);
     const int64_t eff_cols = Two ? (2 * p.w_cols) : p.w_cols;
     const size_t code_row_bytes  = (size_t)(eff_cols >> 1);
     const size_t scale_row_bytes = (size_t)(eff_cols >> 4);
@@ -3176,7 +3232,21 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     int64_t max_r = 0;
     for (int i = 0; i < n; ++i) max_r = std::max<int64_t>(max_r, g.bounds_host[i0 + i + 1] - g.bounds_host[i0 + i]);
     rebase(g.bounds_dev + i0, n, g.rel, stream);
-    plan(g.rel, n, g.toh, stream);
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    static int32_t* s_blk_off[64] = {};
+    int32_t* blk_off = nullptr;
+    if (dev >= 0 && dev < 64 && n < 1024) {
+        if (!s_blk_off[dev]) {
+            (void) cudaMalloc(&s_blk_off[dev], 1024 * sizeof(int32_t));
+        }
+        blk_off = s_blk_off[dev];
+    }
+    if (blk_off) {
+        plan_blocks(g.rel, n, g.toh, blk_off, stream, nullptr);
+    } else {
+        plan(g.rel, n, g.toh, stream);
+    }
     Product gu{};
     gu.n = n;
     for (int i = 0; i < n; ++i) gu.blob[i] = g.blob[i0 + i];
@@ -3186,6 +3256,8 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     gu.a4 = g.a4x;
     gu.gs = g.gsx;
     gu.bounds = g.rel;
+    gu.tile_off = g.toh;
+    gu.blk_off = blk_off;
     gu.dst = g.h;
     gu.ld_dst = g.ff;
     gu.max_rows = max_r;
@@ -3207,6 +3279,7 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     dn.gs = g.gsh;
     dn.bounds = g.rel;
     dn.tile_off = g.toh;
+    dn.blk_off = blk_off;
     dn.dst = g.dm + row0 * g.n_embd;
     dn.ld_dst = g.n_embd;
     dn.max_rows = max_r;
@@ -3231,7 +3304,7 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 bool tma_fits(int, int) { return false; }
 void run_batch(const Batch& b, void* stream) {
     if (b.n <= 0 || b.total_rows <= 0) return;
-    if (is_gfx12_device()) {
+    if (is_wmma_device()) {
         const unsigned max_tiles = (unsigned)((b.total_rows + kTileTokens - 1) / kTileTokens + b.n);
         dim3 g_gu((unsigned)((b.ff + 63) / 64), max_tiles);
         batch_gate_up_wmma_kernel<<<g_gu, 128, 0, (cudaStream_t) stream>>>(b);
