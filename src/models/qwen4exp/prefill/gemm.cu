@@ -955,15 +955,18 @@ static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
     } else if (!is12 && T >= 96 && N >= 4096 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= 128)) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
-    } else if (T <= 128) {
-        const dim3 grid((unsigned) ((N + 31) / 32), (unsigned) ((T + 31) / 32));
-        f16_wmma_gfx11_kernel<32, 32, 1, 1, 32, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (is12 && T >= 64 && N >= 128 && (K % 64) == 0) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 63) / 64));
         f16_wmma_gfx11_kernel<64, 128, 2, 4, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (T >= 128 && N >= 128 && (K % 64) == 0 && (((N + 127) / 128) * ((T + 127) / 128) >= 128)) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+    } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0) {
+        const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 63) / 64));
+        f16_wmma_gfx11_kernel<64, 128, 2, 4, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+    } else if (T <= 128) {
+        const dim3 grid((unsigned) ((N + 31) / 32), (unsigned) ((T + 31) / 32));
+        f16_wmma_gfx11_kernel<32, 32, 1, 1, 32, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (T >= 128 && N >= 128) {
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 32, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
@@ -1961,11 +1964,16 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 else
                     f16_wmma_gfx11_grouped_kernel<16, 16, 1, 1, 32><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
             };
-            if (is12)
+            if (is12) {
                 dispatch_bucket(b0, n0, 64, 128, 128, 4);
-            else
+                dispatch_bucket(b1, n1, 32, 32, 128, 1);
+            } else {
                 dispatch_bucket(b0, n0, 128, 128, 256, 0);
-            dispatch_bucket(b1, n1, 32, 32, 128, 1);
+                if (can128 && hip_is_gfx11(dev))
+                    dispatch_bucket(b1, n1, 64, 128, 128, 4);
+                else
+                    dispatch_bucket(b1, n1, 32, 32, 128, 1);
+            }
             if (max2 <= 16)
                 dispatch_bucket(b2, n2, 16, 16, 32, 3);
             else
