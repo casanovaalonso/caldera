@@ -1,15 +1,17 @@
 # syntax=docker/dockerfile:1
 #
-# Container image for Basalt: the engine, the Python server and its venv on an
-# NVIDIA CUDA 13 runtime.
+# Container image for Basalt: the engine, the Python server and its venv on a
+# ROCm HIP runtime.
 #
 # Build from the repository root:
 #   docker build -t basalt .
 #
-# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
-# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
-# container runtime. Building needs no GPU: the engine is compiled for sm_120
-# with no device present, and nothing runs CUDA during the build.
+# Override target architectures for a smaller/faster build:
+#   docker build --build-arg BASALT_HIP_ARCHES="gfx1201" -t basalt .
+#
+# The host needs a supported RDNA GPU and the ROCm kernel driver (/dev/kfd,
+# /dev/dri). Building needs no GPU: the engine is compiled offline for the
+# configured BASALT_HIP_ARCHES.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
@@ -26,34 +28,40 @@
 #            conversation disk tier is on, that tier
 #   /models  the .basalt model files
 
-ARG CUDA_TAG=13.4.3
+ARG ROCM_TAG=6.4.1
 
 # ------------------------------------------------------------------ build stage
-FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+FROM rocm/dev-ubuntu-24.04:${ROCM_TAG} AS builder
 
 # Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=all
 
+# Target RDNA architectures passed to CMake (-DBASALT_HIP_ARCHES).
+ARG BASALT_HIP_ARCHES="gfx1201;gfx1200;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1030"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake git python3 python3-venv \
+        ca-certificates cmake git ninja-build python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+RUN cmake -S . -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBASALT_BACKEND=HIP \
+        -DBASALT_MODELS="${BASALT_MODELS}" \
+        -DBASALT_HIP_ARCHES="${BASALT_HIP_ARCHES}" \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt
 
 # ----------------------------------------------------------------- final stage
-FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+FROM rocm/dev-ubuntu-24.04:${ROCM_TAG}
 
-# The base already carries the CUDA runtime and cuBLAS, the only CUDA libraries
-# the engine links. python3 is what the venv's python points at; the FFmpeg
-# libraries are loaded at run time for video input.
+# python3 is what the venv's python points at; the FFmpeg libraries are loaded at
+# run time for video input.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
