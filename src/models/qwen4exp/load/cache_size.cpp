@@ -382,16 +382,22 @@ int cache_size(Context& context) {
         std::vector<int64_t> blobs;
         blobs.reserve(profile.size());
         for (const auto& pr : profile) blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));
-        const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
-        // An exact count is never trimmed to the room: it is honoured, or the start stops. (A count above the
-        // profile's size is clamped to it.)
         const int64_t asked = std::min<int64_t>(o.expert_cache, (int64_t) profile.size());
-        if (!auto_cache && n_sized < asked) {
-            return fatal_start_error(basalt::core::exact_slots_refusal(
-                o.expert_cache, basalt::core::blobs_within(blobs, (uint64_t) free_room), "", free_b, o.vram_reserve_mib));
+        if (!auto_cache) {
+            const int64_t room_slots = basalt::core::blobs_within(blobs, (uint64_t) free_room);
+            if (room_slots < asked) {
+                basalt::log::warn("basalt generate",
+                                  "expert cache: --expert-cache %d exceeds reported free VRAM (%.2f GiB free, %d MiB reserve, ~%lld slots); "
+                                  "trying allocation anyway",
+                                  o.expert_cache, (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) room_slots);
+            }
+            sized_slots.assign(blobs.begin(), blobs.begin() + asked);
+            o.expert_cache = (int) sized_slots.size();
+        } else {
+            const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
+            sized_slots.assign(blobs.begin(), blobs.begin() + n_sized);
+            o.expert_cache = (int) sized_slots.size();
         }
-        sized_slots.assign(blobs.begin(), blobs.begin() + n_sized);
-        o.expert_cache = (int) sized_slots.size();
     }
     // --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU, serve
     // mode: anything else keeps the one cudaMalloc, said once.
@@ -443,6 +449,7 @@ int cache_size(Context& context) {
         // could fill the card, the driver would then page, and a request that needed a page back while the verify
         // graph spun on a host flag would never finish.  So the slots are zeroed and the free figure read again; while
         // it is short of the reserve the cache is reopened smaller.
+        xcache.set_allow_overcommit(!auto_cache);
         int failed = 0;
         int zero_reads = 0;
         for (int attempt = 0;; ++attempt) {

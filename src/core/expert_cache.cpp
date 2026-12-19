@@ -5,6 +5,7 @@
 
 #include "basalt/gpu/runtime.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -318,15 +319,23 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
         if ((uint64_t) free_b < want) {
-            char buf[320];
-            std::snprintf(buf, sizeof buf,
-                          "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
-                          "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
-                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
-                          (double) total_b / 1073741824.0);
-            err = buf;
-            return false;
+            if (allow_overcommit_) {
+                basalt::log::warn("basalt",
+                                  "ExpertCache: %lld slots x %lld B = %.2f GiB exceeds reported free VRAM "
+                                  "(%.2f GiB free of %.2f GiB total); trying allocation anyway",
+                                  (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
+                                  (double) free_b / 1073741824.0, (double) total_b / 1073741824.0);
+            } else {
+                char buf[320];
+                std::snprintf(buf, sizeof buf,
+                              "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
+                              "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
+                              (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
+                              (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
+                              (double) total_b / 1073741824.0);
+                err = buf;
+                return false;
+            }
         }
     }
 

@@ -134,9 +134,16 @@ if(BASALT_BACKEND STREQUAL "HIP")
       # Clang on Windows emits compiler-rt calls (e.g. __truncsfhf2/__extendhfsf2 for _Float16) in plain CXX targets too.
       link_libraries("${_basalt_clang_rt_lib}")
     endif()
+    if(IS_DIRECTORY "${_basalt_rocm_root}/lib/llvm/amdgcn/bitcode")
+      set(_basalt_rocm_bitcode "${_basalt_rocm_root}/lib/llvm/amdgcn/bitcode")
+    elseif(IS_DIRECTORY "${_basalt_rocm_root}/amdgcn/bitcode")
+      set(_basalt_rocm_bitcode "${_basalt_rocm_root}/amdgcn/bitcode")
+    else()
+      set(_basalt_rocm_bitcode "${_basalt_rocm_root}/lib/llvm/amdgcn/bitcode")
+    endif()
     add_compile_options(
       $<$<COMPILE_LANGUAGE:HIP>:--rocm-path=${_basalt_rocm_root}>
-      $<$<COMPILE_LANGUAGE:HIP>:--rocm-device-lib-path=${_basalt_rocm_root}/lib/llvm/amdgcn/bitcode>)
+      $<$<COMPILE_LANGUAGE:HIP>:--rocm-device-lib-path=${_basalt_rocm_bitcode}>)
     if(IS_DIRECTORY "${_basalt_rocm_root}/bin")
       file(GLOB _basalt_amdhip_dll "${_basalt_rocm_root}/bin/amdhip64*.dll")
       set(BASALT_ROCM_RUNTIME_DLLS ${_basalt_amdhip_dll})

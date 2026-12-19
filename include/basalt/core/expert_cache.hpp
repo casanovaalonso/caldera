@@ -238,6 +238,8 @@ public:
     int64_t fills() const { return fills_.load(); }
     /// `n` slots were filled from outside (the loader writes the slots itself).
     void note_filled(int64_t n) { fills_.fetch_add(n); }
+    /// Explicit --expert-cache N: warn instead of refusing early on stale/conservative free-VRAM figures (e.g. UMA/WDDM).
+    void set_allow_overcommit(bool allow) { allow_overcommit_ = allow; }
 
 private:
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
@@ -266,6 +268,7 @@ private:
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;   // slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
+    bool allow_overcommit_ = false;
 };
 
 }  // namespace basalt::core
