@@ -1373,16 +1373,10 @@ void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale
     }
     if (wmma_arch == 11 && rows > 64 && w_rows > 64 && (w_cols & 63) == 0) {
         const unsigned m_tiles = (unsigned)((rows + 127) / 128);
-        const unsigned n256 = (unsigned)((w_rows + 255) / 256);
+        const unsigned n128 = (unsigned)((w_rows + 127) / 128);
         Gfx11SegArgs empty_seg{};
-        if (w_rows >= 3840 && (int64_t) n256 * m_tiles >= 384) {
-            fp8_gemm_wmma_128_gfx11_kernel<false, 256><<<dim3(n256, m_tiles), 256, 0, (cudaStream_t) stream>>>(
-                w, w_rows, w_cols, w_scale, a, as, rows, dst, ld_dst, (int) epi, empty_seg);
-        } else {
-            const unsigned n128 = (unsigned)((w_rows + 127) / 128);
-            fp8_gemm_wmma_128_gfx11_kernel<false, 128><<<dim3(n128, m_tiles), 256, 0, (cudaStream_t) stream>>>(
-                w, w_rows, w_cols, w_scale, a, as, rows, dst, ld_dst, (int) epi, empty_seg);
-        }
+        fp8_gemm_wmma_128_gfx11_kernel<false, 128><<<dim3(n128, m_tiles), 256, 0, (cudaStream_t) stream>>>(
+            w, w_rows, w_cols, w_scale, a, as, rows, dst, ld_dst, (int) epi, empty_seg);
         return;
     }
     if (wmma_arch > 0 && (w_cols & 15) == 0) {
@@ -1400,34 +1394,25 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const int wmma_arch = fp8_prefill_wmma_arch();
     if (wmma_arch == 11 && nseg >= 2 && nseg <= 3 && rows > 64 && (w_cols & 63) == 0) {
         bool all_ok = true;
-        bool all_ge3840 = true;
-        Gfx11SegArgs args256{}, args128{};
-        args256.nseg = args128.nseg = nseg;
-        int total_n256 = 0, total_n128 = 0;
+        Gfx11SegArgs args128{};
+        args128.nseg = nseg;
+        int total_n128 = 0;
         for (int i = 0; i < nseg; ++i) {
             if (seg[i].rows <= 64) { all_ok = false; break; }
-            if (seg[i].rows < 3840) all_ge3840 = false;
-            args256.w[i] = args128.w[i] = seg[i].w;
-            args256.w_scale[i] = args128.w_scale[i] = seg[i].w_scale;
-            args256.dst[i] = args128.dst[i] = seg[i].dst;
-            args256.w_rows[i] = args128.w_rows[i] = seg[i].rows;
-            args256.ld_dst[i] = args128.ld_dst[i] = seg[i].ld_dst;
-            total_n256 += (int)((seg[i].rows + 255) / 256);
+            args128.w[i] = seg[i].w;
+            args128.w_scale[i] = seg[i].w_scale;
+            args128.dst[i] = seg[i].dst;
+            args128.w_rows[i] = seg[i].rows;
+            args128.ld_dst[i] = seg[i].ld_dst;
             total_n128 += (int)((seg[i].rows + 127) / 128);
-            args256.n_tiles_end[i] = total_n256;
             args128.n_tiles_end[i] = total_n128;
         }
         if (all_ok) {
             const auto* a = static_cast<const uint8_t*>(act);
             const auto* as = reinterpret_cast<const float*>(a + pad16((size_t) rows * (size_t) w_cols));
             const unsigned m_tiles = (unsigned)((rows + 127) / 128);
-            if (all_ge3840 && (int64_t) total_n256 * m_tiles >= 384) {
-                fp8_gemm_wmma_128_gfx11_kernel<true, 256><<<dim3((unsigned) total_n256, m_tiles), 256, 0, (cudaStream_t) stream>>>(
-                    nullptr, 0, w_cols, nullptr, a, as, rows, nullptr, 0, (int) epi, args256);
-            } else {
-                fp8_gemm_wmma_128_gfx11_kernel<true, 128><<<dim3((unsigned) total_n128, m_tiles), 256, 0, (cudaStream_t) stream>>>(
-                    nullptr, 0, w_cols, nullptr, a, as, rows, nullptr, 0, (int) epi, args128);
-            }
+            fp8_gemm_wmma_128_gfx11_kernel<true, 128><<<dim3((unsigned) total_n128, m_tiles), 256, 0, (cudaStream_t) stream>>>(
+                nullptr, 0, w_cols, nullptr, a, as, rows, nullptr, 0, (int) epi, args128);
             return;
         }
     }
