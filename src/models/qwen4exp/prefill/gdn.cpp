@@ -35,7 +35,8 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
-    if (!g.native_dense) {
+    const bool out_native = g.native_dense || wo->i8 == nullptr;
+    if (!out_native) {
         // the norm writes ssm_out's int8 activations into the bound plane
         void* plane = m.gemm.i8_plane();
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,

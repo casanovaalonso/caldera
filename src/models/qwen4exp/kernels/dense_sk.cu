@@ -49,20 +49,22 @@ __device__ __forceinline__ uint4 dense_stream16(const void* p) {
 // A logical warp's chain runs through its lanes in order: step(L) is the lane's place in it, pred(L) the lane before.
 template <int CH>
 struct Chain {
-    static constexpr int K = CH * 512, NB = K / 32, NBL = CH / 2, Q = CH == 8 ? 6 : 2, NC = K / 512;
-    static constexpr int kSteps = CH == 8 ? 2 : 4;
-    __device__ static int step(int L) { return CH == 8 ? (L >> 2 >= Q ? 1 : 0) : ((L >> 3) >> 1) * 2 + (L & 1); }
-    __device__ static int pred(int L) { return CH == 8 ? L - 4 * Q : ((L & 1) ? L - 1 : L - 15); }
+    static constexpr int K = CH * 512, NB = K / 32, NBL = CH / 2, Q = CH >= 6 ? 6 : 2, NC = K / 512;
+    static constexpr int kSteps = CH == 8 ? 2 : (CH == 6 ? 1 : 4);
+    __device__ static int step(int L) {
+        return CH == 8 ? (L >> 2 >= Q ? 1 : 0) : (CH == 6 ? (L < 24 ? 0 : -1) : ((L >> 3) >> 1) * 2 + (L & 1));
+    }
+    __device__ static int pred(int L) { return CH == 8 ? L - 4 * Q : (CH == 6 ? L : ((L & 1) ? L - 1 : L - 15)); }
     // the lane ending logical warp (q, h)'s chain
     __device__ static int last(int q, int h) {
         const int c = q + (NC - 1 - q) / Q * Q;   // its last chunk
-        return CH == 8 ? 4 * c + h : 2 * (4 * c + h) + 1;
+        return CH >= 6 ? 4 * c + h : 2 * (4 * c + h) + 1;
     }
     // shared-memory offset of lane run L's 16-byte chunk j: the chunks swizzled within the run, so a quarter warp's
     // reads of one chunk index fall in distinct banks
-    __device__ static int chunk_off(int L, int j) { return L * CH * 16 + 16 * (j ^ (CH == 8 ? (L & 7) : ((L >> 1) & 3))); }
+    __device__ static int chunk_off(int L, int j) { return L * CH * 16 + 16 * (j ^ (CH >= 6 ? (L & 7) : ((L >> 1) & 3))); }
 };
-static_assert(Chain<4>::K == 2048 && Chain<8>::K == 4096, "chain shapes");
+static_assert(Chain<4>::K == 2048 && Chain<6>::K == 3072 && Chain<8>::K == 4096, "chain shapes");
 
 template <int T, int CH>
 __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
@@ -130,7 +132,8 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
         }
         __syncthreads();
         if (g < n0 + n1) {
-            int dot[TB][NBL];
+            constexpr int kDotN = CH == 6 ? 4 : NBL;
+            int dot[TB][kDotN];
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #pragma unroll
             for (int tt = 0; tt < TB; ++tt) {
@@ -148,8 +151,15 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                         if ((lane & 1) == 0) smem_dot[warp][c * 16 + (lane >> 1)] = s;
                     }
                     __syncwarp();
+                    if constexpr (CH == 6) {
+                        if (lane < 24) {
 #pragma unroll
-                    for (int k = 0; k < NBL; ++k) dot[tt][k] = smem_dot[warp][lane * NBL + k];
+                            for (int k = 0; k < 4; ++k) dot[tt][k] = smem_dot[warp][lane * 4 + k];
+                        }
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < NBL; ++k) dot[tt][k] = smem_dot[warp][lane * NBL + k];
+                    }
                 }
             }
 #else
@@ -186,7 +196,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                         if (my_step == st) {
                             float a = st == 0 ? 0.0f : in;
 #pragma unroll
-                            for (int k = 0; k < NBL; ++k) a = fmaf(dsc[tt][lane * NBL + k], (float) dot[tt][k], a);
+                            for (int k = 0; k < kDotN; ++k) a = fmaf(dsc[tt][lane * kDotN + k], (float) dot[tt][k], a);
                             acc[tt] = a;
                         }
                     }
@@ -680,7 +690,12 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
 }  // namespace
 
 bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept {
-    return (n_in == 2048 || n_in == 4096) && ncols >= 1 && ncols <= 8 * 65535 && n_out0 % kRowsPerCta == 0 && (w1 == nullptr || n_out1 % kRowsPerCta == 0) &&
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    const bool n_in_ok = (n_in == 2048 || n_in == 3072 || n_in == 4096);
+#else
+    const bool n_in_ok = (n_in == 2048 || n_in == 4096);
+#endif
+    return n_in_ok && ncols >= 1 && ncols <= 8 * 65535 && n_out0 % kRowsPerCta == 0 && (w1 == nullptr || n_out1 % kRowsPerCta == 0) &&
            ((uintptr_t) w0 & 15) == 0 && (w1 == nullptr || ((uintptr_t) w1 & 15) == 0) && ((uintptr_t) x & 3) == 0;
 }
 
@@ -688,6 +703,9 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
               void* stream) {
     const auto s = (cudaStream_t) stream;
     if (n_in == 2048) launch_ch<4>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    else if (n_in == 3072) launch_ch<6>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
+#endif
     else launch_ch<8>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

@@ -24,7 +24,8 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
                         err, i8::Epilogue::StoreBF16))
             return false;
-        if (!g.native_dense) {
+        const bool down_native = g.native_dense || wd->i8 == nullptr;
+        if (!down_native) {
             swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
             return dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
         }

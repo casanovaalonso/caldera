@@ -13,7 +13,8 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
                     {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
         return false;
-    if (!g.native_dense) {
+    const bool down_native = g.native_dense || wsd->i8 == nullptr;
+    if (!down_native) {
         // the SwiGLU straight into the down product's int8 activations
         swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16))
