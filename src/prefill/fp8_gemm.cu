@@ -1077,8 +1077,9 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_vdot2_128_gfx103_kernel(
     const int64_t m0 = (int64_t)(first_m + rem % gm) * 128;
     const int64_t n0 = (int64_t)(rem / gm) * 128;
 
-    alignas(16) __shared__ uint32_t sa[2][16][132];
-    alignas(16) __shared__ uint32_t sw[2][16][132];
+    // 16.5 KiB total LDS -> 2 WG/CU (16 waves/CU) on gfx1030
+    alignas(16) __shared__ uint32_t sa[16][132];
+    alignas(16) __shared__ uint32_t sw[16][132];
 
     auto e4m3x2_to_f16x2 = [](uint32_t word, uint32_t sel) -> uint32_t {
         const uint32_t p = __builtin_amdgcn_perm(0u, word, sel);
@@ -1136,13 +1137,12 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_vdot2_128_gfx103_kernel(
     if (w_cols > 0) {
         uint4 vx = a_ok ? *reinterpret_cast<const uint4*>(a + a_off) : make_uint4(0u, 0u, 0u, 0u);
         uint4 vw = w_ok ? *reinterpret_cast<const uint4*>(w + w_off) : make_uint4(0u, 0u, 0u, 0u);
-        unpack_store(vx, sa[0]);
-        unpack_store(vw, sw[0]);
+        unpack_store(vx, sa);
+        unpack_store(vw, sw);
         __syncthreads();
 
-        int buf = 0;
 #pragma unroll 1
-        for (int64_t k0 = 0; k0 < w_cols; k0 += 32, buf ^= 1) {
+        for (int64_t k0 = 0; k0 < w_cols; k0 += 32) {
             const bool has_nxt = (k0 + 32 < w_cols);
             if (has_nxt) {
                 vx = a_ok ? *reinterpret_cast<const uint4*>(a + a_off + k0 + 32) : make_uint4(0u, 0u, 0u, 0u);
@@ -1150,10 +1150,10 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_vdot2_128_gfx103_kernel(
             }
 #pragma unroll 2
             for (int kp = 0; kp < 16; ++kp) {
-                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[buf][kp][m_base0]);
-                uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[buf][kp][m_base1]);
-                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[buf][kp][n_base0]);
-                uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[buf][kp][n_base1]);
+                uint4 a_u0 = *reinterpret_cast<const uint4*>(&sa[kp][m_base0]);
+                uint4 a_u1 = *reinterpret_cast<const uint4*>(&sa[kp][m_base1]);
+                uint4 b_u0 = *reinterpret_cast<const uint4*>(&sw[kp][n_base0]);
+                uint4 b_u1 = *reinterpret_cast<const uint4*>(&sw[kp][n_base1]);
                 v2f16 va[8], vb[8];
                 __builtin_memcpy(&va[0], &a_u0, 16);
                 __builtin_memcpy(&va[4], &a_u1, 16);
@@ -1168,8 +1168,9 @@ __global__ __launch_bounds__(256, 2) void fp8_gemm_vdot2_128_gfx103_kernel(
                 }
             }
             if (has_nxt) {
-                unpack_store(vx, sa[buf ^ 1]);
-                unpack_store(vw, sw[buf ^ 1]);
+                __syncthreads();
+                unpack_store(vx, sa);
+                unpack_store(vw, sw);
                 __syncthreads();
             }
         }
