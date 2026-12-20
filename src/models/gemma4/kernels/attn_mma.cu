@@ -1464,6 +1464,19 @@ bool is_gfx12_device() {
     return cached[dev] == 2;
 }
 
+bool is_gfx11_device() {
+    static int cached[64] = {};
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    if (cached[dev] == 0) {
+        cudaDeviceProp prop{};
+        (void) cudaGetDeviceProperties(&prop, dev);
+        cached[dev] = (prop.major == 11) ? 2 : 1;
+    }
+    return cached[dev] == 2;
+}
+
 // Direct-register split-KV decode kernel for RDNA 4 (gfx1200/gfx1201).
 // Eliminates per-tile LDS staging of K/V/Kl/Sx and inner-loop workgroup barriers:
 // each warp streams its own strided subset of keys directly from global memory into
@@ -1471,7 +1484,7 @@ bool is_gfx12_device() {
 // the block's key-warps once at the end of the chunk.
 template <int HD, int GB, int NHG, int NW_K, bool F8, bool ONE>
 __global__ void __launch_bounds__((NHG * NW_K * 32), 1) attn_decode_gfx12_kernel(MmaArgs a, int rows) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     constexpr int H = HD / 2;
     constexpr int D = H / 32;  // elements per half-row per lane (8 for HD=512, 4 for HD=256)
     constexpr int eb = F8 ? 1 : 2;
@@ -1600,6 +1613,7 @@ __global__ void __launch_bounds__((NHG * NW_K * 32), 1) attn_decode_gfx12_kernel
 
     auto decode_raw = [&](const RawHalfRow& r, float (&x)[D], float (&y)[D]) {
         if constexpr (F8) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
             using v2f = float __attribute__((ext_vector_type(2)));
             if constexpr (D == 8) {
                 const v2f fx0 = __builtin_amdgcn_cvt_pk_f32_fp8(r.x.x, false);
@@ -1622,6 +1636,41 @@ __global__ void __launch_bounds__((NHG * NW_K * 32), 1) attn_decode_gfx12_kernel
                 x[0] = fx0[0]; x[1] = fx0[1]; x[2] = fx1[0]; x[3] = fx1[1];
                 y[0] = fy0[0]; y[1] = fy0[1]; y[2] = fy1[0]; y[3] = fy1[1];
             }
+#else
+            if constexpr (D == 8) {
+                const uint32_t h0 = basalt::gpu::e4m3x2_to_f16x2_bits(r.x.x & 0xFFFFu);
+                const uint32_t h1 = basalt::gpu::e4m3x2_to_f16x2_bits(r.x.x >> 16);
+                const uint32_t h2 = basalt::gpu::e4m3x2_to_f16x2_bits(r.x.y & 0xFFFFu);
+                const uint32_t h3 = basalt::gpu::e4m3x2_to_f16x2_bits(r.x.y >> 16);
+                const uint32_t h4 = basalt::gpu::e4m3x2_to_f16x2_bits(r.y.x & 0xFFFFu);
+                const uint32_t h5 = basalt::gpu::e4m3x2_to_f16x2_bits(r.y.x >> 16);
+                const uint32_t h6 = basalt::gpu::e4m3x2_to_f16x2_bits(r.y.y & 0xFFFFu);
+                const uint32_t h7 = basalt::gpu::e4m3x2_to_f16x2_bits(r.y.y >> 16);
+                const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+                const float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+                const float2 fx2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+                const float2 fx3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+                const float2 fy0 = __half22float2(*reinterpret_cast<const __half2*>(&h4));
+                const float2 fy1 = __half22float2(*reinterpret_cast<const __half2*>(&h5));
+                const float2 fy2 = __half22float2(*reinterpret_cast<const __half2*>(&h6));
+                const float2 fy3 = __half22float2(*reinterpret_cast<const __half2*>(&h7));
+                x[0] = fx0.x; x[1] = fx0.y; x[2] = fx1.x; x[3] = fx1.y;
+                x[4] = fx2.x; x[5] = fx2.y; x[6] = fx3.x; x[7] = fx3.y;
+                y[0] = fy0.x; y[1] = fy0.y; y[2] = fy1.x; y[3] = fy1.y;
+                y[4] = fy2.x; y[5] = fy2.y; y[6] = fy3.x; y[7] = fy3.y;
+            } else {
+                const uint32_t h0 = basalt::gpu::e4m3x2_to_f16x2_bits(r.x & 0xFFFFu);
+                const uint32_t h1 = basalt::gpu::e4m3x2_to_f16x2_bits(r.x >> 16);
+                const uint32_t h2 = basalt::gpu::e4m3x2_to_f16x2_bits(r.y & 0xFFFFu);
+                const uint32_t h3 = basalt::gpu::e4m3x2_to_f16x2_bits(r.y >> 16);
+                const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+                const float2 fx1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+                const float2 fy0 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+                const float2 fy1 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+                x[0] = fx0.x; x[1] = fx0.y; x[2] = fx1.x; x[3] = fx1.y;
+                y[0] = fy0.x; y[1] = fy0.y; y[2] = fy1.x; y[3] = fy1.y;
+            }
+#endif
         } else {
             if constexpr (D == 8) {
                 const float2 fx0 = __half22float2(*reinterpret_cast<const __half2*>(&r.x.x));
@@ -1969,6 +2018,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
         (void) keys;
         if (d.sh.hd == 256) launch_decode_gfx12<256>(a, rows, grid, st);
         else launch<512, 1, 8, true, 16>(a, rows, grid, st);
+    } else if (is_gfx11_device()) {
+        (void) keys;
+        if (d.sh.hd == 256) launch_decode_gfx12<256>(a, rows, grid, st);
+        else launch_decode_gfx12<512>(a, rows, grid, st);
     } else {
         if (d.sh.hd == 256) launch<256, 1, 2, true>(a, rows, grid, st);
         else launch<512, 1, 4, true>(a, rows, grid, st);
