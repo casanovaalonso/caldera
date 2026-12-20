@@ -525,6 +525,224 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
 #endif
 }
 
+// Native gfx1201 Wave32 INT8 WMMA v3 GEMM (non-planes):
+// - 16-byte XOR-swizzled [128][64] LDS (16 KiB -> 4 WG/WGP, 0 bank conflicts on ds_load_b128)
+// - Pipelined ds_load_b128 (fetches 2 K-substeps per instruction) overlapped with WMMA & global prefetch
+// - LDS-only barrier (s_wait_dscnt 0 + s_barrier)
+__global__ __launch_bounds__(256, 4) void i8_gemm_wmma_128x128_gfx12_kernel(
+    const int8_t* __restrict__ w, const float* __restrict__ w_scales, int64_t w_rows, int64_t w_cols,
+    const int8_t* __restrict__ a, const float* __restrict__ a_scales, int64_t tokens,
+    void* __restrict__ dst, int64_t ld_dst, int epi) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int kGroupN = 8;
+    const int num_m = (int)((tokens + 127) >> 7);
+    const int num_n = (int)((w_rows + 127) >> 7);
+    const int pid = (int) blockIdx.x;
+    const int tiles_per_group = kGroupN * num_m;
+    const int grp = pid / tiles_per_group;
+    const int first_n = grp * kGroupN;
+    const int grp_n = min(num_n - first_n, kGroupN);
+    const int in_grp = pid - grp * tiles_per_group;
+    const int bn = first_n + (in_grp % grp_n);
+    const int bm = in_grp / grp_n;
+
+    const int64_t m0 = (int64_t) bm * 128;
+    const int64_t n0 = (int64_t) bn * 128;
+
+    alignas(16) __shared__ int8_t sa[128][64];
+    alignas(16) __shared__ int8_t sw[128][64];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 1;      // 0..3 -> 32 M rows per warp
+    const int wn = warp & 1;       // 0..1 -> 64 N rows per warp
+    const int l_row = lane & 15;
+    const int lh2 = (lane >> 4) * 2;  // 0 or 2
+
+    const int load_r0 = tid >> 2;  // 0..63
+    const int col16   = tid & 3;   // 0..3 -> ks = 0..3
+    const int load_c  = col16 * 16;
+    const int st_swz  = (load_r0 >> 1) & 3;
+    const int sub8    = (col16 & 1) << 3;
+    const int st_off0 = (((col16 >> 1) ^ st_swz) << 4) + sub8;
+    const int st_off1 = (((2 + (col16 >> 1)) ^ st_swz) << 4) + sub8;
+
+    const int64_t ga0 = m0 + load_r0;
+    const int64_t ga1 = ga0 + 64;
+    const int64_t gw0 = n0 + load_r0;
+    const int64_t gw1 = gw0 + 64;
+    const bool a0_ok = (ga0 < tokens);
+    const bool a1_ok = (ga1 < tokens);
+    const bool w0_ok = (gw0 < w_rows);
+    const bool w1_ok = (gw1 < w_rows);
+
+    const int8_t* pa0 = a + ga0 * w_cols + load_c;
+    const int8_t* pa1 = a + ga1 * w_cols + load_c;
+    const int8_t* pw0 = w + gw0 * w_cols + load_c;
+    const int8_t* pw1 = w + gw1 * w_cols + load_c;
+
+    const int a_r0 = wm * 32 + l_row;
+    const int b_r0 = wn * 64 + l_row;
+    const int a_swz = (a_r0 >> 1) & 3;
+    const int b_swz = (b_r0 >> 1) & 3;
+    const int a_off01 = ((lh2 + 0) ^ a_swz) << 4;
+    const int a_off23 = ((lh2 + 1) ^ a_swz) << 4;
+    const int b_off01 = ((lh2 + 0) ^ b_swz) << 4;
+    const int b_off23 = ((lh2 + 1) ^ b_swz) << 4;
+
+    v8i32 acc[2][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int nj = 0; nj < 4; ++nj)
+            acc[mi][nj] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto lds_sync = []() {
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+        __builtin_amdgcn_s_barrier_signal(-1);
+        __builtin_amdgcn_s_barrier_wait(-1);
+        asm volatile("" ::: "memory");
+    };
+
+    auto store_lds = [&](uint4 va0, uint4 va1, uint4 vw0, uint4 vw1) {
+        *reinterpret_cast<uint2*>(&sa[load_r0     ][st_off0]) = make_uint2(va0.x, va0.y);
+        *reinterpret_cast<uint2*>(&sa[load_r0     ][st_off1]) = make_uint2(va0.z, va0.w);
+        *reinterpret_cast<uint2*>(&sa[load_r0 + 64][st_off0]) = make_uint2(va1.x, va1.y);
+        *reinterpret_cast<uint2*>(&sa[load_r0 + 64][st_off1]) = make_uint2(va1.z, va1.w);
+        *reinterpret_cast<uint2*>(&sw[load_r0     ][st_off0]) = make_uint2(vw0.x, vw0.y);
+        *reinterpret_cast<uint2*>(&sw[load_r0     ][st_off1]) = make_uint2(vw0.z, vw0.w);
+        *reinterpret_cast<uint2*>(&sw[load_r0 + 64][st_off0]) = make_uint2(vw1.x, vw1.y);
+        *reinterpret_cast<uint2*>(&sw[load_r0 + 64][st_off1]) = make_uint2(vw1.z, vw1.w);
+    };
+
+    auto wmma_step = [&](v2i32 a0, v2i32 a1, v2i32 b0, v2i32 b1, v2i32 b2, v2i32 b3) {
+        acc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, acc[0][0], false);
+        acc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b1, acc[0][1], false);
+        acc[0][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b2, acc[0][2], false);
+        acc[0][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b3, acc[0][3], false);
+        acc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b0, acc[1][0], false);
+        acc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, acc[1][1], false);
+        acc[1][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b2, acc[1][2], false);
+        acc[1][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b3, acc[1][3], false);
+    };
+
+    auto compute_tile = [&]() {
+        const v4i32 A0_01 = *reinterpret_cast<const v4i32*>(&sa[a_r0     ][a_off01]);
+        const v4i32 A1_01 = *reinterpret_cast<const v4i32*>(&sa[a_r0 + 16][a_off01]);
+        const v4i32 B0_01 = *reinterpret_cast<const v4i32*>(&sw[b_r0     ][b_off01]);
+        const v4i32 B1_01 = *reinterpret_cast<const v4i32*>(&sw[b_r0 + 16][b_off01]);
+        const v4i32 B2_01 = *reinterpret_cast<const v4i32*>(&sw[b_r0 + 32][b_off01]);
+        const v4i32 B3_01 = *reinterpret_cast<const v4i32*>(&sw[b_r0 + 48][b_off01]);
+        __builtin_amdgcn_sched_barrier(0);
+
+        wmma_step(v2i32{A0_01[0], A0_01[1]}, v2i32{A1_01[0], A1_01[1]},
+                  v2i32{B0_01[0], B0_01[1]}, v2i32{B1_01[0], B1_01[1]},
+                  v2i32{B2_01[0], B2_01[1]}, v2i32{B3_01[0], B3_01[1]});
+
+        const v4i32 A0_23 = *reinterpret_cast<const v4i32*>(&sa[a_r0     ][a_off23]);
+        const v4i32 A1_23 = *reinterpret_cast<const v4i32*>(&sa[a_r0 + 16][a_off23]);
+        const v4i32 B0_23 = *reinterpret_cast<const v4i32*>(&sw[b_r0     ][b_off23]);
+        const v4i32 B1_23 = *reinterpret_cast<const v4i32*>(&sw[b_r0 + 16][b_off23]);
+        const v4i32 B2_23 = *reinterpret_cast<const v4i32*>(&sw[b_r0 + 32][b_off23]);
+        const v4i32 B3_23 = *reinterpret_cast<const v4i32*>(&sw[b_r0 + 48][b_off23]);
+        __builtin_amdgcn_sched_barrier(0);
+
+        wmma_step(v2i32{A0_01[2], A0_01[3]}, v2i32{A1_01[2], A1_01[3]},
+                  v2i32{B0_01[2], B0_01[3]}, v2i32{B1_01[2], B1_01[3]},
+                  v2i32{B2_01[2], B2_01[3]}, v2i32{B3_01[2], B3_01[3]});
+        __builtin_amdgcn_sched_barrier(0);
+
+        wmma_step(v2i32{A0_23[0], A0_23[1]}, v2i32{A1_23[0], A1_23[1]},
+                  v2i32{B0_23[0], B0_23[1]}, v2i32{B1_23[0], B1_23[1]},
+                  v2i32{B2_23[0], B2_23[1]}, v2i32{B3_23[0], B3_23[1]});
+        wmma_step(v2i32{A0_23[2], A0_23[3]}, v2i32{A1_23[2], A1_23[3]},
+                  v2i32{B0_23[2], B0_23[3]}, v2i32{B1_23[2], B1_23[3]},
+                  v2i32{B2_23[2], B2_23[3]}, v2i32{B3_23[2], B3_23[3]});
+        __builtin_amdgcn_sched_barrier(0);
+    };
+
+    if (w_cols > 0) {
+        const bool k0_ok = (load_c < w_cols);
+        uint4 va0 = (a0_ok && k0_ok) ? *reinterpret_cast<const uint4*>(pa0) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 va1 = (a1_ok && k0_ok) ? *reinterpret_cast<const uint4*>(pa1) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 vw0 = (w0_ok && k0_ok) ? *reinterpret_cast<const uint4*>(pw0) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 vw1 = (w1_ok && k0_ok) ? *reinterpret_cast<const uint4*>(pw1) : make_uint4(0u, 0u, 0u, 0u);
+        store_lds(va0, va1, vw0, vw1);
+        lds_sync();
+
+        const int64_t k_main = (w_cols & ~63LL) - 64;
+        const bool full_tile = (m0 + 128 <= tokens) && (n0 + 128 <= w_rows);
+        if (full_tile) {
+            for (int64_t k0 = 0; k0 < k_main; k0 += 64) {
+                const int64_t kn = k0 + 64;
+                va0 = *reinterpret_cast<const uint4*>(pa0 + kn);
+                va1 = *reinterpret_cast<const uint4*>(pa1 + kn);
+                vw0 = *reinterpret_cast<const uint4*>(pw0 + kn);
+                vw1 = *reinterpret_cast<const uint4*>(pw1 + kn);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_tile();
+                lds_sync();
+                store_lds(va0, va1, vw0, vw1);
+                lds_sync();
+            }
+        } else {
+            for (int64_t k0 = 0; k0 < k_main; k0 += 64) {
+                const int64_t kn = k0 + 64;
+                va0 = a0_ok ? *reinterpret_cast<const uint4*>(pa0 + kn) : make_uint4(0u, 0u, 0u, 0u);
+                va1 = a1_ok ? *reinterpret_cast<const uint4*>(pa1 + kn) : make_uint4(0u, 0u, 0u, 0u);
+                vw0 = w0_ok ? *reinterpret_cast<const uint4*>(pw0 + kn) : make_uint4(0u, 0u, 0u, 0u);
+                vw1 = w1_ok ? *reinterpret_cast<const uint4*>(pw1 + kn) : make_uint4(0u, 0u, 0u, 0u);
+                __builtin_amdgcn_sched_barrier(0);
+                compute_tile();
+                lds_sync();
+                store_lds(va0, va1, vw0, vw1);
+                lds_sync();
+            }
+        }
+        compute_tile();
+        if (w_cols & 63LL) {
+            const int64_t kn = w_cols & ~63LL;
+            const bool kn_ok = (kn + load_c < w_cols);
+            va0 = (a0_ok && kn_ok) ? *reinterpret_cast<const uint4*>(pa0 + kn) : make_uint4(0u, 0u, 0u, 0u);
+            va1 = (a1_ok && kn_ok) ? *reinterpret_cast<const uint4*>(pa1 + kn) : make_uint4(0u, 0u, 0u, 0u);
+            vw0 = (w0_ok && kn_ok) ? *reinterpret_cast<const uint4*>(pw0 + kn) : make_uint4(0u, 0u, 0u, 0u);
+            vw1 = (w1_ok && kn_ok) ? *reinterpret_cast<const uint4*>(pw1 + kn) : make_uint4(0u, 0u, 0u, 0u);
+            lds_sync();
+            store_lds(va0, va1, vw0, vw1);
+            lds_sync();
+            compute_tile();
+        }
+    }
+
+    const int d_col = lane & 15;
+    const int d_r0 = (lane >> 4) * 8;
+    float ws_arr[4];
+#pragma unroll
+    for (int nj = 0; nj < 4; ++nj) {
+        const int64_t r = n0 + wn * 64 + nj * 16 + d_col;
+        ws_arr[nj] = (r < w_rows) ? w_scales[r] : 0.0f;
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = m0 + wm * 32 + mi * 16 + d_r0 + i;
+            if (t >= tokens) continue;
+            const float as = a_scales[t];
+#pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                const int64_t r = n0 + wn * 64 + nj * 16 + d_col;
+                if (r < w_rows) {
+                    const float v = (float) acc[mi][nj][i] * as * ws_arr[nj];
+                    store_epilogue(dst, ld_dst, epi, t, r, v);
+                }
+            }
+        }
+    }
+#endif
+}
+
 // Native gfx1201 Wave32 INT8 WMMA v2 GEMM for small M (tokens <= 16): BM=16, BN=64, BK=64, 4 warps (1x4).
 template <bool Planes>
 __global__ __launch_bounds__(128) void i8_gemm_wmma_16x64_kernel(
@@ -734,13 +952,19 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     i8_gemm_wmma_16x64_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(
                         seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
             } else if (tokens >= 128 && seg[i].rows >= 128 && (((seg[i].rows + 127) / 128) * ((tokens + 127) / 128) >= 128)) {
-                dim3 grid((unsigned)((seg[i].rows + 127) / 128), (unsigned)((tokens + 127) / 128));
-                if (seg[i].planes)
+                if (seg[i].planes) {
+                    dim3 grid((unsigned)((seg[i].rows + 127) / 128), (unsigned)((tokens + 127) / 128));
                     i8_gemm_wmma_128x128_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
                         seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
-                else
+                } else if ((w_cols & 15) == 0) {
+                    const unsigned total_tiles = (unsigned)(((seg[i].rows + 127) / 128) * ((tokens + 127) / 128));
+                    i8_gemm_wmma_128x128_gfx12_kernel<<<total_tiles, 256, 0, (cudaStream_t) stream>>>(
+                        static_cast<const int8_t*>(seg[i].w), ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
+                } else {
+                    dim3 grid((unsigned)((seg[i].rows + 127) / 128), (unsigned)((tokens + 127) / 128));
                     i8_gemm_wmma_128x128_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
                         seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
+                }
             } else {
                 dim3 grid((unsigned)((seg[i].rows + 63) / 64), (unsigned)((tokens + 63) / 64));
                 if (seg[i].planes)
