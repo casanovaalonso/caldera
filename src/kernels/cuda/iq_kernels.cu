@@ -1577,7 +1577,7 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     };
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
     if constexpr (TY == 40 && KC == 128) {
         using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
         const int iqs = lane & 3;
