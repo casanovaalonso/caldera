@@ -541,6 +541,12 @@ __device__ __forceinline__ void load_act_raw_64(
     }
 }
 
+#if defined(BASALT_HIP_GFX11)
+__device__ __forceinline__ void moe_lds_barrier_gfx11() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+#endif
+
 __device__ __forceinline__ void store_act_tile_64(_Float16 (&sa)[64][64], const ActRaw& r, int tid) {
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
@@ -552,6 +558,10 @@ __device__ __forceinline__ void store_act_tile_64(_Float16 (&sa)[64][64], const 
         const int c1 = (2 * s + 1) ^ (lr & 7);
         _Float16* dst0 = &sa[lr][c0 * 8];
         _Float16* dst1 = &sa[lr][c1 * 8];
+#elif defined(BASALT_HIP_GFX11)
+        const int c = s ^ (lr & 3);
+        _Float16* dst0 = &sa[lr][c * 16];
+        _Float16* dst1 = &sa[lr][c * 16 + 8];
 #else
         _Float16* dst0 = &sa[lr][s * 16];
         _Float16* dst1 = &sa[lr][s * 16 + 8];
@@ -691,6 +701,10 @@ __device__ __forceinline__ void store_w_tile_128(_Float16 (&sw)[128][64], const 
         const int c1 = (2 * s + 1) ^ (lr & 7);
         _Float16* dst0 = &sw[lr][c0 * 8];
         _Float16* dst1 = &sw[lr][c1 * 8];
+#elif defined(BASALT_HIP_GFX11)
+        const int c = s ^ (lr & 3);
+        _Float16* dst0 = &sw[lr][c * 16];
+        _Float16* dst1 = &sw[lr][c * 16 + 8];
 #else
         _Float16* dst0 = &sw[lr][s * 16];
         _Float16* dst1 = &sw[lr][s * 16 + 8];
@@ -816,10 +830,18 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
             r.valid[p] = (wb != nullptr);
             if (wb != nullptr) {
                 wb += blk * 36;
+#if defined(BASALT_HIP_GFX11)
+                using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
+                r.sc[p] = __builtin_nontemporal_load(wb + s_lane);
+                const v2u32_a4 w2 = __builtin_nontemporal_load(reinterpret_cast<const v2u32_a4*>(wb + 4 + s_lane * 8));
+                r.w0[p] = w2[0];
+                r.w1[p] = w2[1];
+#else
                 r.sc[p] = wb[s_lane];
                 const uint2 w2 = *reinterpret_cast<const uint2*>(wb + 4 + s_lane * 8);
                 r.w0[p] = w2.x;
                 r.w1[p] = w2.y;
+#endif
             }
         }
     };
@@ -860,6 +882,29 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
                 acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu0, acc_u[1][0]);
                 acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu1, acc_u[1][1]);
             }
+#elif defined(BASALT_HIP_GFX11)
+            const int swz = l_row & 3;
+#pragma unroll 1
+            for (int ks = 0; ks < 4; ++ks) {
+                const int col = (ks ^ swz) * 16;
+                const v16f16 a0 = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 0  + l_row][col]);
+                const v16f16 a1 = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 16 + l_row][col]);
+                v16f16 b0 = *reinterpret_cast<const v16f16*>(&sw[wn * 32 + 0  + l_row][col]);
+                v16f16 b1 = *reinterpret_cast<const v16f16*>(&sw[wn * 32 + 16 + l_row][col]);
+                __builtin_amdgcn_s_setprio(1);
+                acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc_g[0][0]);
+                acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc_g[1][0]);
+                b0 = *reinterpret_cast<const v16f16*>(&sw[64 + wn * 32 + 0  + l_row][col]);
+                acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc_g[0][1]);
+                acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc_g[1][1]);
+                b1 = *reinterpret_cast<const v16f16*>(&sw[64 + wn * 32 + 16 + l_row][col]);
+                acc_u[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc_u[0][0]);
+                acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc_u[1][0]);
+                acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc_u[0][1]);
+                acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc_u[1][1]);
+                __builtin_amdgcn_s_setprio(0);
+                __builtin_amdgcn_sched_barrier(0);
+            }
 #else
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 16) {
@@ -882,10 +927,17 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
 #endif
         }
         if (blk + 1 < nblk) {
+#if defined(BASALT_HIP_GFX11)
+            moe_lds_barrier_gfx11();
+            store_act_tile_64(sa, ar, tid);
+            store_w_tile_128(sw, wr, tid);
+            moe_lds_barrier_gfx11();
+#else
             __syncthreads();
             store_act_tile_64(sa, ar, tid);
             store_w_tile_128(sw, wr, tid);
             __syncthreads();
+#endif
         }
     }
 
@@ -937,10 +989,18 @@ __device__ __forceinline__ void load_w_raw_128_single(
         r.valid[p] = (gr < max_n);
         if (r.valid[p]) {
             const uint8_t* wb = w0_base + gr * row_bytes + b * 36;
+#if defined(BASALT_HIP_GFX11)
+            using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
+            r.sc[p] = __builtin_nontemporal_load(wb + s);
+            const v2u32_a4 w2 = __builtin_nontemporal_load(reinterpret_cast<const v2u32_a4*>(wb + 4 + s * 8));
+            r.w0[p] = w2[0];
+            r.w1[p] = w2[1];
+#else
             r.sc[p] = wb[s];
             const uint2 w2 = *reinterpret_cast<const uint2*>(wb + 4 + s * 8);
             r.w0[p] = w2.x;
             r.w1[p] = w2.y;
+#endif
         }
     }
 }
@@ -1024,6 +1084,29 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
                 acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b2, acc[1][2]);
                 acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b3, acc[1][3]);
             }
+#elif defined(BASALT_HIP_GFX11)
+            const int swz = l_row & 3;
+#pragma unroll 1
+            for (int ks = 0; ks < 4; ++ks) {
+                const int col = (ks ^ swz) * 16;
+                const v16f16 a0 = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 0  + l_row][col]);
+                const v16f16 a1 = *reinterpret_cast<const v16f16*>(&sa[wm * 32 + 16 + l_row][col]);
+                v16f16 b0 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 0  + l_row][col]);
+                v16f16 b1 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 16 + l_row][col]);
+                __builtin_amdgcn_s_setprio(1);
+                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
+                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
+                b0 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 32 + l_row][col]);
+                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][1]);
+                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][1]);
+                b1 = *reinterpret_cast<const v16f16*>(&sw[wn * 64 + 48 + l_row][col]);
+                acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][2]);
+                acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][2]);
+                acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][3]);
+                acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][3]);
+                __builtin_amdgcn_s_setprio(0);
+                __builtin_amdgcn_sched_barrier(0);
+            }
 #else
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 16) {
@@ -1046,10 +1129,17 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
 #endif
         }
         if (blk + 1 < nblk) {
+#if defined(BASALT_HIP_GFX11)
+            moe_lds_barrier_gfx11();
+            store_act_tile_64(sa, ar, tid);
+            store_w_tile_128(sw, wr, tid);
+            moe_lds_barrier_gfx11();
+#else
             __syncthreads();
             store_act_tile_64(sa, ar, tid);
             store_w_tile_128(sw, wr, tid);
             __syncthreads();
+#endif
         }
     }
 
@@ -1883,12 +1973,6 @@ __device__ __forceinline__ void dequant_w_e2m1_16(uint32_t w0, uint32_t w1, uint
     out0 = q0 * vsc;
     out1 = q1 * vsc;
 }
-
-#if defined(BASALT_HIP_GFX11)
-__device__ __forceinline__ void moe_lds_barrier_gfx11() {
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
-#endif
 
 template <bool Swiglu, bool Two>
 __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p) {
