@@ -314,7 +314,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
-#if defined(BASALT_BACKEND_HIP) && defined(_WIN32)
+#if defined(BASALT_BACKEND_HIP)
     const bool sh_fork = false;
 #else
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
@@ -389,6 +389,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.n_ff));
+    bool nat_q8_done = false;
     if (routed) {
     } else if (router_multi) {
         try {
@@ -407,6 +408,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
                 pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
+#if defined(BASALT_BACKEND_HIP)
+                if (n == 1 && !dm && v_.tile_type(l) == 0 && (N % 32 == 0) &&
+                    basalt::kernels::cpu::expert_layout().native &&
+                    basalt::kernels::cpu::expert_layout().fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32) {
+                    pa.q8_x = xm;
+                    pa.q8_out = v_.nat_xq_;
+                    pa.q8_n_embd = (int) N;
+                    nat_q8_done = true;
+                }
+#endif
                 native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
             } else {
                 native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
@@ -505,7 +516,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-        nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
+        if (!sh_fork && nat_q8_done && sh_pair && wsd->native_type == basalt::kernels::kNativeI8Row) {
+            nsw.q8_1 = v_.nat_xq_;
+            nsw.x_q8_ready = true;
+        } else {
+            nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
+        }
         {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
@@ -525,7 +541,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
-    if (dm || v_.tile_type(l) != 0) {}
+    if (dm || v_.tile_type(l) != 0 || nat_q8_done) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

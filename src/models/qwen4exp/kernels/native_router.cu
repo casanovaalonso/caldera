@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <stdexcept>
 
 namespace basalt::kernels {
@@ -132,6 +133,36 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     route_row<REG, KT, NORM>(logits + (size_t) blockIdx.x * (REG * 32), ids + (size_t) blockIdx.x * KT,
                              weights + (size_t) blockIdx.x * KT, threadIdx.x);
 }
+struct RouterQ81Block {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(RouterQ81Block) == 36, "Q8_1 block size");
+
+__device__ __forceinline__ void quantize_q8_1_warps(const float* __restrict__ x, void* __restrict__ out,
+                                                    int total_blocks, int warp_id, int n_warps, int lane) {
+    auto* dst = static_cast<RouterQ81Block*>(out);
+    for (int b = warp_id; b < total_blocks; b += n_warps) {
+        const float xi = x[(size_t) b * 32 + lane];
+        float amax = fabsf(xi);
+        float sum = xi;
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+            sum += __shfl_xor_sync(0xffffffffu, sum, mask);
+        }
+        const float d = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
+        const float inv = d > 0.0f ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(xi * inv);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        dst[b].qs[lane] = (int8_t) (d > 0.0f ? q : 0);
+        if (lane == 0) {
+            const float sv = isfinite(sum) ? sum : 0.0f;
+            dst[b].ds = __halves2half2(__float2half(d), __float2half(sv));
+        }
+    }
+}
+
 // The window's rows routed by the warps of one block (warp w takes rows w, w + 32, ...), then the block plans them
 // (resident_plan's kernel, the same plan): one launch where there were two
 template <int REG, int KT, bool NORM>
@@ -189,6 +220,49 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
         counts[1] = KT;
         counts[2] = 0;
     }
+}
+template <int REG, int KT, bool NORM>
+__launch_bounds__(256, 1)
+__global__ void route_plan1_q8(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                               ResidentPlanArgs p) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int lane = (int) threadIdx.x;
+    const int w = (int) threadIdx.y;
+    if (w == 0) {
+        const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
+        const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
+        if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[expert], 1u);
+        if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {
+            if (lane == 0) {
+                p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+                if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+            }
+        } else {
+            const long long capx = p.capx;
+            int32_t* counts = p.plan;
+            int32_t* start = p.plan + 4;
+            int32_t* dst = start + capx + 1;
+            int32_t* tok = dst + capx;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+            int32_t* start2 = p.plan + ptr_off + 4 * capx;
+            if (lane < KT) {
+                ptr[lane] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+                start[lane] = lane;
+                dst[lane] = lane;
+                tok[lane] = 0;
+            }
+            if (lane == 0) {
+                start[KT] = KT;
+                start2[0] = KT;
+                counts[0] = KT;
+                counts[1] = KT;
+                counts[2] = 0;
+            }
+        }
+    }
+    quantize_q8_1_warps(p.q8_x, p.q8_out, p.q8_n_embd / 32, w, 8, lane);
 }
 // A few tokens (every entry in one warp's lanes): route_plan's output with a warp a token routing, then warp 0 planning.
 // Fewer entries than a group holds, so each expert has one group; groups follow their experts' first entries and an
@@ -516,6 +590,13 @@ RoutePlan1Fn route_plan1_fn(int n_expert, int k, bool norm) {
     if (n_expert == 256 && k == 10) return norm ? route_plan1<8, 10, true> : route_plan1<8, 10, false>;
     return nullptr;
 }
+RoutePlan1Fn route_plan1_q8_fn(int n_expert, int k, bool norm) {
+    if (n_expert == 512 && k == 10) return norm ? route_plan1_q8<16, 10, true> : route_plan1_q8<16, 10, false>;
+    if (n_expert == 256 && k == 8) return norm ? route_plan1_q8<8, 8, true> : route_plan1_q8<8, 8, false>;
+    if (n_expert == 512 && k == 8) return norm ? route_plan1_q8<16, 8, true> : route_plan1_q8<16, 8, false>;
+    if (n_expert == 256 && k == 10) return norm ? route_plan1_q8<8, 10, true> : route_plan1_q8<8, 10, false>;
+    return nullptr;
+}
 }
 bool native_router_supported(int64_t n_expert, int64_t k) { return route_fn((int) n_expert, (int) k, true) != nullptr; }
 void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream) {
@@ -548,9 +629,14 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
         !valid(ids, (size_t) n_tok * k * 4) || !valid(weights, (size_t) n_tok * k * 4) || plan.plan == nullptr ||
         plan.res == nullptr)
         throw std::invalid_argument("native router (plan) requires a stream, aligned buffers, a plan and at most 1024 entries");
-    if (n_tok == 1) {   // one warp, no block barrier: the same plan
-        launch_pdl(route_plan1_fn(n_expert, k, norm), dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream), logits, ids,
-                   weights, plan);
+    if (n_tok == 1) {   // one warp (or 8 warps when fusing Q8_1 quantization)
+        const bool do_q8 = plan.q8_x != nullptr && plan.q8_out != nullptr && plan.q8_n_embd > 0 && (plan.q8_n_embd % 32 == 0);
+        if (do_q8)
+            launch_pdl(route_plan1_q8_fn(n_expert, k, norm), dim3(1), dim3(32, 8), 0, static_cast<cudaStream_t>(stream),
+                       logits, ids, weights, plan);
+        else
+            launch_pdl(route_plan1_fn(n_expert, k, norm), dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream),
+                       logits, ids, weights, plan);
     } else if (n_tok * k <= 32) {   // every entry in one warp: one block barrier, the same plan
         launch_pdl(route_plan_few_fn(n_expert, k, norm), dim3(1), dim3(32, (unsigned) n_tok), 0,
                    static_cast<cudaStream_t>(stream), logits, ids, weights, n_tok, plan);

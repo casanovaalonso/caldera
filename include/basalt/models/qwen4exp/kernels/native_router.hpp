@@ -30,6 +30,9 @@ struct ResidentPlanArgs {
     long long capx = 0;
     uint32_t* plan_err = nullptr;
     uint32_t* tally = nullptr;   ///< the layer's routed-expert counts [n_expert] (device, added to; null: none kept)
+    const float* q8_x = nullptr;   ///< optional activation [n_tok, q8_n_embd] to quantize into q8_out in the same launch
+    void* q8_out = nullptr;        ///< optional Q8_1 output [n_tok, q8_n_embd / 32]
+    int q8_n_embd = 0;             ///< activation width (multiple of 32)
 };
 /// native_router_multi followed by resident_plan over its n_tok * k entries, in one launch with the same outputs
 /// (n_tok * k at most kRoutePlanMax).

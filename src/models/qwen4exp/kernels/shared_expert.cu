@@ -42,6 +42,8 @@
 #include <cstring>
 #include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include <cuda_fp16.h>
 
 namespace basalt::kernels {
 namespace {
@@ -100,6 +102,147 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
     }
 }
 
+#if defined(BASALT_BACKEND_HIP)
+struct HipShQ81Block {
+    __half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(HipShQ81Block) == 36, "HipShQ81Block size");
+
+template<int NC>
+__global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
+        const int8_t* __restrict__ w, const float* __restrict__ scales,
+        const float* gate, const float* up, const float* g, float* __restrict__ out,
+        int n_in, int n_out) {
+    extern __shared__ HipShQ81Block sh_xs[];
+    const int lane = threadIdx.x & 31;
+    const int warp = int(threadIdx.x >> 5);
+    const int row = int(blockIdx.x) * 4 + warp;
+    const int nb = n_in / 32;
+    const int steps = (n_in + 511) / 512;
+    const bool valid = row < n_out;
+    const int r = valid ? row : n_out - 1;
+    const uint8_t* wr = reinterpret_cast<const uint8_t*>(w + (size_t) r * n_in) + 16 * lane;
+    const int b = lane >> 1;
+    const int h = lane & 1;
+
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+    constexpr int B = 8;
+    for (int s0 = 0; s0 < steps; s0 += B) {
+        uint4 wq[B];
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if (s0 + i < steps && (s0 + i) * 16 + b < nb) {
+                wq[i] = *reinterpret_cast<const uint4*>(wr + (size_t) (s0 + i) * 512);
+            }
+        }
+        if (s0 == 0) {
+            pdl_launch_dependents();
+            pdl_wait();
+            constexpr int U = 4;
+            for (int j0 = warp; j0 < NC * nb; j0 += 4 * U) {
+                float gv[U], uv[U];
+#pragma unroll
+                for (int t = 0; t < U; ++t) {
+                    const int j = j0 + 4 * t;
+                    if (j < NC * nb) {
+                        gv[t] = gate[j * 32 + lane];
+                        uv[t] = up[j * 32 + lane];
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < U; ++t) {
+                    const int j = j0 + 4 * t;
+                    if (j < NC * nb) {
+                        const float gi = gv[t];
+                        const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
+                        float amax = fabsf(xi);
+                        float sum = xi;
+#pragma unroll
+                        for (int mask = 16; mask; mask >>= 1) {
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+                            sum += __shfl_xor_sync(0xffffffffu, sum, mask);
+                        }
+                        const float d = isfinite(amax / 127.0f) ? (amax / 127.0f) : 0.0f;
+                        const float inv = d > 0.0f ? (127.0f / amax) : 0.0f;
+                        int q = __float2int_rn(xi * inv);
+                        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                        sh_xs[j].qs[lane] = (int8_t) (d > 0.0f ? q : 0);
+                        if (lane == 0) {
+                            const float sv = isfinite(sum) ? sum : 0.0f;
+                            sh_xs[j].ds = __halves2half2(__float2half(d), __float2half(sv));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if (s0 + i >= steps) break;
+            const int kb = (s0 + i) * 16 + b;
+            const bool active = kb < nb;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (active) {
+                    const HipShQ81Block* xb = sh_xs + (size_t) c * nb + kb;
+                    const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
+                    const int v = DP4A(int(wq[i].x), u[0],
+                                  DP4A(int(wq[i].y), u[1],
+                                  DP4A(int(wq[i].z), u[2],
+                                  DP4A(int(wq[i].w), u[3], 0))));
+                    const float dx = __low2float(xb->ds);
+                    acc[c] = fmaf(dx, float(v), acc[c]);
+                }
+            }
+        }
+    }
+
+    const float sc = valid ? __ldg(scales + row) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float a = acc[c];
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 8));
+        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 16));
+        if (lane == 0 && valid) {
+            const float gt = __fdividef(1.0f, 1.0f + __expf(-g[c]));
+            out[(size_t) c * n_out + row] = (a * sc) * gt;
+        }
+    }
+}
+
+bool hip_i8row_swiglu_down_scale_ok(const NativeSharedWeights& nw, int n_ff, int n_tok) {
+    if (nw.down_type != kNativeI8Row || n_tok < 1 || n_tok > 8 || n_ff <= 0 || n_ff % 32 != 0 || n_ff > 8192)
+        return false;
+    if (((uintptr_t) nw.down_data & 15u) != 0) return false;
+    return (size_t) n_tok * ((size_t) n_ff / 32) * sizeof(HipShQ81Block) <= 48 * 1024;
+}
+
+void launch_hip_i8row_swiglu_down_scale(const NativeSharedWeights& nw, const float* gate, const float* up,
+                                        const float* g, float* out, int n_ff, int n_embd, int n_tok, cudaStream_t cs) {
+    const auto* w = static_cast<const int8_t*>(nw.down_data);
+    const auto* scales = reinterpret_cast<const float*>(w + (size_t) n_embd * n_ff);
+    const dim3 grid(unsigned((n_embd + 3) / 4));
+    const size_t smem = (size_t) n_tok * ((size_t) n_ff / 32) * sizeof(HipShQ81Block);
+    switch (n_tok) {
+    case 1: launch_pdl(hip_i8row_swiglu_down_scale_kernel<1>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 2: launch_pdl(hip_i8row_swiglu_down_scale_kernel<2>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 3: launch_pdl(hip_i8row_swiglu_down_scale_kernel<3>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 4: launch_pdl(hip_i8row_swiglu_down_scale_kernel<4>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 5: launch_pdl(hip_i8row_swiglu_down_scale_kernel<5>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 6: launch_pdl(hip_i8row_swiglu_down_scale_kernel<6>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    case 7: launch_pdl(hip_i8row_swiglu_down_scale_kernel<7>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    default: launch_pdl(hip_i8row_swiglu_down_scale_kernel<8>, grid, dim3(128), smem, cs, w, scales, gate, up, g, out, n_ff, n_embd); break;
+    }
+}
+#endif
+
 constexpr bool fused_swiglu_q81_enabled() { return true; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
 // x's q8_1 (n_ff <= n_embd)
@@ -139,7 +282,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          (int) n_ff, stream);
         return;
     }
-    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (!nw.x_q8_ready) native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
@@ -148,16 +291,23 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
-    if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
-    if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
-        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
-                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
-    } else {
-        if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
-        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
-            out, g, (int) n_embd);
+#if defined(BASALT_BACKEND_HIP)
+    if (gate_inp_bf16 == nullptr && g_ready == nullptr && hip_i8row_swiglu_down_scale_ok(nw, (int) n_ff, n_tok)) {
+        launch_hip_i8row_swiglu_down_scale(nw, gate, up, g, out, (int) n_ff, (int) n_embd, n_tok, cs);
+    } else
+#endif
+    {
+        swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+        if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
+        if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
+            if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+            launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
+                       dim3(THREADS), 0, cs, out, g, (int) n_embd);
+        } else {
+            if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+            sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
+                out, g, (int) n_embd);
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
