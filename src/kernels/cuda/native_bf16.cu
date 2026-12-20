@@ -268,6 +268,93 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     // the weights are constant data: each row's first pair is staged and the rest are pulled into L2 before pdl_wait, so
     // the rows' bytes arrive during the previous kernel's tail
     const int npairs = n_in / 2;
+#if defined(BASALT_HIP_GFX11)
+    __shared__ float partials[R][NT][32];
+    if constexpr (BLOCK_SIZE > 32) {
+        if (t < 32)
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) partials[r][k][t] = 0.0f;
+        __syncthreads();
+    }
+    float acc[R][NT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    if constexpr (BLOCK_SIZE == 256) {
+        if (npairs == 1024) {
+            uint32_t wv[R][4];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (r0 + r < n_out) {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s)
+                        wv[r][s] = __builtin_nontemporal_load(&wr[r][t + s * 256]);
+                } else {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) wv[r][s] = 0u;
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int pair = t + s * 256;
+                float2 in[NT];
+#pragma unroll
+                for (int k = 0; k < NT; ++k)
+                    in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (r0 + r >= n_out) break;
+                    const uint32_t weight = wv[r][s];
+                    const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+                    for (int k = 0; k < NT; ++k) {
+                        acc[r][k] = __fmaf_rn(a, in[k].x, acc[r][k]);
+                        acc[r][k] = __fmaf_rn(b, in[k].y, acc[r][k]);
+                    }
+                }
+            }
+        } else {
+            for (int pair = t; pair < npairs; pair += BLOCK_SIZE) {
+                float2 in[NT];
+#pragma unroll
+                for (int k = 0; k < NT; ++k)
+                    in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (r0 + r >= n_out) break;
+                    const uint32_t weight = __builtin_nontemporal_load(&wr[r][pair]);
+                    const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+                    for (int k = 0; k < NT; ++k) {
+                        acc[r][k] = __fmaf_rn(a, in[k].x, acc[r][k]);
+                        acc[r][k] = __fmaf_rn(b, in[k].y, acc[r][k]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (int pair = t; pair < npairs; pair += BLOCK_SIZE) {
+            float2 in[NT];
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.f, 0.f);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (r0 + r >= n_out) break;
+                const uint32_t weight = __builtin_nontemporal_load(&wr[r][pair]);
+                const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    acc[r][k] = __fmaf_rn(a, in[k].x, acc[r][k]);
+                    acc[r][k] = __fmaf_rn(b, in[k].y, acc[r][k]);
+                }
+            }
+        }
+    }
+#else
     uint32_t first_weight[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -309,6 +396,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
             }
         }
     }
+#endif
     constexpr int P = R * NT;
     static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
     float* flat = &acc[0][0];
@@ -448,7 +536,11 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
     const int sms = sm_count();
+#if defined(BASALT_HIP_GFX11)
+    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= 3 * sms ? 1 : n_out <= 6 * sms ? 2 : 4;
+#else
     const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4;
+#endif
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
     const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
 #define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
