@@ -927,6 +927,184 @@ __global__ void __launch_bounds__((DV / 16 + 1) * 32, 2) gdn_chunk_gfx12_kernel(
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
     else consume_gfx12<In, HV, DV>(sm, s_tmp[warp], state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
+
+template <class In, int HV, int DV>
+__global__ void __launch_bounds__((DV / 16) * 32, 1) gdn_chunk_coop_gfx12_kernel(
+    float* __restrict__ state, const float* __restrict__ hist, const In* __restrict__ qkv,
+    const float* __restrict__ conv_w, const QkChunk* __restrict__ qk, const Control* __restrict__ ctl,
+    __nv_bfloat16* __restrict__ y, int T) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using v8bf16 = __bf16 __attribute__((ext_vector_type(8)));
+    using v8f32  = float  __attribute__((ext_vector_type(8)));
+    constexpr int NC = DV / 16;
+    constexpr int NTH_C = NC * 32;
+    constexpr int MT = S / 16;
+    constexpr int C = conv_channels<HV>();
+    constexpr int PER_ROW = DV * (int) sizeof(In) / 16;
+    constexpr int EL = 16 / (int) sizeof(In);
+    extern __shared__ __align__(16) unsigned char backing[];
+    auto& sg = *reinterpret_cast<Stage<In, DV>*>(backing);
+    __shared__ float s_tmp[NC][16][17];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int d_col = lane & 15;
+    const int d_r0  = (lane >> 4) * 8;
+    const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
+    const int chunks = (T + CK - 1) / CK;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int col = warp * 16 + d_col;
+    const int v_off = head * S + vstart + col;
+    float (*tmp)[17] = s_tmp[warp];
+
+    v8f32 st[MT];
+    {
+        float* st_in = state;
+        asm volatile("" : "+s"(st_in));
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const float* sp = st_in + (size_t) (m * 16 + d_r0) * rs + v_off;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[m][i] = sp[(size_t) i * rs];
+        }
+    }
+
+    const int ch = 2 * HK * S + v_off;
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+    float h0 = hist[ch * 3 + 0], h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
+
+    const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    const ControlTile& p = sg.control;
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        if (chunk > 0) __syncthreads();
+        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
+        uint4* qd = reinterpret_cast<uint4*>(&sg.qk);
+#pragma unroll
+        for (int i = tid; i < (int) (sizeof(QkTile) / 16); i += NTH_C) qd[i] = __ldg(qs + i);
+        const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
+        uint4* cd = reinterpret_cast<uint4*>(&sg.control);
+#pragma unroll
+        for (int i = tid; i < (int) (sizeof(ControlTile) / 16); i += NTH_C) cd[i] = __ldg(cs + i);
+#pragma unroll
+        for (int i = tid; i < CK * PER_ROW; i += NTH_C) {
+            const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL, t_idx = chunk * CK + row;
+            uint4* dst = reinterpret_cast<uint4*>(sg.value + value_index<DV>(row, c_el));
+            *dst = (t_idx < T) ? __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t_idx * C + c_el))
+                               : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        v8f32 pred = {0,0,0,0,0,0,0,0}, hist_acc = {0,0,0,0,0,0,0,0};
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const v8bf16 ka = *reinterpret_cast<const v8bf16*>(sg.qk.k + vector_index(d_col, m * 16 + d_r0));
+            const v8bf16 qa = *reinterpret_cast<const v8bf16*>(sg.qk.q + vector_index(d_col, m * 16 + d_r0));
+            uint16_t sb_u[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sb_u[i] = __bfloat16_as_ushort(__float2bfloat16_rn(st[m][i]));
+            v8bf16 sb;
+            __builtin_memcpy(&sb, sb_u, 16);
+            pred     = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ka, sb, pred);
+            hist_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa, sb, hist_acc);
+        }
+
+        float x0, x1, x2;
+        if (d_r0 == 0) {
+            x0 = h0; x1 = h1; x2 = h2;
+        } else {
+            x0 = ld1(sg.value + value_index<DV>(5, col));
+            x1 = ld1(sg.value + value_index<DV>(6, col));
+            x2 = ld1(sg.value + value_index<DV>(7, col));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = d_r0 + i;
+            const float x = ld1(sg.value + value_index<DV>(row, col));
+            const float v = (chunk * CK + row < T) ? conv_silu<In>(x0, x1, x2, x, w) : 0.0f;
+            tmp[row][d_col] = v - p.prefix[row] * pred[i];
+            x0 = x1; x1 = x2; x2 = x;
+        }
+        if (d_r0 == 0) {
+            h0 = ld1(sg.value + value_index<DV>(13, col));
+            h1 = ld1(sg.value + value_index<DV>(14, col));
+            h2 = ld1(sg.value + value_index<DV>(15, col));
+        }
+        __syncwarp();
+
+        float tc[16];
+#pragma unroll
+        for (int c = 0; c < 16; ++c) tc[c] = tmp[c][d_col];
+
+        float d_loc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = d_r0 + i;
+            float acc = 0.0f;
+            const float* srow = p.solve + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) acc = fmaf(srow[c], tc[c], acc);
+            }
+            d_loc[i] = acc;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tmp[d_r0 + i][d_col] = d_loc[i];
+        __syncwarp();
+
+#pragma unroll
+        for (int c = 0; c < 16; ++c) tc[c] = tmp[c][d_col];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = d_r0 + i;
+            float out = p.prefix[row] * hist_acc[i];
+            const float* mrow = p.mqk + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) out = fmaf(mrow[c], tc[c], out);
+            }
+            const int t0 = chunk * CK + row;
+            if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col] = __float2bfloat16_rn(out * scale);
+        }
+
+        uint16_t db_u[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) db_u[i] = __bfloat16_as_ushort(__float2bfloat16_rn(d_loc[i] * p.suffix[d_r0 + i]));
+        v8bf16 db;
+        __builtin_memcpy(&db, db_u, 16);
+        const float decay = p.prefix[CK - 1];
+        const v8f32 vdec = {decay, decay, decay, decay, decay, decay, decay, decay};
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            st[m] = st[m] * vdec;
+            uint16_t kt_u[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) kt_u[i] = __bfloat16_as_ushort(sg.qk.k[vector_index(d_r0 + i, m * 16 + d_col)]);
+            v8bf16 ka_t;
+            __builtin_memcpy(&ka_t, kt_u, 16);
+            st[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ka_t, db, st[m]);
+        }
+    }
+
+    {
+        float* st_out = state;
+        asm volatile("" : "+s"(st_out));
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float* sp = st_out + (size_t) (m * 16 + d_r0) * rs + v_off;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sp[(size_t) i * rs] = st[m][i];
+        }
+    }
+#else
+    (void) state; (void) hist; (void) qkv; (void) conv_w; (void) qk; (void) ctl; (void) y; (void) T;
+#endif
+}
 #endif
 
 template <class In, int HV, int DV>
@@ -1124,8 +1302,20 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
         if (g12 == 0) {
             int maj = 0;
             (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-            g12 = (maj == 11 || maj == 12) ? 1 : -1;
+            g12 = (maj == 12) ? 2 : (maj == 11 ? 1 : -1);
             is_g12[dev].store(g12, std::memory_order_relaxed);
+        }
+        if (g12 == 2) {
+            static std::atomic<bool> attr_coop12[64];
+            if (!attr_coop12[dev].load(std::memory_order_acquire)) {
+                (void) cudaFuncSetAttribute(gdn_chunk_coop_gfx12_kernel<In, HV, DV>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            (int) sizeof(Stage<In, DV>));
+                attr_coop12[dev].store(true, std::memory_order_release);
+            }
+            gdn_chunk_coop_gfx12_kernel<In, HV, DV><<<HV * (S / DV), (DV / 16) * 32, sizeof(Stage<In, DV>), s>>>(
+                state, hist, qkv, conv_w, qk, ctl, y, T);
+            return;
         }
         if (g12 == 1) {
         static std::atomic<bool> attr12[64];
