@@ -80,7 +80,11 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
     using C = Chain<CH>;
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
+#if defined(BASALT_HIP_GFX12)
+    constexpr int TB = (T > 4 && CH > 4) ? 4 : T;
+#else
     constexpr int TB = T > 4 ? 4 : T;
+#endif
     // Stage TB tokens per pass: halves LDS for T=5..8 (45 KB -> 22.5 KB at CH=8, 26.6 KB -> 13.3 KB at CH=4),
     // doubling workgroup occupancy on RDNA3/4 (64 KiB LDS/CU) with identical weight memory traffic.
     __shared__ __align__(16) int8_t codes[TB][K];
