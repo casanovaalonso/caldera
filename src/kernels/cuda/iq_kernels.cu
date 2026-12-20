@@ -1577,6 +1577,35 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     };
+#if defined(BASALT_HIP_GFX11)
+    if constexpr (TY == 40 && KC == 128) {
+        using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
+        const int iqs = lane & 3;
+        const int kbx0 = lane >> 2;
+        const bool d_leader = (iqs == 0);
+        const block_nvfp4* base = (const block_nvfp4*) row;
+        v2u32_a4 q64[4];
+        uint32_t d_pack[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const block_nvfp4* b = base + (kbx0 + 8 * i);
+            q64[i] = __builtin_nontemporal_load(reinterpret_cast<const v2u32_a4*>(b->qs + 8 * iqs));
+            d_pack[i] = d_leader ? __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(b->d)) : 0u;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t dp = __shfl_sync(0xffffffffu, d_pack[i], lane & ~3);
+            typename S::W w;
+            w.v[0] = get_int_from_table_16((int) q64[i][0], kvalues_fp4);
+            w.v[1] = get_int_from_table_16((int) q64[i][1], kvalues_fp4);
+            w.d4 = nvfp4_scale_dev((uint8_t) ((dp >> (8 * iqs)) & 0xFFu));
+            const int kbx = kbx0 + 8 * i;
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+        }
+    } else
+#endif
     if constexpr (KC > 0) {
 #pragma unroll
         for (int k = lane; k < KC; k += 32) call(k);
@@ -2670,6 +2699,37 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     using F = Fmt<TY>;
     using S = Split<TY>;
     float a[4][NC];
+#if defined(BASALT_HIP_GFX11)
+    if constexpr (TY == 40 && KC == 32) {
+        using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
+        const int iqs = t & 3;
+        const int kbx0 = t >> 2;
+        const bool d_leader = (iqs == 0);
+        const int shfl_src = (threadIdx.x & 31) & ~3;
+        const block_nvfp4* base = (const block_nvfp4*) row;
+        v2u32_a4 q64[4];
+        uint32_t d_pack[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const block_nvfp4* b = base + (kbx0 + 2 * i);
+            q64[i] = __builtin_nontemporal_load(reinterpret_cast<const v2u32_a4*>(b->qs + 8 * iqs));
+            d_pack[i] = d_leader ? __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(b->d)) : 0u;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t dp = __shfl_sync(0xffffffffu, d_pack[i], shfl_src);
+            typename S::W w;
+            w.v[0] = get_int_from_table_16((int) q64[i][0], kvalues_fp4);
+            w.v[1] = get_int_from_table_16((int) q64[i][1], kvalues_fp4);
+            w.d4 = nvfp4_scale_dev((uint8_t) ((dp >> (8 * iqs)) & 0xFFu));
+            const int kbx = kbx0 + 2 * i;
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                a[i][c] = (EXACT_N || c < n) ? S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs) : 0.0f;
+        }
+    } else
+#endif
+    {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
 #pragma unroll
@@ -2697,6 +2757,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         } else {
             for (int k = t + 8 * i; k < K; k += 32) call(k);
         }
+    }
     }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
