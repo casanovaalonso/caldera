@@ -742,14 +742,13 @@ __device__ __forceinline__ void store_w_tile_128(_Float16 (&sw)[128][64], const 
 using v2i32_fp8 = int __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ float ue4m3_to_f32_fp8(uint8_t b) {
-    const uint32_t u = uint32_t(b) & 0x7Fu;
-    const uint32_t exp = u >> 3;
-    const uint32_t mant = u & 7u;
-    if (exp) {
-        const uint32_t bits = ((exp + 120u) << 23) | (mant << 20);
-        return __uint_as_float(bits);
-    }
-    return (float) mant * (1.0f / 512.0f);
+    return __builtin_amdgcn_cvt_f32_fp8(uint32_t(b) & 0x7Fu, 0);
+}
+__device__ __forceinline__ void lds_sync_gfx12() {
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    __builtin_amdgcn_s_barrier_signal(-1);
+    __builtin_amdgcn_s_barrier_wait(-1);
+    asm volatile("" ::: "memory");
 }
 
 __device__ __forceinline__ uint32_t e2m1_bytes_to_fp8x4(uint32_t bytes_lo4) {
@@ -1546,6 +1545,7 @@ __global__ __launch_bounds__(256, 3) void batch_gate_up_wmma_128_gfx12_kernel(Ba
             for (int i = 0; i < 8; ++i) acc_u[0][1][i] = fmaf(t0[i], s0[i], acc_u[0][1][i]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc_u[1][1][i] = fmaf(t1[i], s1[i], acc_u[1][1][i]);
+            __builtin_amdgcn_sched_barrier(0);
         }
     };
 
@@ -1574,7 +1574,7 @@ __global__ __launch_bounds__(256, 3) void batch_gate_up_wmma_128_gfx12_kernel(Ba
             load_w_full(wr, 0);
             store_act_tile_128_fp8<true>(sa, sa_sc, ar, tid);
             store_w_tile_128_256t_fp8<true>(sw, sw_sc, wr, tid);
-            __syncthreads();
+            lds_sync_gfx12();
         }
         for (int64_t blk = 0; blk < nblk; ++blk) {
             if (blk + 1 < nblk) {
@@ -1583,10 +1583,10 @@ __global__ __launch_bounds__(256, 3) void batch_gate_up_wmma_128_gfx12_kernel(Ba
             }
             compute_k();
             if (blk + 1 < nblk) {
-                __syncthreads();
+                lds_sync_gfx12();
                 store_act_tile_128_fp8<true>(sa, sa_sc, ar, tid);
                 store_w_tile_128_256t_fp8<true>(sw, sw_sc, wr, tid);
-                __syncthreads();
+                lds_sync_gfx12();
             }
         }
     } else {
@@ -1815,6 +1815,7 @@ __global__ __launch_bounds__(256, 3) void batch_down_wmma_128_gfx12_kernel(Batch
             for (int i = 0; i < 8; ++i) acc[0][3][i] = fmaf(t0[i], s0[i], acc[0][3][i]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[1][3][i] = fmaf(t1[i], s1[i], acc[1][3][i]);
+            __builtin_amdgcn_sched_barrier(0);
         }
     };
 
@@ -1843,7 +1844,7 @@ __global__ __launch_bounds__(256, 3) void batch_down_wmma_128_gfx12_kernel(Batch
             load_w_full(wr, 0);
             store_act_tile_128_fp8<true>(sa, sa_sc, ar, tid);
             store_w_tile_128_256t_fp8<true>(sw, sw_sc, wr, tid);
-            __syncthreads();
+            lds_sync_gfx12();
         }
         for (int64_t blk = 0; blk < nblk; ++blk) {
             if (blk + 1 < nblk) {
@@ -1852,10 +1853,10 @@ __global__ __launch_bounds__(256, 3) void batch_down_wmma_128_gfx12_kernel(Batch
             }
             compute_k();
             if (blk + 1 < nblk) {
-                __syncthreads();
+                lds_sync_gfx12();
                 store_act_tile_128_fp8<true>(sa, sa_sc, ar, tid);
                 store_w_tile_128_256t_fp8<true>(sw, sw_sc, wr, tid);
-                __syncthreads();
+                lds_sync_gfx12();
             }
         }
     } else {
