@@ -311,7 +311,11 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
 #endif
             }
             const int k = j * 16;
+#if defined(BASALT_HIP_GFX103)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int ti = 0; ti < kArr; ++ti) {
                 if (NT == 0 && ti >= nt) break;
                 const uint4* xp = reinterpret_cast<const uint4*>(xn + (std::size_t) (t0 + ti) * kHipTotal + k);
@@ -354,7 +358,11 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
         const int row = b - kHipRank;
         if (w_inject == nullptr || row >= kHipStreams) return;
         const uint4* w8 = reinterpret_cast<const uint4*>(w_inject + (std::size_t) row * kHipTotal);
+#if defined(BASALT_HIP_GFX103)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int it = 0; it < 4; ++it) {
             const int j = tid + it * 256;
             const uint4 wp = w8[j];
@@ -367,7 +375,11 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
             const float wf6 = hip_bf16_to_f32((std::uint16_t) (wp.w & 0xffffu));
             const float wf7 = hip_bf16_to_f32((std::uint16_t) (wp.w >> 16));
             const int k = j * 8;
+#if defined(BASALT_HIP_GFX103)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int ti = 0; ti < kArr; ++ti) {
                 if (NT == 0 && ti >= nt) break;
                 const uint4 xp = *reinterpret_cast<const uint4*>(xn + (std::size_t) (t0 + ti) * kHipTotal + k);
