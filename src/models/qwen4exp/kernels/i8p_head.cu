@@ -78,7 +78,7 @@ __device__ __forceinline__ void load_row(const uint8_t* __restrict__ row, int la
 // the window's codes in shared memory, [column][half of a block][block]: lane L's reads of a block are contiguous.
 // x is the launch before's output: plain loads (no __ldg), after the wait.
 template <int NC>
-__device__ __forceinline__ void load_x(const int8_t* x, int4 (&sx)[kCols][2][i8p::kBlocks]) {
+__device__ __forceinline__ void load_x(const int8_t* x, int4 (&sx)[NC][2][i8p::kBlocks]) {
     for (int i = threadIdx.x; i < NC * 2 * i8p::kBlocks; i += blockDim.x) {
         const int j = i / (2 * i8p::kBlocks), h = (i / i8p::kBlocks) % 2, b = i % i8p::kBlocks;
         sx[j][h][b] = *reinterpret_cast<const int4*>(x + (size_t) j * i8p::kIn + 32 * b + 16 * h);
@@ -99,7 +99,7 @@ __device__ __forceinline__ int dot_block(const uint32_t (&w)[8], int4 a, int4 e,
 
 // The row's exact sums for NC columns, summed over the warp: every lane ends with all of them.
 template <int NC>
-__device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&sx)[kCols][2][i8p::kBlocks], int lane,
+__device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&sx)[NC][2][i8p::kBlocks], int lane,
                                          int (&s)[NC]) {
     uint32_t q[2][8];
     i8p::codes(b[0], q[0]);
@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
                                                   const int8_t* x, const float* xs, float* __restrict__ y, int n_rows,
                                                   int ld, const int32_t* ids, int per_block, const int* __restrict__ k,
                                                   const VScratch* __restrict__ vs) {
-    __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
+    __shared__ __align__(16) int4 sx[NC][2][i8p::kBlocks];
     __shared__ float sa[kCols];
     __shared__ uint32_t list[kListCap];
     __shared__ int cnt;
@@ -214,7 +214,7 @@ template <int NC>
 __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                     const int8_t* x, const float* xs, float* __restrict__ y, int n_out,
                                                     const int* __restrict__ k, VScratch* __restrict__ vs) {
-    __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
+    __shared__ __align__(16) int4 sx[NC][2][i8p::kBlocks];
     __shared__ int off[kCols][2];   // the sum's offsets of the lower and the upper edge: -128 sum x + 15 sum_{x<0|x>0} x
     __shared__ float sa[kCols];
     __shared__ int bad[kCols];

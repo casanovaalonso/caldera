@@ -18,8 +18,14 @@ constexpr int kBlocks = kIn / 32;
 constexpr int kRowBytes = kIn;
 constexpr int kTile = 128;                // values (and bytes) a tile
 // byte offsets of block b's planes in a row
+#if defined(__gfx1200__) || defined(__gfx1201__)
+// Contiguous upper/lower nibble planes per row (1024 B each) to avoid 128 B cache-line overfetch during screen.
+__host__ __device__ constexpr int hi4_at(int b) { return 16 * b; }
+__host__ __device__ constexpr int lo4_at(int b) { return 1024 + 16 * b; }
+#else
 __host__ __device__ constexpr int hi4_at(int b) { return kTile * (b / 4) + 16 * (b % 4); }
 __host__ __device__ constexpr int lo4_at(int b) { return kTile * (b / 4) + 64 + 16 * (b % 4); }
+#endif
 
 // The raw words of block b of a row: its four upper-nibble words (bits 4..7) and four lower-nibble words (bits 0..3).
 struct Block {

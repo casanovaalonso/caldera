@@ -431,8 +431,10 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
             const int row = max(head_row(row_ids, row_begin + local_row), 0);
             for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
                 const int swizzled_chunk = chunk ^ (local_row & 7);
+                const int b = (group_k0 >> 5) + ((chunk >> 3) << 2) + (chunk & 3);
+                const int src_off = ((chunk & 4) == 0) ? i8p::hi4_at(b) : i8p::lo4_at(b);
                 cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
-                            weight_codes + (int64_t) row * kHidden + group_k0 + chunk * 16);
+                            weight_codes + (int64_t) row * kHidden + src_off);
             }
         }
     };
