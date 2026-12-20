@@ -2663,7 +2663,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
                 if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
         };
         if constexpr (KC > 0) {
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX11)
             if constexpr (NC > 2) {
 #pragma unroll 1
                 for (int k = t + 8 * i; k < KC; k += 32) call(k);
