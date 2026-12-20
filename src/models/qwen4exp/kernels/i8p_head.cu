@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -335,9 +336,9 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
 // One resident wave of each kernel: the screen's for eight columns at every column count (its blocks, so its
 // thresholds, do not depend on the window's width), the exact pass's for its own column count.
 template <int NC>
-void grids(int& screen, int& rows) {
+void grids(int& screen, int& rows, bool& is_gfx12) {
     static std::atomic<bool> set[64];
-    static int g[64][2];
+    static int g[64][3];
     const int dev = opt_in_device("i8p head");
     if (!set[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
@@ -348,11 +349,19 @@ void grids(int& screen, int& rows) {
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, i8p_rows_kernel<NC>, NT, 0);
             g[dev][0] = (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
             g[dev][1] = (sms > 0 ? sms : 1) * (b > 0 ? b : 1);
+            int g12 = 0;
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0)
+                g12 = 1;
+#endif
+            g[dev][2] = g12;
             set[dev].store(true, std::memory_order_release);
         }
     }
     screen = g[dev][0];
     rows = g[dev][1];
+    is_gfx12 = g[dev][2] != 0;
 }
 
 void check(const char* what) {
@@ -380,7 +389,15 @@ template <int NC>
 void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, const int32_t* ids, const int* k,
             VScratch* vs, cudaStream_t s) {
     int screen = 0, grid = 0;
-    grids<NC>(screen, grid);
+    bool is_gfx12 = false;
+    grids<NC>(screen, grid, is_gfx12);
+    if (is_gfx12 && k != nullptr) {
+        // 4-bit bitplane screening on 2048-dim heads prunes too few rows on gfx12 to amortize the
+        // extra 50% weight-bandwidth pass; run the streaming nontemporal exact pass directly.
+        launch_pdl(i8p_rows_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, ids,
+                   0, (const int*) nullptr, (const VScratch*) nullptr);
+        return;
+    }
     if (k != nullptr)
         launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, k, vs);
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
