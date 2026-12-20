@@ -282,7 +282,15 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(cublas_library INTERFACE)
+target_include_directories(cublas_library INTERFACE ${_gpu_include_directories})
+target_link_libraries(cublas_library INTERFACE ${_gpu_blas_target})
+
+add_library(session_core STATIC src/core/head_draws.cpp)
+target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(session_core PUBLIC core ${_gpu_runtime_target})
+
+add_library(model STATIC src/model/registry.cpp src/model/flag_table.cpp src/model/rope_flags.cpp src/model/kv_formats.cpp src/model/memory_plan.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
@@ -859,6 +867,12 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_MISTRAL5)
+  include(src/models/mistral5/mistral5.cmake)
+endif()
+if(BASALT_MODEL_MUSEGLIMMER)
+  include(src/models/museglimmer/museglimmer.cmake)
+endif()
 if(BASALT_MODEL_QWEN35MOE)
 # qwen35moe: the dense stack's routed-expert layers, registered from the qwen35 library (one adapter, two architecture ids)
 add_library(model_qwen35moe INTERFACE)
@@ -1133,8 +1147,10 @@ set(_basalt_kernel_cu_srcs
                         src/kernels/cuda/native_mmvq.cu
                         src/kernels/cuda/native_mmvq_wide_q80.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
+                        src/kernels/cuda/native_mmvq_mx.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
+                        src/kernels/cuda/mx_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -1229,7 +1245,7 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp src/core/tier_reports.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -1467,7 +1483,7 @@ target_link_libraries(grammar PRIVATE warnings)
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
             src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp
-            src/program/tokenizer/pretok_glm4.cpp)
+            src/program/tokenizer/pretok_glm4.cpp src/program/tokenizer/pretok_cased.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 if(BUILD_TESTING)
@@ -2652,7 +2668,7 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests.
 # speculation components that need no GPU.
-add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/draft_vocab.cpp)
 target_include_directories(spec PUBLIC include)
 if(BUILD_TESTING)
   add_executable(spec_tests

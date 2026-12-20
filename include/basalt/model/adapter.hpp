@@ -11,6 +11,7 @@
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
@@ -106,6 +107,8 @@ struct LoadRequest {
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
     int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
+    bool peer_reserve_given = false;
+    std::vector<int> peer_reserves_mib;
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
@@ -122,6 +125,7 @@ struct LoadRequest {
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
+    int64_t kv_floor = 0;
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
 };
@@ -157,6 +161,12 @@ struct PrefillImageSpan {
     const float* rows = nullptr;          ///< n_rows * n_embd host FP32 embedding rows
     int n_rows = 0;
     ImageGrid grid{};
+};
+
+struct PrefillCallbacks {
+    std::function<void(int)> progress;
+    std::function<void(int)> live;
+    std::function<bool()> stop;
 };
 
 struct PrefillRequest {
@@ -197,6 +207,7 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    virtual int prefill_alone_min_rows() const { return 0; }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
@@ -237,6 +248,7 @@ public:
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows() const { return false; }
+    virtual bool full_draft_windows(int slots) const { (void) slots; return full_draft_windows(); }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -289,6 +301,7 @@ public:
     }
     /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
     virtual Result prepare() { return {}; }
+    virtual void between_requests() {}
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
@@ -497,9 +510,16 @@ public:
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
+    virtual bool reads_video() const { return false; }
+    struct ImageKvHold { int64_t positions = 0; bool active = false; };
+    virtual void images_begin(const std::vector<ImageKvHold>& holds) { (void) holds; }
     virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
+    }
+    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid,
+                                      const PrefillCallbacks&) {
+        return prefill_embeddings(rows, n_rows, pos, grid);
     }
 };
 
@@ -546,6 +566,10 @@ struct TokenNames {
 };
 
 class FlagArgs;
+struct FlagRow;
+struct MemoryAsk;
+struct MemoryPlan;
+struct FlagValue;
 
 class ModelAdapter {
 public:
@@ -571,6 +595,7 @@ public:
         (void) o; (void) cards;
         return std::nullopt;
     }
+    virtual KvFormats kv_formats() const { return {}; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
     /// The flags the quality gate starts this model with, space separated.
@@ -632,8 +657,13 @@ public:
         (void) name; (void) args; (void) o; (void) code;
         return false;
     }
+    virtual bool apply_flag(const FlagRow& row, const FlagValue& value, FlagArgs& args, program::CommonOptions& o, int& code) const {
+        (void) row; (void) value; (void) args; (void) o; (void) code;
+        return false;
+    }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    virtual void plan_memory(const MemoryAsk& ask, MemoryPlan& out) const;
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`

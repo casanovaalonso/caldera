@@ -378,4 +378,9 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
     return best;
 }
 
+inline uint64_t kv_floor_credit(uint64_t floor_bytes, uint64_t one_conv, uint64_t caches, uint64_t beside, uint64_t modules) {
+    const uint64_t room = beside > modules ? beside - modules : 0;
+    return std::min(std::min(floor_bytes, one_conv), std::min(caches, room));
+}
+
 }  // namespace basalt::core::policy

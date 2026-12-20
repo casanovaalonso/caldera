@@ -11,6 +11,14 @@ using cudaDataType     = cudaDataType_t;
 
 inline constexpr cublasGemmAlgo_t CUBLAS_GEMM_DEFAULT           = HIPBLAS_GEMM_DEFAULT;
 inline constexpr cublasGemmAlgo_t CUBLAS_GEMM_DEFAULT_TENSOR_OP = HIPBLAS_GEMM_DEFAULT;
+inline constexpr int CUBLAS_DEFAULT_MATH                        = 0;
+using cublasPointerMode_t                                       = hipblasPointerMode_t;
+inline constexpr cublasPointerMode_t CUBLAS_POINTER_MODE_HOST   = HIPBLAS_POINTER_MODE_HOST;
+inline constexpr cublasPointerMode_t CUBLAS_POINTER_MODE_DEVICE = HIPBLAS_POINTER_MODE_DEVICE;
+inline cublasStatus_t cublasSetMathMode(cublasHandle_t, int) { return CUBLAS_STATUS_SUCCESS; }
+inline cublasStatus_t cublasSetPointerMode(cublasHandle_t h, cublasPointerMode_t m) {
+    return hipblasSetPointerMode(h, m);
+}
 
 inline cublasStatus_t cublasCreate(cublasHandle_t* h) { return hipblasCreate(h); }
 inline cublasStatus_t cublasDestroy(cublasHandle_t h) { return hipblasDestroy(h); }

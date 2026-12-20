@@ -36,6 +36,9 @@ inline constexpr uint16_t kAsciiFlags[128] = {
     0x0004, 0x0004, 0x0004, 0x0020, 0x0040, 0x0020, 0x0040, 0x0080,   // 0x78..0x7F (x..z, {, |, }, ~, DEL)
 };
 
+inline constexpr bool is_ascii_letter(uint32_t c) { return ((c | 0x20u) - 'a') <= 25u; }
+inline constexpr bool is_ascii_digit(uint32_t c) { return (c - '0') <= 9u; }
+
 inline // A stray or truncated byte stands for U+FFFD and consumes one byte.
 uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
     const uint8_t c = s[i];

@@ -60,13 +60,14 @@ __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
 }
 
+template <int BT>
 __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ blk_off) {
     if (threadIdx.x != 0) return;
     int32_t acc = 0;
     blk_off[0] = 0;
     for (int i = 0; i < n; ++i) {
         int32_t cnt = bounds[i + 1] - bounds[i];
-        acc += (cnt + kBlockTokens - 1) / kBlockTokens;
+        acc += (cnt + BT - 1) / BT;
         blk_off[i + 1] = acc;
     }
 }
@@ -134,6 +135,29 @@ __device__ __forceinline__ float dot_mxfp8_row(const uint8_t* w_row_blocks, cons
                 sub = fmaf(e4m3_to_f32(wq[s * 32 + j]), e4m3_to_f32(ac[b * 128 + s * 32 + j]), sub);
             sum = fmaf(sub, scale, sum);
         }
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float dot_mxfp4_row(const uint8_t* w_row_blocks, const uint8_t* ac,
+                                               const uint8_t* as, int64_t w_cols) {
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const int64_t nblk = w_cols / 32;
+    float sum = 0.0f;
+    for (int64_t b = 0; b < nblk; ++b) {
+        const uint8_t* wb = w_row_blocks + b * 17;
+        const float scale = ue8m0_to_f32(wb[0]) * ue8m0_to_f32(as[b]);
+        float sub = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t q = wb[1 + j];
+            sub = fmaf(kE2M1[q & 0xFu], e4m3_to_f32(ac[b * 32 + j]), sub);
+            sub = fmaf(kE2M1[q >> 4], e4m3_to_f32(ac[b * 32 + 16 + j]), sub);
+        }
+        sum = fmaf(sub, scale, sum);
     }
     return sum;
 }
@@ -998,41 +1022,66 @@ __global__ void moe_mxfp8_run_kernel(Product p) {
     }
     const int e = lo;
     const int32_t r0 = p.bounds[e], r1 = p.bounds[e + 1];
+    const int64_t bt = p.w_mxfp4 ? kBlockTokensW4 : kBlockTokens;
     const int64_t local_blk = blk - p.blk_off[e];
-    const int64_t row_base = r0 + local_blk * kBlockTokens;
+    const int64_t row_base = r0 + local_blk * bt;
     const int64_t out_cols = p.swiglu ? (p.w_rows / 2) : p.w_rows;
     const int64_t o = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (o >= out_cols) return;
+    const int lane = threadIdx.x & 31;
+    if (!p.relu2_act && o >= out_cols) return;
 
     const uint8_t* blob = p.blobs ? reinterpret_cast<const uint8_t*>(p.blobs[e]) : (p.base + (size_t) e * p.stride);
     const uint8_t* w = blob + p.w_off;
-    const int64_t row_bytes = (p.w_cols / 128) * 132;
+    const int64_t row_bytes = p.w_mxfp4 ? ((p.w_cols / 32) * 17) : ((p.w_cols / 128) * 132);
     const auto* a_codes = static_cast<const uint8_t*>(p.act);
     const auto* a_scales = a_codes + scale_off(p.act_rows, p.w_cols);
     const int64_t nb = p.w_cols / 32;
+    auto* mx_codes = static_cast<uint8_t*>(p.relu2_act);
+    auto* mx_scales = mx_codes ? (mx_codes + scale_off(p.relu2_rows, p.w_rows)) : nullptr;
+    const int64_t mx_nb = p.w_rows / 32;
 
-    for (int64_t r = row_base; r < row_base + kBlockTokens && r < r1; ++r) {
+    for (int64_t r = row_base; r < row_base + bt && r < r1; ++r) {
         const int64_t ar = p.ids ? (int64_t) p.ids[r] : r;
         const uint8_t* ac = a_codes + ar * p.w_cols;
         const uint8_t* as = a_scales + ar * nb;
-        float out_val;
-        if (p.swiglu) {
-            const float g = dot_mxfp8_row(w + o * row_bytes, ac, as, p.w_cols);
-            const float u = dot_mxfp8_row(w + (o + out_cols) * row_bytes, ac, as, p.w_cols);
-            if (p.gelu) out_val = gelu_tanh(g) * u;
-            else if (p.gate_softcap > 0.0f || p.up_softcap > 0.0f) {
-                const float gc = p.gate_softcap > 0.0f ? p.gate_softcap * tanhf(g / p.gate_softcap) : g;
-                const float uc = p.up_softcap > 0.0f ? p.up_softcap * tanhf(u / p.up_softcap) : u;
-                out_val = (gc / (1.0f + expf(-g))) * uc;
+        float out_val = 0.0f;
+        if (o < out_cols) {
+            if (p.w_mxfp4) {
+                out_val = dot_mxfp4_row(w + o * row_bytes, ac, as, p.w_cols);
+            } else if (p.swiglu) {
+                const float g = dot_mxfp8_row(w + o * row_bytes, ac, as, p.w_cols);
+                const float u = dot_mxfp8_row(w + (o + out_cols) * row_bytes, ac, as, p.w_cols);
+                if (p.gelu) out_val = gelu_tanh(g) * u;
+                else if (p.gate_softcap > 0.0f || p.up_softcap > 0.0f) {
+                    const float gc = p.gate_softcap > 0.0f ? p.gate_softcap * tanhf(g / p.gate_softcap) : g;
+                    const float uc = p.up_softcap > 0.0f ? p.up_softcap * tanhf(u / p.up_softcap) : u;
+                    out_val = (gc / (1.0f + expf(-g))) * uc;
+                } else {
+                    out_val = (g / (1.0f + expf(-g))) * u;
+                }
             } else {
-                out_val = (g / (1.0f + expf(-g))) * u;
+                out_val = dot_mxfp8_row(w + o * row_bytes, ac, as, p.w_cols);
             }
-        } else {
-            out_val = dot_mxfp8_row(w + o * row_bytes, ac, as, p.w_cols);
         }
         const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[r] : r;
-        if (p.dst_f16) p.dst_f16[dr * p.ld_dst + o] = basalt::kernels::f16_from_f32(out_val);
-        else p.dst[dr * p.ld_dst + o] = out_val;
+        if (p.relu2_act) {
+            const float cap = p.relu2_cap;
+            const float v = (o < out_cols) ? fmaxf(cap * tanhf(out_val / cap), 0.0f) : 0.0f;
+            const float h = v * v;
+            float amax = fabsf(h);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            if (o < out_cols) {
+                const uint8_t sc = f32_to_ue8m0(amax);
+                const float s = ue8m0_to_f32(sc);
+                const float inv = (amax > 0.0f) ? (1.0f / s) : 0.0f;
+                mx_codes[dr * p.w_rows + o] = f32_to_e4m3(h * inv);
+                if (lane == 0) mx_scales[dr * mx_nb + (o >> 5)] = sc;
+            }
+        } else {
+            if (p.dst_f16) p.dst_f16[dr * p.ld_dst + o] = basalt::kernels::f16_from_f32(out_val);
+            else p.dst[dr * p.ld_dst + o] = out_val;
+        }
     }
 }
 
@@ -1042,7 +1091,10 @@ size_t act_bytes(int64_t rows, int64_t cols) {
     return scale_off(rows, cols) + (((size_t) rows * (size_t)(cols / 32) + 15) & ~size_t(15));
 }
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
-    plan_blocks_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(bounds, n, blk_off);
+    plan_blocks_kernel<kBlockTokens><<<1, 1, 0, (cudaStream_t) stream>>>(bounds, n, blk_off);
+}
+void plan_blocks_w4(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
+    plan_blocks_kernel<kBlockTokensW4><<<1, 1, 0, (cudaStream_t) stream>>>(bounds, n, blk_off);
 }
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
     if (rows <= 0) return;
@@ -1073,6 +1125,11 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 void run(const Product& p, void* stream) {
     if (p.n <= 0 || p.blocks <= 0) return;
     const int64_t out_cols = p.swiglu ? (p.w_rows / 2) : p.w_rows;
+    if (p.w_mxfp4 || p.relu2_act != nullptr) {
+        dim3 grid((unsigned)((out_cols + 255) / 256), (unsigned) p.blocks);
+        moe_mxfp8_run_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(p);
+        return;
+    }
     if (is_gfx12_device() && (p.w_cols & 127) == 0) {
         if (p.blocks > p.n) {
             if (p.swiglu) {

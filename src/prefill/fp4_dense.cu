@@ -75,7 +75,7 @@ __host__ __device__ __forceinline__ int64_t act_scale_idx(int64_t t, int64_t g, 
     return ((t / 256) * (cols / 256) + g / 16) * 4096 + (t & 255) * 16 + (g & 15);
 }
 
-template <class T, bool UseRms, bool HasRowmax>
+template <class T, bool UseRms, bool HasRowmax, bool StaticScale = false>
 __global__ void fp4_quantize_kernel(const T* __restrict__ x, const float* __restrict__ w, float eps,
                                     const float* __restrict__ rowmax, int64_t rows, int64_t cols, int64_t ld,
                                     uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
@@ -105,34 +105,38 @@ __global__ void fp4_quantize_kernel(const T* __restrict__ x, const float* __rest
         inv_rms = sm[0];
     }
 
-    float rmax = 0.0f;
-    if constexpr (HasRowmax) {
-        rmax = rowmax[r];
+    float gscale = 0.0f;
+    if constexpr (StaticScale) {
+        gscale = *rowmax;
     } else {
-        for (int64_t c = tid; c < cols; c += blockDim.x) {
-            float v = std::is_same_v<T, float> ? (float) xr[c] : basalt::kernels::f32_from_bf16((uint16_t) xr[c]);
-            if constexpr (UseRms) {
-                v = v * inv_rms * w[c];
-                if (xn) {
-                    if constexpr (std::is_same_v<T, float>) xn[r * cols + c] = v;
-                    else xn[r * cols + c] = basalt::kernels::bf16_from_f32(v);
+        float rmax = 0.0f;
+        if constexpr (HasRowmax) {
+            rmax = rowmax[r];
+        } else {
+            for (int64_t c = tid; c < cols; c += blockDim.x) {
+                float v = std::is_same_v<T, float> ? (float) xr[c] : basalt::kernels::f32_from_bf16((uint16_t) xr[c]);
+                if constexpr (UseRms) {
+                    v = v * inv_rms * w[c];
+                    if (xn) {
+                        if constexpr (std::is_same_v<T, float>) xn[r * cols + c] = v;
+                        else xn[r * cols + c] = basalt::kernels::bf16_from_f32(v);
+                    }
                 }
+                rmax = fmaxf(rmax, fabsf(v));
             }
-            rmax = fmaxf(rmax, fabsf(v));
-        }
-        rmax = warp_max(rmax);
-        if (lane == 0) sm[warp] = rmax;
-        __syncthreads();
-        if (warp == 0) {
-            rmax = (lane < (int)(blockDim.x >> 5)) ? sm[lane] : 0.0f;
             rmax = warp_max(rmax);
-            if (lane == 0) sm[0] = rmax;
+            if (lane == 0) sm[warp] = rmax;
+            __syncthreads();
+            if (warp == 0) {
+                rmax = (lane < (int)(blockDim.x >> 5)) ? sm[lane] : 0.0f;
+                rmax = warp_max(rmax);
+                if (lane == 0) sm[0] = rmax;
+            }
+            __syncthreads();
+            rmax = sm[0];
         }
-        __syncthreads();
-        rmax = sm[0];
+        gscale = rmax / (6.0f * 448.0f);
     }
-
-    const float gscale = rmax / (6.0f * 448.0f);
     if (tid == 0) gs[r] = gscale;
     const float inv_6g = (gscale > 0.0f) ? 1.0f / (6.0f * gscale) : 0.0f;
 
@@ -405,11 +409,12 @@ __global__ __launch_bounds__(256, 2) void fp4_product_hip_kernel(
     }
 }
 
+template <bool OutF32 = false>
 __global__ __launch_bounds__(256, 2) void fp4_swiglu_hip_kernel(
     const uint8_t* __restrict__ wg_c, const uint8_t* __restrict__ wg_s, const float* __restrict__ sg,
     const uint8_t* __restrict__ wu_c, const uint8_t* __restrict__ wu_s, const float* __restrict__ su,
     int64_t rows, int64_t K, const uint8_t* __restrict__ a_c, const uint8_t* __restrict__ a_s,
-    const float* __restrict__ gs, int64_t tokens, uint16_t* __restrict__ dst, int64_t ld) {
+    const float* __restrict__ gs, int64_t tokens, void* __restrict__ dst, int64_t ld) {
     __shared__ __align__(16) uint4 sa[128][8];
     __shared__ __align__(16) uint4 swg[64][8];
     __shared__ __align__(16) uint4 swu[64][8];
@@ -545,7 +550,8 @@ __global__ __launch_bounds__(256, 2) void fp4_swiglu_hip_kernel(
                 const float gv = ag[tm][tn][i] * scg;
                 const float uv = au[tm][tn][i] * scu;
                 const float h = (gv / (1.0f + __expf(-gv))) * uv;
-                dst[t * ld + r] = basalt::kernels::bf16_from_f32(h);
+                if constexpr (OutF32) static_cast<float*>(dst)[t * ld + r] = h;
+                else static_cast<uint16_t*>(dst)[t * ld + r] = basalt::kernels::bf16_from_f32(h);
             }
         }
     }
@@ -600,6 +606,22 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     auto* scales = codes + act_scale_off(rows, cols);
     fp4_quantize_kernel<float, false, false><<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
         x, nullptr, 0.0f, nullptr, rows, cols, ld, codes, scales, gs, nullptr);
+}
+void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
+                     void* stream) {
+    if (rows <= 0) return;
+    auto* codes = static_cast<uint8_t*>(act);
+    auto* scales = codes + act_scale_off(rows, cols);
+    fp4_quantize_kernel<float, false, false, true><<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
+        x, nullptr, 0.0f, input_scale, rows, cols, ld, codes, scales, gs, nullptr);
+}
+void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t rows, int64_t cols, const float* input_scale,
+                              void* act, float* gs, void* stream) {
+    if (rows <= 0) return;
+    auto* codes = static_cast<uint8_t*>(act);
+    auto* scales = codes + act_scale_off(rows, cols);
+    fp4_quantize_kernel<float, true, false, true><<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
+        x, w, eps, input_scale, rows, cols, cols, codes, scales, gs, nullptr);
 }
 void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs,
                    void* stream) {
@@ -666,9 +688,33 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
     const auto* ac = static_cast<const uint8_t*>(act);
     const auto* as = ac + act_scale_off(tokens, K);
     dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 63) / 64));
-    fp4_swiglu_hip_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+    fp4_swiglu_hip_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
         wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld);
     if (amax) row_amax_bf16_kernel<<<(unsigned) tokens, 256, 0, (cudaStream_t) stream>>>(dst, tokens, rows, ld, amax);
+}
+void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
+                const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream) {
+    if (tokens <= 0 || rows <= 0) return;
+    const auto* wgc = static_cast<const uint8_t*>(w_gate);
+    const auto* wgs = wgc + basalt::kernels::nvfp4p::scale_offset(rows, K);
+    const auto* wuc = static_cast<const uint8_t*>(w_up);
+    const auto* wus = wuc + basalt::kernels::nvfp4p::scale_offset(rows, K);
+    const auto* ac = static_cast<const uint8_t*>(act);
+    const auto* as = ac + act_scale_off(tokens, K);
+    dim3 grid((unsigned)((tokens + 127) / 128), (unsigned)((rows + 63) / 64));
+    fp4_swiglu_hip_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
+        wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld);
+}
+void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
+                            int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
+                            float* out_gs, void* stream) {
+    if (tokens <= 0 || rows <= 0) return;
+    float* tmp = nullptr;
+    const size_t bytes = (size_t) tokens * (size_t) rows * sizeof(float);
+    (void) hipMallocAsync(&tmp, bytes, (hipStream_t) stream);
+    swiglu_f32(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, tmp, rows, stream);
+    quantize_static(tmp, tokens, rows, rows, input_scale, out, out_gs, stream);
+    (void) hipFreeAsync(tmp, (hipStream_t) stream);
 }
 
 }  // namespace basalt::prefill::fp4_dense
