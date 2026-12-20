@@ -222,11 +222,20 @@ __device__ __forceinline__ void fp8_e4m3x16_to_f16x16(uint4 v, uint16_t* dst) {
 }
 #endif
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+__device__ __forceinline__ void lds_sync_fp8_gfx12() {
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    __builtin_amdgcn_s_barrier_signal(-1);
+    __builtin_amdgcn_s_barrier_wait(-1);
+    asm volatile("" ::: "memory");
+}
+#endif
+
 // Native RDNA4 (gfx12) 128x128x64 (Mode 0/1/3) and 128x64-pair x 64 (Mode 2 SwiGLU) double-buffered
-// FP8 WMMA kernel: 256 threads (4x2 warps), 72-byte LDS row stride (zero bank conflicts on ds_load_b64),
-// unbranched main K-loop, GROUP_N=8 MALL/L2 tile swizzle.
+// FP8 WMMA kernel: 256 threads (4x2 warps), 16 KiB XOR-swizzled LDS (4 WGs/CU, zero bank conflicts),
+// LDS-only K-loop barriers, unbranched main K-loop, GROUP_N=8 L2 tile swizzle.
 template <int Mode>
-__global__ __launch_bounds__(256) void fp8_a8_gemm_wmma_gfx12_kernel(
+__global__ __launch_bounds__(256, 4) void fp8_a8_gemm_wmma_gfx12_kernel(
     const uint8_t* __restrict__ x, const float* __restrict__ xs,
     const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
     int rows, int k, int tokens,
@@ -235,7 +244,7 @@ __global__ __launch_bounds__(256) void fp8_a8_gemm_wmma_gfx12_kernel(
     constexpr int BM = 128;
     constexpr int BN = (Mode == 2) ? 64 : 128;
     constexpr int BK = 64;
-    constexpr int LDS_STRIDE = 72;
+    constexpr int LDS_STRIDE = 64;
     constexpr int GROUP_N = 8;
 
     const int out_rows = (Mode == 2) ? (rows / 2) : rows;
@@ -276,11 +285,18 @@ __global__ __launch_bounds__(256) void fp8_a8_gemm_wmma_gfx12_kernel(
         ? (w + (int64_t) (n0 + load_r0 + out_rows) * k + load_c)
         : (w_base0 + (int64_t) 64 * k);
 
+    const int swz_ld = ((load_r0 >> 1) & 7) * 8;
+    const int lc0 = load_c ^ swz_ld;
+    const int lc1 = (load_c + 8) ^ swz_ld;
     auto store_tile = [&](const uint4& rx0, const uint4& rx1, const uint4& rw0, const uint4& rw1) {
-        *reinterpret_cast<uint4*>(&sa[load_r0     ][load_c]) = rx0;
-        *reinterpret_cast<uint4*>(&sa[load_r0 + 64][load_c]) = rx1;
-        *reinterpret_cast<uint4*>(&sw[load_r0     ][load_c]) = rw0;
-        *reinterpret_cast<uint4*>(&sw[load_r0 + 64][load_c]) = rw1;
+        *reinterpret_cast<uint2*>(&sa[load_r0     ][lc0]) = make_uint2(rx0.x, rx0.y);
+        *reinterpret_cast<uint2*>(&sa[load_r0     ][lc1]) = make_uint2(rx0.z, rx0.w);
+        *reinterpret_cast<uint2*>(&sa[load_r0 + 64][lc0]) = make_uint2(rx1.x, rx1.y);
+        *reinterpret_cast<uint2*>(&sa[load_r0 + 64][lc1]) = make_uint2(rx1.z, rx1.w);
+        *reinterpret_cast<uint2*>(&sw[load_r0     ][lc0]) = make_uint2(rw0.x, rw0.y);
+        *reinterpret_cast<uint2*>(&sw[load_r0     ][lc1]) = make_uint2(rw0.z, rw0.w);
+        *reinterpret_cast<uint2*>(&sw[load_r0 + 64][lc0]) = make_uint2(rw1.x, rw1.y);
+        *reinterpret_cast<uint2*>(&sw[load_r0 + 64][lc1]) = make_uint2(rw1.z, rw1.w);
     };
 
     auto prefetch_edge = [&](int k0, uint4& rx0, uint4& rx1, uint4& rw0, uint4& rw1) {
@@ -311,22 +327,24 @@ __global__ __launch_bounds__(256) void fp8_a8_gemm_wmma_gfx12_kernel(
         for (int nj = 0; nj < 4; ++nj)
             acc[mi][nj] = {0, 0, 0, 0, 0, 0, 0, 0};
 
+    const int swz_rd = ((l_row >> 1) & 7) * 8;
     auto compute_stage = [&]() {
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
-            const fp8_v2i32 a0 = *reinterpret_cast<const fp8_v2i32*>(&sa[wm * 32 + 0  + l_row][ks + l_hk]);
-            const fp8_v2i32 a1 = *reinterpret_cast<const fp8_v2i32*>(&sa[wm * 32 + 16 + l_row][ks + l_hk]);
+            const int col = (ks + l_hk) ^ swz_rd;
+            const fp8_v2i32 a0 = *reinterpret_cast<const fp8_v2i32*>(&sa[wm * 32 + 0  + l_row][col]);
+            const fp8_v2i32 a1 = *reinterpret_cast<const fp8_v2i32*>(&sa[wm * 32 + 16 + l_row][col]);
             fp8_v2i32 b[4];
             if constexpr (Mode == 2) {
                 // b[0..1] = gate (sw[wn*32..wn*32+31]), b[2..3] = up (sw[64+wn*32..64+wn*32+31])
-                b[0] = *reinterpret_cast<const fp8_v2i32*>(&sw[wn * 32 + 0  + l_row][ks + l_hk]);
-                b[1] = *reinterpret_cast<const fp8_v2i32*>(&sw[wn * 32 + 16 + l_row][ks + l_hk]);
-                b[2] = *reinterpret_cast<const fp8_v2i32*>(&sw[64 + wn * 32 + 0  + l_row][ks + l_hk]);
-                b[3] = *reinterpret_cast<const fp8_v2i32*>(&sw[64 + wn * 32 + 16 + l_row][ks + l_hk]);
+                b[0] = *reinterpret_cast<const fp8_v2i32*>(&sw[wn * 32 + 0  + l_row][col]);
+                b[1] = *reinterpret_cast<const fp8_v2i32*>(&sw[wn * 32 + 16 + l_row][col]);
+                b[2] = *reinterpret_cast<const fp8_v2i32*>(&sw[64 + wn * 32 + 0  + l_row][col]);
+                b[3] = *reinterpret_cast<const fp8_v2i32*>(&sw[64 + wn * 32 + 16 + l_row][col]);
             } else {
 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
-                    b[nj] = *reinterpret_cast<const fp8_v2i32*>(&sw[wn * 64 + nj * 16 + l_row][ks + l_hk]);
+                    b[nj] = *reinterpret_cast<const fp8_v2i32*>(&sw[wn * 64 + nj * 16 + l_row][col]);
                 }
             }
 #pragma unroll
@@ -347,29 +365,29 @@ __global__ __launch_bounds__(256) void fp8_a8_gemm_wmma_gfx12_kernel(
             rw1 = *reinterpret_cast<const uint4*>(w_base1);
             for (int kt = 1; kt < n_tiles_k; ++kt) {
                 store_tile(rx0, rx1, rw0, rw1);
-                __syncthreads();
+                lds_sync_fp8_gfx12();
                 const int k0 = kt * BK;
                 rx0 = *reinterpret_cast<const uint4*>(x_base0 + k0);
                 rx1 = *reinterpret_cast<const uint4*>(x_base1 + k0);
                 rw0 = *reinterpret_cast<const uint4*>(w_base0 + k0);
                 rw1 = *reinterpret_cast<const uint4*>(w_base1 + k0);
                 compute_stage();
-                __syncthreads();
+                lds_sync_fp8_gfx12();
             }
             store_tile(rx0, rx1, rw0, rw1);
-            __syncthreads();
+            lds_sync_fp8_gfx12();
             compute_stage();
         } else {
             prefetch_edge(0, rx0, rx1, rw0, rw1);
             for (int kt = 1; kt < n_tiles_k; ++kt) {
                 store_tile(rx0, rx1, rw0, rw1);
-                __syncthreads();
+                lds_sync_fp8_gfx12();
                 prefetch_edge(kt * BK, rx0, rx1, rw0, rw1);
                 compute_stage();
-                __syncthreads();
+                lds_sync_fp8_gfx12();
             }
             store_tile(rx0, rx1, rw0, rw1);
-            __syncthreads();
+            lds_sync_fp8_gfx12();
             compute_stage();
         }
     }
