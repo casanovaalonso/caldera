@@ -732,7 +732,7 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
         const ControlTile& p = sg.control;
 
         v8f32 pred = {0,0,0,0,0,0,0,0}, hist_acc = {0,0,0,0,0,0,0,0};
-#pragma unroll 1
+#pragma unroll
         for (int m = 0; m < MT; ++m) {
             const uint4 k0 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(d_col, m * 16));
             const uint4 k1 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(d_col, m * 16 + 8));
@@ -841,7 +841,7 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
         __builtin_memcpy(&db, db_u, 32);
         const float decay = p.prefix[CK - 1];
         const v8f32 vdec = {decay, decay, decay, decay, decay, decay, decay, decay};
-#pragma unroll 1
+#pragma unroll
         for (int m = 0; m < MT; ++m) {
             st[m] = st[m] * vdec;
             uint16_t kt_u[16];

@@ -2044,7 +2044,7 @@ static bool qsa_union_is_gfx12() {
     int dev = 0;
     (void) cudaGetDevice(&dev);
     cudaDeviceProp prop{};
-    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 12) ? 1 : 0;
+    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (prop.major == 11 || prop.major == 12)) ? 1 : 0;
     return cached != 0;
 }
 template <bool Q8, bool GATE, bool BF>
