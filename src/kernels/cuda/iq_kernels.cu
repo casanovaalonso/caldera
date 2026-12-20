@@ -1478,11 +1478,10 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
         r.v[1] = get_int_from_table_16((int) q64.y, kvalues_fp4);
         r.d4 = nvfp4_scale_dev(b->d[iqs]);
 #elif defined(BASALT_HIP_GFX11)
-
-        const uint32_t* q32 = reinterpret_cast<const uint32_t*>(b->qs);
-#pragma unroll
-        for (int i = 0; i < 2; ++i)
-            r.v[i] = get_int_from_table_16((int) __builtin_nontemporal_load(q32 + 2 * iqs + i), kvalues_fp4);
+        using v2u32_a4 = uint32_t __attribute__((ext_vector_type(2), aligned(4)));
+        const v2u32_a4 q64 = __builtin_nontemporal_load(reinterpret_cast<const v2u32_a4*>(b->qs + 8 * iqs));
+        r.v[0] = get_int_from_table_16((int) q64[0], kvalues_fp4);
+        r.v[1] = get_int_from_table_16((int) q64[1], kvalues_fp4);
         r.d4 = nvfp4_scale_dev(__builtin_nontemporal_load(&b->d[iqs]));
 #else
 #pragma unroll

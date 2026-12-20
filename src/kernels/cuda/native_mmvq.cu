@@ -3083,7 +3083,7 @@ struct I8Mats {
     int end[3];   // a matrix's last block + 1, cumulative
 };
 __device__ __forceinline__ uint4 i8_stream16(const void* p) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX11)
     using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
     const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
     return make_uint4(v[0], v[1], v[2], v[3]);

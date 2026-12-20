@@ -47,7 +47,7 @@ __device__ __forceinline__ void load_row(const uint8_t* __restrict__ row, int la
         const uint4* h = reinterpret_cast<const uint4*>(row + i8p::hi4_at(blk));
         const uint4* l = reinterpret_cast<const uint4*>(row + i8p::lo4_at(blk));
         if constexpr (Stream) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX11)
             using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
             const v4u32 hv = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(h));
             b[i].hi4 = make_uint4(hv[0], hv[1], hv[2], hv[3]);
@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
                                                   int ld, const int32_t* ids, int per_block, const int* __restrict__ k,
                                                   const VScratch* __restrict__ vs) {
     __shared__ __align__(16) int4 sx[NC][2][i8p::kBlocks];
-    __shared__ float sa[kCols];
+    __shared__ float sa[NC];
     __shared__ uint32_t list[kListCap];
     __shared__ int cnt;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -215,9 +215,9 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
                                                     const int8_t* x, const float* xs, float* __restrict__ y, int n_out,
                                                     const int* __restrict__ k, VScratch* __restrict__ vs) {
     __shared__ __align__(16) int4 sx[NC][2][i8p::kBlocks];
-    __shared__ int off[kCols][2];   // the sum's offsets of the lower and the upper edge: -128 sum x + 15 sum_{x<0|x>0} x
-    __shared__ float sa[kCols];
-    __shared__ int bad[kCols];
+    __shared__ int off[NC][2];   // the sum's offsets of the lower and the upper edge: -128 sum x + 15 sum_{x<0|x>0} x
+    __shared__ float sa[NC];
+    __shared__ int bad[NC];
     __shared__ bool last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int keep = __ldg(k);   // set before the launch

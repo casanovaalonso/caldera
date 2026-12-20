@@ -32,7 +32,7 @@ constexpr int kQ81B = 36;        // q8_1 block: half2 (d, sum), 32 codes
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 __device__ __forceinline__ uint4 dense_stream16(const void* p) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(BASALT_HIP_GFX11)
     using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
     const v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(p));
     return make_uint4(v[0], v[1], v[2], v[3]);
@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
     using C = Chain<CH>;
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX11)
     constexpr int TB = (T > 4 && CH > 4) ? 4 : T;
 #else
     constexpr int TB = T > 4 ? 4 : T;
