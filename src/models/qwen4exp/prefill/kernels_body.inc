@@ -1315,6 +1315,34 @@ template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const uint16_t* __restrict__ shared,
                                    const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
+#if defined(BASALT_HIP_GFX11)
+    if constexpr ((N & 3) == 0) {
+        constexpr int N4 = N / 4;
+        const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= T * N4) return;
+        const int64_t t = i / N4, d4 = i % N4;
+        const float4* Dm4 = reinterpret_cast<const float4*>(Dm);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KT; ++k) {
+            const float wk = w[t * KT + k];
+            const float4 v = Dm4[(int64_t) slot[t * KT + k] * N4 + d4];
+            s0 = fmaf(wk, v.x, s0);
+            s1 = fmaf(wk, v.y, s1);
+            s2 = fmaf(wk, v.z, s2);
+            s3 = fmaf(wk, v.w, s3);
+        }
+        const uint2 sh = reinterpret_cast<const uint2*>(shared)[i];
+        const float g = sigm(sg[t]);
+        const uint16_t b0 = bf(s0 + bfv((uint16_t) (sh.x & 0xffffu)) * g);
+        const uint16_t b1 = bf(s1 + bfv((uint16_t) (sh.x >> 16)) * g);
+        const uint16_t b2 = bf(s2 + bfv((uint16_t) (sh.y & 0xffffu)) * g);
+        const uint16_t b3 = bf(s3 + bfv((uint16_t) (sh.y >> 16)) * g);
+        reinterpret_cast<uint2*>(bo)[i] = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 16),
+                                                     (uint32_t) b2 | ((uint32_t) b3 << 16));
+        return;
+    }
+#endif
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
@@ -1340,6 +1368,34 @@ template <int KT>
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
                                      const float* __restrict__ w, const uint16_t* __restrict__ shared,
                                      const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
+#if defined(BASALT_HIP_GFX11)
+    if constexpr ((N & 3) == 0) {
+        constexpr int N4 = N / 4;
+        const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= T * N4) return;
+        const int64_t t = i / N4, d4 = i % N4;
+        const uint2* Dm4 = reinterpret_cast<const uint2*>(Dm);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KT; ++k) {
+            const float wk = w[t * KT + k];
+            const uint2 v = Dm4[(int64_t) slot[t * KT + k] * N4 + d4];
+            s0 = fmaf(wk, bfv((uint16_t) (v.x & 0xffffu)), s0);
+            s1 = fmaf(wk, bfv((uint16_t) (v.x >> 16)), s1);
+            s2 = fmaf(wk, bfv((uint16_t) (v.y & 0xffffu)), s2);
+            s3 = fmaf(wk, bfv((uint16_t) (v.y >> 16)), s3);
+        }
+        const uint2 sh = reinterpret_cast<const uint2*>(shared)[i];
+        const float g = sigm(sg[t]);
+        const uint16_t b0 = bf(s0 + bfv((uint16_t) (sh.x & 0xffffu)) * g);
+        const uint16_t b1 = bf(s1 + bfv((uint16_t) (sh.x >> 16)) * g);
+        const uint16_t b2 = bf(s2 + bfv((uint16_t) (sh.y & 0xffffu)) * g);
+        const uint16_t b3 = bf(s3 + bfv((uint16_t) (sh.y >> 16)) * g);
+        reinterpret_cast<uint2*>(bo)[i] = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 16),
+                                                     (uint32_t) b2 | ((uint32_t) b3 << 16));
+        return;
+    }
+#endif
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
@@ -1774,18 +1830,28 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream) {
+#if defined(BASALT_HIP_GFX11)
+    const int64_t elems = ((N & 3) == 0) ? T * (N / 4) : T * N;
+#else
+    const int64_t elems = T * N;
+#endif
     switch (k) {
-        case 10: moe_combine_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
-        case 8: moe_combine_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 10: moe_combine_kernel<10><<<blocks_for(elems), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 8: moe_combine_kernel<8><<<blocks_for(elems), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         default: moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     }
     check("moe_combine");
 }
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream) {
+#if defined(BASALT_HIP_GFX11)
+    const int64_t elems = ((N & 3) == 0) ? T * (N / 4) : T * N;
+#else
+    const int64_t elems = T * N;
+#endif
     switch (k) {
-        case 10: moe_combine16_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
-        case 8: moe_combine16_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 10: moe_combine16_kernel<10><<<blocks_for(elems), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 8: moe_combine16_kernel<8><<<blocks_for(elems), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         default: basalt::log::error("basalt", "moe_combine16: %lld picks", (long long) k); std::exit(1);
     }
     check("moe_combine16");
