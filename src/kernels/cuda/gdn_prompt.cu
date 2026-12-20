@@ -441,13 +441,13 @@ __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __res
         Stage<In, DV>& st = sm.stage[slot];
         const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
         uint4* qd = reinterpret_cast<uint4*>(&st.qk);
-#pragma unroll
+#pragma unroll 1
         for (int i = lane; i < (int) (sizeof(QkTile) / 16); i += 32) cp16(qd + i, qs + i, 16);
         const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
         uint4* cd = reinterpret_cast<uint4*>(&st.control);
-#pragma unroll
+#pragma unroll 1
         for (int i = lane; i < (int) (sizeof(ControlTile) / 16); i += 32) cp16(cd + i, cs + i, 16);
-#pragma unroll
+#pragma unroll 1
         for (int i = lane; i < CK * PER_ROW; i += 32) {
             const int row = i / PER_ROW, col = (i % PER_ROW) * EL, t = chunk * CK + row;
             cp16(st.value + value_index<DV>(row, col), vsrc + (int64_t) (t < T ? t : 0) * C + col, t < T ? 16 : 0);
@@ -560,7 +560,7 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
 
 #if defined(__HIPCC__)
 template <class In, int HV, int DV>
-__device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __restrict__ state, const float* __restrict__ hist,
+__device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float (*tmp)[17], float* __restrict__ state, const float* __restrict__ hist,
                                               const float* __restrict__ conv_w, __nv_bfloat16* __restrict__ y, int head, int vstart,
                                               int chunks, int T, int warp, int lane) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -574,10 +574,15 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
     const int col = warp * 16 + d_col;
     const int v_off = head * S + vstart + col;
     v8f32 st[MT];
+    {
+        float* st_in = state;
+        asm volatile("" : "+s"(st_in));
 #pragma unroll
-    for (int m = 0; m < MT; ++m) {
+        for (int m = 0; m < MT; ++m) {
+            const float* sp = st_in + (size_t) (m * 16 + d_r0) * rs + v_off;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) st[m][i] = state[(size_t) (m * 16 + d_r0 + i) * rs + v_off];
+            for (int i = 0; i < 8; ++i) st[m][i] = sp[(size_t) i * rs];
+        }
     }
     const int ch = 2 * HK * S + v_off;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
@@ -614,13 +619,12 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
             x1 = ld1(sg.value + value_index<DV>(6, col));
             x2 = ld1(sg.value + value_index<DV>(7, col));
         }
-        float r_loc[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int row = d_r0 + i;
             const float x = ld1(sg.value + value_index<DV>(row, col));
             const float v = (chunk * CK + row < T) ? conv_silu<In>(x0, x1, x2, x, w) : 0.0f;
-            r_loc[i] = v - p.prefix[row] * pred[i];
+            tmp[row][d_col] = v - p.prefix[row] * pred[i];
             x0 = x1; x1 = x2; x2 = x;
         }
         // Save last 3 raw values of this chunk for the next chunk's half-0 history
@@ -629,15 +633,7 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
             h1 = ld1(sg.value + value_index<DV>(14, col));
             h2 = ld1(sg.value + value_index<DV>(15, col));
         }
-
-        // Gather all 16 rows of R for column col across the 2 half-warps (8 shuffles, exact FP32!)
-        float r_all[16];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float other = __shfl_xor_sync(0xffffffffu, r_loc[i], 16);
-            r_all[i]     = (d_r0 == 0) ? r_loc[i] : other;
-            r_all[8 + i] = (d_r0 == 0) ? other    : r_loc[i];
-        }
+        __syncwarp();
 
         // Delta = solve * R (lower triangular, exact FP32)
         float d_loc[8];
@@ -648,19 +644,14 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
             const float* srow = p.solve + row * CK;
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
-                if (c <= row) acc = fmaf(srow[c], r_all[c], acc);
+                if (c <= row) acc = fmaf(srow[c], tmp[c][d_col], acc);
             }
             d_loc[i] = acc;
         }
-
-        // Gather all 16 rows of Delta for column col
-        float d_all[16];
+        __syncwarp();
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float other = __shfl_xor_sync(0xffffffffu, d_loc[i], 16);
-            d_all[i]     = (d_r0 == 0) ? d_loc[i] : other;
-            d_all[8 + i] = (d_r0 == 0) ? other    : d_loc[i];
-        }
+        for (int i = 0; i < 8; ++i) tmp[d_r0 + i][d_col] = d_loc[i];
+        __syncwarp();
 
         // out = diag(prefix) * Q S + mqk * Delta (lower triangular, exact FP32)
 #pragma unroll
@@ -670,7 +661,7 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
             const float* mrow = p.mqk + row * CK;
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
-                if (c <= row) out = fmaf(mrow[c], d_all[c], out);
+                if (c <= row) out = fmaf(mrow[c], tmp[c][d_col], out);
             }
             const int t0 = chunk * CK + row;
             if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col] = __float2bfloat16_rn(out * scale);
@@ -699,12 +690,18 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
         if (lane == 0) mbar_arrive(&sm.empty[slot]);
     }
 
+    {
+        float* st_out = state;
+        asm volatile("" : "+s"(st_out));
 #pragma unroll
-    for (int m = 0; m < MT; ++m) {
+        for (int m = 0; m < MT; ++m) {
+            float* sp = st_out + (size_t) (m * 16 + d_r0) * rs + v_off;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) state[(size_t) (m * 16 + d_r0 + i) * rs + v_off] = st[m][i];
+            for (int i = 0; i < 8; ++i) sp[(size_t) i * rs] = st[m][i];
+        }
     }
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
+    (void) tmp;
     using v16bf16 = __bf16 __attribute__((ext_vector_type(16)));
     using v8f32   = float  __attribute__((ext_vector_type(8)));
     constexpr int MT = S / 16;
@@ -926,8 +923,9 @@ __global__ void __launch_bounds__((DV / 16 + 1) * 32, 2) gdn_chunk_gfx12_kernel(
         }
     }
     __syncthreads();
+    __shared__ float s_tmp[NC][16][17];
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
-    else consume_gfx12<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
+    else consume_gfx12<In, HV, DV>(sm, s_tmp[warp], state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
 #endif
 
