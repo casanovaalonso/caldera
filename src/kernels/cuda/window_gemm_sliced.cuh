@@ -183,7 +183,15 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
             }
         }
     }
-#elif defined(BASALT_HIP_GFX103)
+#else
+#if defined(BASALT_HIP_GFX103)
+    constexpr bool kUse4Lane = true;
+#elif defined(BASALT_HIP_GFX11)
+    constexpr bool kUse4Lane = (NT <= 4);
+#else
+    constexpr bool kUse4Lane = false;
+#endif
+    if constexpr (kUse4Lane) {
     // Native RDNA 2 coalesced FP8xBF16 GEMV/small-T path:
     // - 4 lanes per weight row (64-byte coalesced cache line per row, 2 passes cover all 16 rows)
     // - Zero LDS LUT, zero emulated WMMA, zero __shfl inside K-loop, zero wasted columns for T < 16
@@ -316,8 +324,10 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
                     for (int u = 0; u < 8; ++u) {
                         const float x_lo = __uint_as_float(xu[u] << 16);
                         const float x_hi = __uint_as_float(xu[u] & 0xFFFF0000u);
-                        s0 = fmaf(wf0[2 * u + 0], x_lo, fmaf(wf0[2 * u + 1], x_hi, s0));
-                        s1 = fmaf(wf1[2 * u + 0], x_lo, fmaf(wf1[2 * u + 1], x_hi, s1));
+                        s0 = fmaf(wf0[2 * u + 0], x_lo, s0);
+                        s0 = fmaf(wf0[2 * u + 1], x_hi, s0);
+                        s1 = fmaf(wf1[2 * u + 0], x_lo, s1);
+                        s1 = fmaf(wf1[2 * u + 1], x_hi, s1);
                     }
                     acc0[col] = s0;
                     acc1[col] = s1;
@@ -337,7 +347,7 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
             }
         }
     }
-#else
+    } else {
     __shared__ uint32_t e4m3_bf16_lut[256];
     for (int i = threadIdx.x; i < 256; i += C::kThreads) {
         e4m3_bf16_lut[i] = static_cast<uint32_t>(e4m3_to_bf16_exact(static_cast<uint32_t>(i)));
@@ -465,6 +475,7 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
                 part[(warp * C::kCols + col) * C::kPartStride + (half + 2 * i)] = acc[tb][i];
             }
         }
+    }
     }
 #endif
     __syncthreads();
