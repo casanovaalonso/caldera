@@ -4207,7 +4207,7 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
     }
     return runs;
 }
-bool tma_fits(int, int) { return false; }
+bool tma_fits(int n_embd, int ff) { return is_wmma_device() && (n_embd % 64 == 0) && (ff % 64 == 0); }
 void run_batch(const Batch& b, void* stream) {
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (is_wmma_device()) {
