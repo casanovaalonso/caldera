@@ -490,6 +490,25 @@ void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int n
     need(i8p_supported(n_in) && n_out > 0 && ncols >= 1 && ncols <= kCols && planes && y &&
              k && scratch,
          "i8p_vhead", n_in, n_out, ncols);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    static int gfx11_cache = -1;
+    if (gfx11_cache < 0) {
+        int dev = 0;
+        hipDeviceProp_t prop{};
+        if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess) {
+            gfx11_cache = (prop.gcnArchName[0] == 'g' && prop.gcnArchName[1] == 'f' && prop.gcnArchName[2] == 'x' &&
+                           prop.gcnArchName[3] == '1' && prop.gcnArchName[4] == '1') ? 1 : 0;
+        } else {
+            gfx11_cache = 0;
+        }
+    }
+    if (gfx11_cache == 1) {
+        launch_cols((const uint8_t*) planes, row_scales(planes, n_out), act_of(x_key, n_in, ncols), y, n_out, n_out, nullptr,
+                    ncols, nullptr, nullptr, (cudaStream_t) stream);
+        check("i8p_vhead");
+        return;
+    }
+#endif
     launch_cols((const uint8_t*) planes, row_scales(planes, n_out), act_of(x_key, n_in, ncols), y, n_out, n_out, nullptr,
                 ncols, k, (VScratch*) scratch, (cudaStream_t) stream);
     check("i8p_vhead");
