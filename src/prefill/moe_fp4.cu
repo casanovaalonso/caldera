@@ -738,6 +738,84 @@ __device__ __forceinline__ void store_w_tile_128(_Float16 (&sw)[128][64], const 
     }
 }
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+using v2i32_fp8 = int __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float ue4m3_to_f32_fp8(uint8_t b) {
+    const uint32_t u = uint32_t(b) & 0x7Fu;
+    const uint32_t exp = u >> 3;
+    const uint32_t mant = u & 7u;
+    if (exp) {
+        const uint32_t bits = ((exp + 120u) << 23) | (mant << 20);
+        return __uint_as_float(bits);
+    }
+    return (float) mant * (1.0f / 512.0f);
+}
+
+__device__ __forceinline__ uint32_t e2m1_bytes_to_fp8x4(uint32_t bytes_lo4) {
+    const uint32_t mag = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, bytes_lo4 & 0x07070707u);
+    const uint32_t sgn = (bytes_lo4 & 0x08080808u) << 4;
+    return mag | sgn;
+}
+
+__device__ __forceinline__ uint2 e2m1_seq8_to_fp8x8(uint32_t w) {
+    const uint32_t fe = e2m1_bytes_to_fp8x4(w);
+    const uint32_t fo = e2m1_bytes_to_fp8x4(w >> 4);
+    const uint32_t lo = __builtin_amdgcn_perm(fo, fe, 0x05010400u);
+    const uint32_t hi = __builtin_amdgcn_perm(fo, fe, 0x07030602u);
+    return make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ void store_act_tile_64_fp8(
+    uint8_t (&sa)[64][64], float (&sa_sc)[4][64], const ActRaw& r, int tid) {
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int sb = p * 128 + tid;
+        const int lr = sb >> 2;
+        const int s  = sb & 3;
+        const int swz = (lr >> 1) & 7;
+        const int c0 = (2 * s) ^ swz;
+        const int c1 = (2 * s + 1) ^ swz;
+        if (r.valid[p]) {
+            sa_sc[s][lr] = ue4m3_to_f32_fp8(r.sc[p]);
+            *reinterpret_cast<uint2*>(&sa[lr][c0 * 8]) = e2m1_seq8_to_fp8x8(r.packed[p].x);
+            *reinterpret_cast<uint2*>(&sa[lr][c1 * 8]) = e2m1_seq8_to_fp8x8(r.packed[p].y);
+        } else {
+            sa_sc[s][lr] = 0.0f;
+            *reinterpret_cast<uint2*>(&sa[lr][c0 * 8]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(&sa[lr][c1 * 8]) = make_uint2(0u, 0u);
+        }
+    }
+}
+
+__device__ __forceinline__ void store_w_tile_128_fp8(
+    uint8_t (&sw)[128][64], float (&sw_sc)[4][128], const WRaw128& r, int tid) {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int sb = p * 128 + tid;
+        const int lr = sb >> 2;
+        const int s  = sb & 3;
+        const int swz = (lr >> 1) & 7;
+        const int c0 = (2 * s) ^ swz;
+        const int c1 = (2 * s + 1) ^ swz;
+        if (r.valid[p]) {
+            sw_sc[s][lr] = ue4m3_to_f32_fp8(r.sc[p]);
+            const uint32_t w0 = r.w0[p], w1 = r.w1[p];
+            *reinterpret_cast<uint2*>(&sw[lr][c0 * 8]) = make_uint2(
+                e2m1_bytes_to_fp8x4(w0),
+                e2m1_bytes_to_fp8x4(w1));
+            *reinterpret_cast<uint2*>(&sw[lr][c1 * 8]) = make_uint2(
+                e2m1_bytes_to_fp8x4(w0 >> 4),
+                e2m1_bytes_to_fp8x4(w1 >> 4));
+        } else {
+            sw_sc[s][lr] = 0.0f;
+            *reinterpret_cast<uint2*>(&sw[lr][c0 * 8]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(&sw[lr][c1 * 8]) = make_uint2(0u, 0u);
+        }
+    }
+}
+#endif
+
 // Native gfx1201 FP16 WMMA v3 fused gate+up+SwiGLU: BM=64, BN_feat=64 (128 w_rows), BK=64, 4 warps (2x2).
 // Halves global activation reads and boosts WMMA/LDS-load ratio from 0.80 to 1.33 while fitting 2 WGs/CU (27 KiB LDS).
 __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
@@ -762,8 +840,15 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
     const auto* base_a = static_cast<const uint8_t*>(b.a4x);
     const uint8_t* base_as = base_a + tok_scale_off(b.tokens, b.n_embd);
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    alignas(16) __shared__ uint8_t sa[64][64];
+    alignas(16) __shared__ uint8_t sw[128][64];
+    alignas(16) __shared__ float sa_sc[4][64];
+    alignas(16) __shared__ float sw_sc[4][128];
+#else
     alignas(16) __shared__ _Float16 sa[64][64];
     alignas(16) __shared__ _Float16 sw[128][64];
+#endif
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -850,8 +935,13 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
     if (nblk > 0) {
         load_a(ar, 0);
         load_w(wr, 0);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        store_act_tile_64_fp8(sa, sa_sc, ar, tid);
+        store_w_tile_128_fp8(sw, sw_sc, wr, tid);
+#else
         store_act_tile_64(sa, ar, tid);
         store_w_tile_128(sw, wr, tid);
+#endif
         __syncthreads();
     }
 
@@ -862,25 +952,55 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
         }
         if (wm == 0 || tile_rows > 32) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-            const int swz = l_row & 7;
+            const int swz = (l_row >> 1) & 7;
+            const int d_col = lane & 15;
+            const int d_r0  = (lane >> 4) * 8;
+            const v8f32 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
                 const int col = ((ks * 2 + l_c0) ^ swz) * 8;
-                const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][col]);
-                const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][col]);
-                const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][col]);
-                const v8f16 bg1 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 16 + l_row][col]);
-                const v8f16 bu0 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 0  + l_row][col]);
-                const v8f16 bu1 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 16 + l_row][col]);
+                const v2i32_fp8 a0  = *reinterpret_cast<const v2i32_fp8*>(&sa[wm * 32 + 0  + l_row][col]);
+                const v2i32_fp8 a1  = *reinterpret_cast<const v2i32_fp8*>(&sa[wm * 32 + 16 + l_row][col]);
+                const v2i32_fp8 bg0 = *reinterpret_cast<const v2i32_fp8*>(&sw[wn * 32 + 0  + l_row][col]);
+                const v2i32_fp8 bg1 = *reinterpret_cast<const v2i32_fp8*>(&sw[wn * 32 + 16 + l_row][col]);
+                const v2i32_fp8 bu0 = *reinterpret_cast<const v2i32_fp8*>(&sw[64 + wn * 32 + 0  + l_row][col]);
+                const v2i32_fp8 bu1 = *reinterpret_cast<const v2i32_fp8*>(&sw[64 + wn * 32 + 16 + l_row][col]);
 
-                acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg0, acc_g[0][0]);
-                acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg1, acc_g[0][1]);
-                acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
-                acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg1, acc_g[1][1]);
-                acc_u[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu0, acc_u[0][0]);
-                acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu1, acc_u[0][1]);
-                acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu0, acc_u[1][0]);
-                acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu1, acc_u[1][1]);
+                const float wsg0 = sw_sc[ks][wn * 32 + 0  + d_col];
+                const float wsg1 = sw_sc[ks][wn * 32 + 16 + d_col];
+                const float wsu0 = sw_sc[ks][64 + wn * 32 + 0  + d_col];
+                const float wsu1 = sw_sc[ks][64 + wn * 32 + 16 + d_col];
+                const float4 as0a = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 0  + d_r0]);
+                const float4 as0b = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 0  + d_r0 + 4]);
+                const float4 as1a = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 16 + d_r0]);
+                const float4 as1b = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 16 + d_r0 + 4]);
+                const float as0[8] = {as0a.x, as0a.y, as0a.z, as0a.w, as0b.x, as0b.y, as0b.z, as0b.w};
+                const float as1[8] = {as1a.x, as1a.y, as1a.z, as1a.w, as1b.x, as1b.y, as1b.z, as1b.w};
+
+                v8f32 t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, bg0, z8);
+                v8f32 t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, bg0, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_g[0][0][i] = fmaf(t0[i], as0[i] * wsg0, acc_g[0][0][i]);
+                t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, bg1, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_g[1][0][i] = fmaf(t1[i], as1[i] * wsg0, acc_g[1][0][i]);
+                t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, bg1, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_g[0][1][i] = fmaf(t0[i], as0[i] * wsg1, acc_g[0][1][i]);
+                t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, bu0, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_g[1][1][i] = fmaf(t1[i], as1[i] * wsg1, acc_g[1][1][i]);
+                t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, bu0, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_u[0][0][i] = fmaf(t0[i], as0[i] * wsu0, acc_u[0][0][i]);
+                t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, bu1, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_u[1][0][i] = fmaf(t1[i], as1[i] * wsu0, acc_u[1][0][i]);
+                t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, bu1, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_u[0][1][i] = fmaf(t0[i], as0[i] * wsu1, acc_u[0][1][i]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc_u[1][1][i] = fmaf(t1[i], as1[i] * wsu1, acc_u[1][1][i]);
             }
 #elif defined(BASALT_HIP_GFX11)
             const int swz = l_row & 3;
@@ -934,8 +1054,13 @@ __global__ __launch_bounds__(128) void batch_gate_up_wmma_kernel(Batch b) {
             moe_lds_barrier_gfx11();
 #else
             __syncthreads();
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            store_act_tile_64_fp8(sa, sa_sc, ar, tid);
+            store_w_tile_128_fp8(sw, sw_sc, wr, tid);
+#else
             store_act_tile_64(sa, ar, tid);
             store_w_tile_128(sw, wr, tid);
+#endif
             __syncthreads();
 #endif
         }
@@ -1028,8 +1153,15 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
     const int64_t nblk = (int64_t) b.ff / 64;
     const auto* base_a = static_cast<const uint8_t*>(b.a4h);
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    alignas(16) __shared__ uint8_t sa[64][64];
+    alignas(16) __shared__ uint8_t sw[128][64];
+    alignas(16) __shared__ float sa_sc[4][64];
+    alignas(16) __shared__ float sw_sc[4][128];
+#else
     alignas(16) __shared__ _Float16 sa[64][64];
     alignas(16) __shared__ _Float16 sw[128][64];
+#endif
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1052,8 +1184,13 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
     if (nblk > 0) {
         load_act_raw_64(ar, base_a, nullptr, nullptr, row_base, tile_rows, b.ff, 0, tid, true, gtile);
         load_w_raw_128_single(wr, w, n0, b.n_embd, row_bytes, 0, tid);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        store_act_tile_64_fp8(sa, sa_sc, ar, tid);
+        store_w_tile_128_fp8(sw, sw_sc, wr, tid);
+#else
         store_act_tile_64(sa, ar, tid);
         store_w_tile_128(sw, wr, tid);
+#endif
         __syncthreads();
     }
 
@@ -1064,25 +1201,55 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
         }
         if (wm == 0 || tile_rows > 32) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-            const int swz = l_row & 7;
+            const int swz = (l_row >> 1) & 7;
+            const int d_col = lane & 15;
+            const int d_r0  = (lane >> 4) * 8;
+            const v8f32 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
                 const int col = ((ks * 2 + l_c0) ^ swz) * 8;
-                const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][col]);
-                const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][col]);
-                const v8f16 b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0  + l_row][col]);
-                const v8f16 b1 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 16 + l_row][col]);
-                const v8f16 b2 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 32 + l_row][col]);
-                const v8f16 b3 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 48 + l_row][col]);
+                const v2i32_fp8 a0 = *reinterpret_cast<const v2i32_fp8*>(&sa[wm * 32 + 0  + l_row][col]);
+                const v2i32_fp8 a1 = *reinterpret_cast<const v2i32_fp8*>(&sa[wm * 32 + 16 + l_row][col]);
+                const v2i32_fp8 b0 = *reinterpret_cast<const v2i32_fp8*>(&sw[wn * 64 + 0  + l_row][col]);
+                const v2i32_fp8 b1 = *reinterpret_cast<const v2i32_fp8*>(&sw[wn * 64 + 16 + l_row][col]);
+                const v2i32_fp8 b2 = *reinterpret_cast<const v2i32_fp8*>(&sw[wn * 64 + 32 + l_row][col]);
+                const v2i32_fp8 b3 = *reinterpret_cast<const v2i32_fp8*>(&sw[wn * 64 + 48 + l_row][col]);
 
-                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][0]);
-                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, acc[0][1]);
-                acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b2, acc[0][2]);
-                acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b3, acc[0][3]);
-                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
-                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, acc[1][1]);
-                acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b2, acc[1][2]);
-                acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b3, acc[1][3]);
+                const float ws0 = sw_sc[ks][wn * 64 + 0  + d_col];
+                const float ws1 = sw_sc[ks][wn * 64 + 16 + d_col];
+                const float ws2 = sw_sc[ks][wn * 64 + 32 + d_col];
+                const float ws3 = sw_sc[ks][wn * 64 + 48 + d_col];
+                const float4 as0a = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 0  + d_r0]);
+                const float4 as0b = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 0  + d_r0 + 4]);
+                const float4 as1a = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 16 + d_r0]);
+                const float4 as1b = *reinterpret_cast<const float4*>(&sa_sc[ks][wm * 32 + 16 + d_r0 + 4]);
+                const float as0[8] = {as0a.x, as0a.y, as0a.z, as0a.w, as0b.x, as0b.y, as0b.z, as0b.w};
+                const float as1[8] = {as1a.x, as1a.y, as1a.z, as1a.w, as1b.x, as1b.y, as1b.z, as1b.w};
+
+                v8f32 t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b0, z8);
+                v8f32 t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b0, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[0][0][i] = fmaf(t0[i], as0[i] * ws0, acc[0][0][i]);
+                t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b1, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[1][0][i] = fmaf(t1[i], as1[i] * ws0, acc[1][0][i]);
+                t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b1, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[0][1][i] = fmaf(t0[i], as0[i] * ws1, acc[0][1][i]);
+                t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b2, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[1][1][i] = fmaf(t1[i], as1[i] * ws1, acc[1][1][i]);
+                t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b2, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[0][2][i] = fmaf(t0[i], as0[i] * ws2, acc[0][2][i]);
+                t0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a0, b3, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[1][2][i] = fmaf(t1[i], as1[i] * ws2, acc[1][2][i]);
+                t1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a1, b3, z8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[0][3][i] = fmaf(t0[i], as0[i] * ws3, acc[0][3][i]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[1][3][i] = fmaf(t1[i], as1[i] * ws3, acc[1][3][i]);
             }
 #elif defined(BASALT_HIP_GFX11)
             const int swz = l_row & 3;
@@ -1136,8 +1303,13 @@ __global__ __launch_bounds__(128) void batch_down_wmma_kernel(Batch b) {
             moe_lds_barrier_gfx11();
 #else
             __syncthreads();
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            store_act_tile_64_fp8(sa, sa_sc, ar, tid);
+            store_w_tile_128_fp8(sw, sw_sc, wr, tid);
+#else
             store_act_tile_64(sa, ar, tid);
             store_w_tile_128(sw, wr, tid);
+#endif
             __syncthreads();
 #endif
         }
