@@ -1315,7 +1315,7 @@ template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const uint16_t* __restrict__ shared,
                                    const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
     if constexpr ((N & 3) == 0) {
         constexpr int N4 = N / 4;
         const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1368,7 +1368,7 @@ template <int KT>
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
                                      const float* __restrict__ w, const uint16_t* __restrict__ shared,
                                      const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
     if constexpr ((N & 3) == 0) {
         constexpr int N4 = N / 4;
         const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1830,7 +1830,7 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
     const int64_t elems = ((N & 3) == 0) ? T * (N / 4) : T * N;
 #else
     const int64_t elems = T * N;
@@ -1844,7 +1844,7 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
 }
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream) {
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
     const int64_t elems = ((N & 3) == 0) ? T * (N / 4) : T * N;
 #else
     const int64_t elems = T * N;
