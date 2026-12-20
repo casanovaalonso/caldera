@@ -216,7 +216,8 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
                           __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
     }
     __syncthreads();
-    const int2* xc[1] = {xe};
+    const int2* xc[1];
+    xc[0] = xe;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     Top top;
     top.init();

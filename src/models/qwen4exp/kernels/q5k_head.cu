@@ -309,7 +309,8 @@ __global__ void __launch_bounds__(WPB * WARP) q5k_head_top1_kernel(const Q5KBloc
                                        __float_as_int(d8));
     }
     __syncthreads();
-    const XCol xc[1] = {XCol{xe}};
+    XCol xc[1];
+    xc[0] = XCol{xe};
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     Top top;
     top.init();
@@ -523,7 +524,8 @@ __global__ void __launch_bounds__(512) q5k_proxy_final_kernel(const Q5KBlock* __
     }
     const int n = px::collect<true, true>(f, n_tiles, map, cand, out_id, out_prob);
     if (n == 0) return;
-    const XCol xc[1] = {XCol{xe}};
+    XCol xc[1];
+    xc[0] = XCol{xe};
     for (int c = warp; c < n; c += 16) {
         float y = 0.0f;
         q5k_row_dev<1, 10>(w + (size_t) f.list[c] * 10, xc, &y, 1, 10, 0, lane);

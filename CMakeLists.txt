@@ -151,6 +151,10 @@ if(BASALT_BACKEND STREQUAL "HIP")
   else()
     target_link_libraries(basalt_hip_runtime INTERFACE hip::host)
   endif()
+  # Ensure HIP Release builds always pass -O3 -DNDEBUG even when the toolchain omits CMAKE_HIP_FLAGS_RELEASE.
+  add_compile_options(
+    $<$<AND:$<COMPILE_LANGUAGE:HIP>,$<CONFIG:Release>>:-O3>
+    $<$<AND:$<COMPILE_LANGUAGE:HIP>,$<CONFIG:Release>>:-DNDEBUG>)
   set(_gpu_runtime_target basalt_hip_runtime)
   set(_gpu_blas_target "")
   if(TARGET roc::hipblaslt)
