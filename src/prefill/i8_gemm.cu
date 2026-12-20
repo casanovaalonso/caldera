@@ -325,6 +325,58 @@ __device__ __forceinline__ void prefetch_i8_tile_128(
     v1 = load_one(1);
 }
 
+#if defined(BASALT_HIP_GFX11)
+__device__ __forceinline__ int swz16_gfx11(int row, int col16) {
+    return (col16 ^ ((row >> 1) & 3)) << 4;
+}
+
+__device__ __forceinline__ void lds_barrier_gfx11() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+__device__ __forceinline__ void prefetch_i8_tile_128_fast(
+    uint4& v0, uint4& v1, const int8_t* __restrict__ src, int64_t row_base,
+    int64_t k0, int64_t w_cols, int tid) {
+    const int c0 = tid;
+    const int c1 = 256 + tid;
+    v0 = *reinterpret_cast<const uint4*>(src + (row_base + (c0 >> 2)) * w_cols + k0 + ((c0 & 3) << 4));
+    v1 = *reinterpret_cast<const uint4*>(src + (row_base + (c1 >> 2)) * w_cols + k0 + ((c1 & 3) << 4));
+}
+
+__device__ __forceinline__ void store_i8_tile_128_swz(int8_t (&dst)[128][64], uint4 v0, uint4 v1, int tid) {
+    const int c0 = tid;
+    const int c1 = 256 + tid;
+    const int r0 = c0 >> 2, r1 = c1 >> 2;
+    *reinterpret_cast<uint4*>(&dst[r0][swz16_gfx11(r0, c0 & 3)]) = v0;
+    *reinterpret_cast<uint4*>(&dst[r1][swz16_gfx11(r1, c1 & 3)]) = v1;
+}
+
+__device__ __forceinline__ void load_planes_tile_128_swz(
+    int8_t (&dst)[128][64], const uint8_t* __restrict__ wb, int64_t row_base, int64_t max_rows,
+    int64_t k0, int64_t w_cols, int tid) {
+    const int lr = tid >> 1;
+    const int hb = tid & 1;
+    const int64_t gr = row_base + lr;
+    const int64_t gk = k0 + hb * 32;
+    uint4* out0 = reinterpret_cast<uint4*>(&dst[lr][swz16_gfx11(lr, hb * 2)]);
+    uint4* out1 = reinterpret_cast<uint4*>(&dst[lr][swz16_gfx11(lr, hb * 2 + 1)]);
+    if (gr < max_rows && gk < w_cols) {
+        const int b = (int)(gk >> 5);
+        const uint8_t* rowp = wb + gr * basalt::kernels::i8p::kRowBytes;
+        basalt::kernels::i8p::Block blk;
+        blk.hi4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::hi4_at(b));
+        blk.lo4 = *reinterpret_cast<const uint4*>(rowp + basalt::kernels::i8p::lo4_at(b));
+        uint32_t q[8];
+        basalt::kernels::i8p::codes(blk, q);
+        *out0 = make_uint4(q[0], q[1], q[2], q[3]);
+        *out1 = make_uint4(q[4], q[5], q[6], q[7]);
+    } else {
+        *out0 = make_uint4(0, 0, 0, 0);
+        *out1 = make_uint4(0, 0, 0, 0);
+    }
+}
+#endif
+
 template <int Stride>
 __device__ __forceinline__ void store_i8_tile_128(int8_t (&dst)[128][Stride], uint4 v0, uint4 v1, int tid) {
     const int c0 = tid;
@@ -385,8 +437,10 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
     const int64_t m0 = (int64_t) (first_m + (in_grp % m_in_grp)) * 128;
     const int64_t n0 = (int64_t) (in_grp / m_in_grp) * 128;
 
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
-    // 80 B = 20 LDS banks: zero bank conflicts across all 8 lanes/quarter-wave on v4i32 (ds_read_b128), 20 KiB total (still 3 WG/CU).
+#if defined(BASALT_HIP_GFX11)
+    // XOR-swizzled 16 KiB LDS (zero bank conflicts on ds_store_b128 and ds_read_b128, up to 4 WG/CU).
+    constexpr int kLdsStride = 64;
+#elif defined(BASALT_HIP_GFX103)
     constexpr int kLdsStride = 80;
 #else
     constexpr int kLdsStride = 72;
@@ -407,12 +461,84 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
 #endif
 
     uint4 pa0, pa1, pw0, pw1;
+#if defined(BASALT_HIP_GFX11)
+    const bool full_m = (m0 + 128 <= tokens) && ((w_cols & 63) == 0);
+    const bool full_n = (n0 + 128 <= w_rows) && ((w_cols & 63) == 0);
+    if (full_m) {
+        prefetch_i8_tile_128_fast(pa0, pa1, a, m0, 0, w_cols, tid);
+    } else {
+        prefetch_i8_tile_128(pa0, pa1, a, m0, tokens, 0, w_cols, tid);
+    }
+    if constexpr (!Planes) {
+        if (full_n) {
+            prefetch_i8_tile_128_fast(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, 0, w_cols, tid);
+        } else {
+            prefetch_i8_tile_128(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, w_rows, 0, w_cols, tid);
+        }
+    }
+#else
     prefetch_i8_tile_128(pa0, pa1, a, m0, tokens, 0, w_cols, tid);
     if constexpr (!Planes) {
         prefetch_i8_tile_128(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, w_rows, 0, w_cols, tid);
     }
+#endif
 
     for (int64_t k0 = 0; k0 < w_cols; k0 += 64) {
+#if defined(BASALT_HIP_GFX11)
+        store_i8_tile_128_swz(sa, pa0, pa1, tid);
+        if constexpr (!Planes) {
+            store_i8_tile_128_swz(sw, pw0, pw1, tid);
+        } else {
+            load_planes_tile_128_swz(sw, static_cast<const uint8_t*>(w_raw), n0, w_rows, k0, w_cols, tid);
+        }
+        lds_barrier_gfx11();
+
+        const int64_t knext = k0 + 64;
+        if (knext < w_cols) {
+            if (full_m) {
+                prefetch_i8_tile_128_fast(pa0, pa1, a, m0, knext, w_cols, tid);
+            } else {
+                prefetch_i8_tile_128(pa0, pa1, a, m0, tokens, knext, w_cols, tid);
+            }
+            if constexpr (!Planes) {
+                if (full_n) {
+                    prefetch_i8_tile_128_fast(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, knext, w_cols, tid);
+                } else {
+                    prefetch_i8_tile_128(pw0, pw1, static_cast<const int8_t*>(w_raw), n0, w_rows, knext, w_cols, tid);
+                }
+            }
+        }
+
+        const int ra0 = wm * 32 + 0  + l_row;
+        const int ra1 = wm * 32 + 16 + l_row;
+        const int rb0 = wn * 64 + 0  + l_row;
+        const int rb1 = wn * 64 + 16 + l_row;
+        const int rb2 = wn * 64 + 32 + l_row;
+        const int rb3 = wn * 64 + 48 + l_row;
+
+#pragma unroll
+        for (int kc = 0; kc < 4; ++kc) {
+            const int off_a = swz16_gfx11(l_row, kc);
+            const v4i32 a0 = *reinterpret_cast<const v4i32*>(&sa[ra0][off_a]);
+            const v4i32 a1 = *reinterpret_cast<const v4i32*>(&sa[ra1][off_a]);
+            const v4i32 b0 = *reinterpret_cast<const v4i32*>(&sw[rb0][off_a]);
+            const v4i32 b1 = *reinterpret_cast<const v4i32*>(&sw[rb1][off_a]);
+            const v4i32 b2 = *reinterpret_cast<const v4i32*>(&sw[rb2][off_a]);
+            const v4i32 b3 = *reinterpret_cast<const v4i32*>(&sw[rb3][off_a]);
+
+            __builtin_amdgcn_s_setprio(1);
+            acc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, acc[0][0], false);
+            acc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, acc[0][1], false);
+            acc[0][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b2, acc[0][2], false);
+            acc[0][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b3, acc[0][3], false);
+            acc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, acc[1][0], false);
+            acc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, acc[1][1], false);
+            acc[1][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b2, acc[1][2], false);
+            acc[1][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b3, acc[1][3], false);
+            __builtin_amdgcn_s_setprio(0);
+        }
+        lds_barrier_gfx11();
+#else
         store_i8_tile_128(sa, pa0, pa1, tid);
         if constexpr (!Planes) {
             store_i8_tile_128(sw, pw0, pw1, tid);
@@ -468,6 +594,7 @@ __global__ __launch_bounds__(256) void i8_gemm_wmma_128x128_kernel(
 #endif
         }
         __syncthreads();
+#endif
     }
 
     const int d_col = lane & 15;
