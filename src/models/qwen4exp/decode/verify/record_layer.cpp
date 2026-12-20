@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/models/qwen4exp/kernels/gdn_dec_hip.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -201,10 +202,23 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
+        bool hip_gdn_ip = false;
+#if defined(BASALT_BACKEND_HIP)
+        if (!mid_ok && !gs_split && v_.gdn_in_place_ && dec_gdnf_mode() != 0 && dec_gdn_rec_supported((int) N)) {
+            const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight");
+            if (wqkv && wg && wqkv->native_data && wg->native_data &&
+                dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
+                ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0) {
+                DecRecArgs chk;
+                chk.C = (int) C; chk.n_embd = (int) N; chk.h_k = (int) HK; chk.h_v = (int) HV; chk.yq = v_.xq_;
+                hip_gdn_ip = dec_gdn_rec_hip_supported(chk, 1);
+            }
+        }
+#endif
         std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];
         const size_t gi = (size_t) gdn_idx[(size_t) l];
         if (ip.size() <= gi) ip.resize(gi + 1, 0);
-        ip[gi] = mid_ok && ma.in_place ? 1 : 0;
+        ip[gi] = (mid_ok && ma.in_place) || hip_gdn_ip ? 1 : 0;
     }
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
