@@ -1884,6 +1884,12 @@ __device__ __forceinline__ void dequant_w_e2m1_16(uint32_t w0, uint32_t w1, uint
     out1 = q1 * vsc;
 }
 
+#if defined(BASALT_HIP_GFX11)
+__device__ __forceinline__ void moe_lds_barrier_gfx11() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+#endif
+
 template <bool Swiglu, bool Two>
 __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p) {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
@@ -2368,6 +2374,9 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                         const v16f16 a1 = load_frag(sa[ma1], ks, ma1);
                         v16f16 b0 = load_frag(sw[wg0], ks, wg0);
                         v16f16 b1 = load_frag(sw[wg1], ks, wg1);
+#if defined(BASALT_HIP_GFX11)
+                        __builtin_amdgcn_s_setprio(1);
+#endif
                         acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc_g[0][0]);
                         acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc_g[1][0]);
                         b0 = load_frag(sw[wu0], ks, wu0);
@@ -2378,17 +2387,29 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                         acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc_u[1][0]);
                         acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc_u[0][1]);
                         acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc_u[1][1]);
+#if defined(BASALT_HIP_GFX11)
+                        __builtin_amdgcn_s_setprio(0);
+#endif
                         __builtin_amdgcn_sched_barrier(0);
                     }
 #endif
                 }
                 if (blk + 1u < nblk_u) {
+#if defined(BASALT_HIP_GFX11)
+                    moe_lds_barrier_gfx11();
+                    store_a_row(ar0, av0, sa[l_row0], l_row0);
+                    store_a_row(ar1, av1, sa[l_row1], l_row1);
+                    store_w_row(wr0, wv0, sw[l_row0], l_row0);
+                    store_w_row(wr1, wv1, sw[l_row1], l_row1);
+                    moe_lds_barrier_gfx11();
+#else
                     __syncthreads();
                     store_a_row(ar0, av0, sa[l_row0], l_row0);
                     store_a_row(ar1, av1, sa[l_row1], l_row1);
                     store_w_row(wr0, wv0, sw[l_row0], l_row0);
                     store_w_row(wr1, wv1, sw[l_row1], l_row1);
                     __syncthreads();
+#endif
                 }
             }
             const float* tail = reinterpret_cast<const float*>(blob + p.tail_off);
@@ -2461,6 +2482,9 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                         const int wr3_r = wn * 64 + 48 + l_row;
                         v16f16 b0 = load_frag(sw[wr0_r], ks, wr0_r);
                         v16f16 b1 = load_frag(sw[wr1_r], ks, wr1_r);
+#if defined(BASALT_HIP_GFX11)
+                        __builtin_amdgcn_s_setprio(1);
+#endif
                         acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[0][0]);
                         acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][0]);
                         b0 = load_frag(sw[wr2_r], ks, wr2_r);
@@ -2471,17 +2495,29 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p)
                         acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b0, acc[1][2]);
                         acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b1, acc[0][3]);
                         acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[1][3]);
+#if defined(BASALT_HIP_GFX11)
+                        __builtin_amdgcn_s_setprio(0);
+#endif
                         __builtin_amdgcn_sched_barrier(0);
                     }
 #endif
                 }
                 if (blk + 1u < nblk_u) {
+#if defined(BASALT_HIP_GFX11)
+                    moe_lds_barrier_gfx11();
+                    store_a_row(ar0, av0, sa[l_row0], l_row0);
+                    store_a_row(ar1, av1, sa[l_row1], l_row1);
+                    store_w_row(wr0, wv0, sw[l_row0], l_row0);
+                    store_w_row(wr1, wv1, sw[l_row1], l_row1);
+                    moe_lds_barrier_gfx11();
+#else
                     __syncthreads();
                     store_a_row(ar0, av0, sa[l_row0], l_row0);
                     store_a_row(ar1, av1, sa[l_row1], l_row1);
                     store_w_row(wr0, wv0, sw[l_row0], l_row0);
                     store_w_row(wr1, wv1, sw[l_row1], l_row1);
                     __syncthreads();
+#endif
                 }
             }
 #pragma unroll
