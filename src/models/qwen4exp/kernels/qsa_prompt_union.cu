@@ -945,7 +945,11 @@ __global__ void __launch_bounds__(256, 1)
 // ---- the attention over a tile's union: one CTA per (tile, KV head), a warp per query ----
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 constexpr int UTHREADS_GFX12 = 128;   // 4 warps/CTA, 2 queries per warp -> 100% full 16x16x16 WMMA (16 cols = 2 queries x 8 heads)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+constexpr int UMIN_BLOCKS_GFX12 = 3;  // N=32 Q8 LDS is 16.2 KiB -> 3 WGs/CU = 12 full warps/CU (3 waves/SIMD)
+#else
 constexpr int UMIN_BLOCKS_GFX12 = 2;  // N=32 Q8 LDS is 25 KiB -> 2 WGs/CU = 8 full warps/CU (2 waves/SIMD)
+#endif
 #else
 constexpr int UTHREADS_GFX12 = 256;
 constexpr int UMIN_BLOCKS_GFX12 = 1;
@@ -954,11 +958,13 @@ constexpr int UMIN_BLOCKS_GFX12 = 1;
 template <bool Q8>
 struct UnionSmemGfx12 {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    static constexpr int N = 32;             // 25 KiB LDS for Q8 -> 2 WGs/CU (8 full warps/CU) on RDNA3/4
+    static constexpr int N = 32;             // 16.2 KiB LDS on RDNA4 (fused global->LDS), 25 KiB on other HIP archs
     struct {
         alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
+#if !defined(__gfx1200__) && !defined(__gfx1201__)
         alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
         alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
+#endif
     } c;
 #else
     static constexpr int N = Q8 ? 64 : 32;   // keys a stage
@@ -978,7 +984,7 @@ struct UnionSmemGfx12 {
 };
 
 template <bool Q8, bool GATE, bool BF>
-__global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
+__global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
     union_attn_gfx12_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
                       int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
                       uint16_t* __restrict__ o16, RowQ rq) {
@@ -1088,6 +1094,55 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
         }
         __syncthreads();
     };
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    auto write_rows = [&](const Rows& f) {
+        if (t < N / 4) {
+            s.mask[t] = f.m;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) s.rows[t * 4 + r] = f.row[r];
+        }
+    };
+    auto stage_expand = [&](bool key) {
+        if constexpr (Q8) {
+            const int8_t* codes = key ? kq : vq;
+            const uint16_t* sc_ptr = key ? ksc : vsc;
+            for (int i = t; i < N * 32; i += UTHREADS_GFX12) {
+                const int row = i >> 5, d = (i & 31) << 3;
+                const long long r = s.rows[row];
+                uint4 res = make_uint4(0, 0, 0, 0);
+                if (r >= 0) {
+                    const uint2 packed = __ldg(reinterpret_cast<const uint2*>(codes + (size_t) r * 256 + d));
+                    const __half sc0 = __ushort_as_half(__ldg(sc_ptr + (size_t) r * 4 + (d >> 6)));
+                    const __half sc = (__hisinf(sc0) || __hisnan(sc0)) ? __ushort_as_half(0) : sc0;
+                    const __half2 sc2 = __halves2half2(sc, sc);
+                    unsigned out[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const unsigned word = (j < 2 ? packed.x : packed.y) ^ 0x80808080u;
+                        const unsigned b = __byte_perm(word, 0x64646464u, (j & 1) ? 0x4342 : 0x4140);
+                        const unsigned bias = 0x64806480u;
+                        const __half2 cc = __hsub2(*reinterpret_cast<const __half2*>(&b),
+                                                   *reinterpret_cast<const __half2*>(&bias));
+                        const __half2 v = __hmul2(cc, sc2);
+                        out[j] = *reinterpret_cast<const unsigned*>(&v);
+                    }
+                    res = make_uint4(out[0], out[1], out[2], out[3]);
+                }
+                *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = res;
+            }
+        } else {
+            const uint16_t* pool = key ? kh : vh;
+            uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+            for (int i = t; i < N * 32; i += UTHREADS_GFX12) {
+                const int row = i >> 5, d = (i & 31) << 3;
+                const long long r = s.rows[row];
+                uint16_t* dst = base + row * 256 + swz(row, d);
+                if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
+                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+#else
     // Q8: codes and scales into the packed slot; FP16: rows into dec (K first half, V second)
     auto stage = [&](bool key) {
         if constexpr (Q8) {
@@ -1143,8 +1198,15 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
             __syncthreads();
         }
     };
+#endif
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
+    auto lds_sync = []() {
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+        __builtin_amdgcn_s_barrier_signal(-1);
+        __builtin_amdgcn_s_barrier_wait(-1);
+        asm volatile("" ::: "memory");
+    };
     wmma_v8f32 acc[16];
 #pragma unroll
     for (int n = 0; n < 16; ++n) acc[n] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1153,13 +1215,12 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
     Rows ahead{};
     if (end > 0) {
         publish(fetch(0));
-        stage(true);
+        stage_expand(true);
         ahead = fetch(N);
     }
     for (int start = 0; start < end; start += N) {
-        __syncthreads();
-        expand();
-        stage(false);
+        lds_sync();
+        if constexpr (!Q8) stage_expand(false);
         const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x03030303u << (warp * 2))));
         wmma_v8f32 score[N / 16];
 #pragma unroll
@@ -1203,15 +1264,20 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
                 }
             }
         }
-        __syncthreads();
-        expand();
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
-        if (start + N < end) {
+        if constexpr (Q8) {
+            lds_sync();
+            stage_expand(false);
+        }
+        lds_sync();
+        if constexpr (Q8) {
+            if (start + N < end) write_rows(ahead);
+        } else if (start + N < end) {
             publish(ahead);
-            stage(true);
+            stage_expand(true);
             ahead = fetch(start + 2 * N);
         }
-        if (!mine) continue;
+        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
+        if (mine) {
         float m = -INFINITY;
 #pragma unroll
         for (int n = 0; n < N / 16; ++n)
@@ -1252,6 +1318,14 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
                 wmma_v8f16 vf;
                 __builtin_memcpy(&vf, vh, 16);
                 acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pf[k], acc[n]);
+            }
+        }
+        }
+        if constexpr (Q8) {
+            if (start + N < end) {
+                lds_sync();
+                stage_expand(true);
+                ahead = fetch(start + 2 * N);
             }
         }
     }
