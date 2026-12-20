@@ -44,6 +44,16 @@ __device__ __forceinline__ uint4 dense_stream16(const void* p) {
 }
 #endif
 
+__device__ __forceinline__ void dense_lds_barrier() {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+    __builtin_amdgcn_s_barrier_signal(-1);
+    __builtin_amdgcn_s_barrier_wait(-1);
+#else
+    __syncthreads();
+#endif
+}
+
 // The lanes' share of a row: CH 16-byte chunks (NBL = CH / 2 blocks).  K = 4096: lane L holds logical warp
 // (q, h)'s chunk c = L / 4 (h = L % 4) whole; K = 2048: lanes 2 G and 2 G + 1 split chunk-quarter G's four blocks.
 // A logical warp's chain runs through its lanes in order: step(L) is the lane's place in it, pred(L) the lane before.
@@ -90,7 +100,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     __shared__ __align__(16) int8_t codes[TB][K];
     __shared__ float dsc[TB][NB];
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
     __shared__ int smem_dot[kRowsPerCta][NB + (NB >> 5) + 1];
 #else
     __shared__ int smem_dot[kRowsPerCta][NB];
@@ -145,7 +155,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
             *reinterpret_cast<uint4*>(&codes[tt][C::chunk_off(b / NBL, 2 * (b % NBL) + 1)]) = a1;
 #endif
         }
-        __syncthreads();
+        dense_lds_barrier();
         if (g < n0 + n1) {
             constexpr int kDotN = (CH == 5 || CH == 6) ? 4 : CH == 12 ? 12 : NBL;
             int dot[TB][kDotN];
@@ -154,7 +164,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
             for (int tt = 0; tt < TB; ++tt) {
                 if (tt < nt) {
                     const uint4* c4 = reinterpret_cast<const uint4*>(codes[tt]);
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
                     uint4 a[CH];
 #pragma unroll
                     for (int c = 0; c < CH; ++c) a[c] = c4[c * 32 + lane];
@@ -170,6 +180,24 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                     }
 #pragma unroll
                     for (int c = 0; c < CH; ++c) sv[c] += __shfl_xor_sync(0xffffffffu, sv[c], 1);
+#if defined(BASALT_HIP_GFX12)
+                    if constexpr (CH == 4) {
+                        const int grp = lane >> 3;
+                        const int src0 = (lane & 7) * 4;
+                        const int src1 = src0 + 2;
+                        const int s0_0 = __shfl_sync(0xffffffffu, sv[0], src0);
+                        const int s1_0 = __shfl_sync(0xffffffffu, sv[1], src0);
+                        const int s2_0 = __shfl_sync(0xffffffffu, sv[2], src0);
+                        const int s3_0 = __shfl_sync(0xffffffffu, sv[3], src0);
+                        const int s0_1 = __shfl_sync(0xffffffffu, sv[0], src1);
+                        const int s1_1 = __shfl_sync(0xffffffffu, sv[1], src1);
+                        const int s2_1 = __shfl_sync(0xffffffffu, sv[2], src1);
+                        const int s3_1 = __shfl_sync(0xffffffffu, sv[3], src1);
+                        dot[tt][0] = (grp == 0) ? s0_0 : (grp == 1) ? s1_0 : (grp == 2) ? s2_0 : s3_0;
+                        dot[tt][1] = (grp == 0) ? s0_1 : (grp == 1) ? s1_1 : (grp == 2) ? s2_1 : s3_1;
+                    } else
+#endif
+                    {
                     if ((lane & 1) == 0) {
 #pragma unroll
                         for (int c = 0; c < CH; ++c) {
@@ -203,6 +231,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                             const int idx = lane * NBL + k;
                             dot[tt][k] = smem_dot[warp][idx + (idx >> 5)];
                         }
+                    }
                     }
 #else
 #pragma unroll
@@ -287,25 +316,40 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                     }
                 }
             }
-#pragma unroll
-            for (int tt = 0; tt < TB; ++tt) {
-                if (tt < nt) part[warp][tt][lane] = acc[tt];
-            }
-            __syncwarp();
-            if (lane < nt) {   // the logical warps' sums: h = w(0, h) + w(1, h) + .., then (h0 + h1) + (h2 + h3)
-                const float* pw = part[warp][lane];
+#if defined(BASALT_HIP_GFX12)
+            if constexpr (T == 1) {
                 float h[4];
 #pragma unroll
                 for (int hb = 0; hb < 4; ++hb) {
-                    float v = pw[C::last(0, hb)];
+                    float v = __shfl_sync(0xffffffffu, acc[0], C::last(0, hb));
 #pragma unroll
-                    for (int q = 1; q < C::Q; ++q) v += pw[C::last(q, hb)];
+                    for (int q = 1; q < C::Q; ++q) v += __shfl_sync(0xffffffffu, acc[0], C::last(q, hb));
                     h[hb] = v;
                 }
-                y[(size_t) (t0 + lane) * n_out + row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
+                if (lane == 0) y[(size_t) t0 * n_out + row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
+            } else
+#endif
+            {
+#pragma unroll
+                for (int tt = 0; tt < TB; ++tt) {
+                    if (tt < nt) part[warp][tt][lane] = acc[tt];
+                }
+                __syncwarp();
+                if (lane < nt) {   // the logical warps' sums: h = w(0, h) + w(1, h) + .., then (h0 + h1) + (h2 + h3)
+                    const float* pw = part[warp][lane];
+                    float h[4];
+#pragma unroll
+                    for (int hb = 0; hb < 4; ++hb) {
+                        float v = pw[C::last(0, hb)];
+#pragma unroll
+                        for (int q = 1; q < C::Q; ++q) v += pw[C::last(q, hb)];
+                        h[hb] = v;
+                    }
+                    y[(size_t) (t0 + lane) * n_out + row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
+                }
             }
         }
-        if (t0 + TB < T) __syncthreads();
+        if (t0 + TB < T) dense_lds_barrier();
     }
 }
 
