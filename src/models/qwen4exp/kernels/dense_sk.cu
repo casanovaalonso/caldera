@@ -90,7 +90,11 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     __shared__ __align__(16) int8_t codes[TB][K];
     __shared__ float dsc[TB][NB];
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#if defined(BASALT_HIP_GFX11)
+    __shared__ int smem_dot[kRowsPerCta][NB + (NB >> 5) + 1];
+#else
     __shared__ int smem_dot[kRowsPerCta][NB];
+#endif
 #endif
     __shared__ float part[kRowsPerCta][TB][32];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -150,6 +154,57 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
             for (int tt = 0; tt < TB; ++tt) {
                 if (tt < nt) {
                     const uint4* c4 = reinterpret_cast<const uint4*>(codes[tt]);
+#if defined(BASALT_HIP_GFX11)
+                    uint4 a[CH];
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) a[c] = c4[c * 32 + lane];
+                    int sv[CH];
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) {
+                        const uint4 b = wv[c];
+                        int s = __dp4a((int) b.x, (int) a[c].x, 0);
+                        s = __dp4a((int) b.y, (int) a[c].y, s);
+                        s = __dp4a((int) b.z, (int) a[c].z, s);
+                        s = __dp4a((int) b.w, (int) a[c].w, s);
+                        sv[c] = s;
+                    }
+#pragma unroll
+                    for (int c = 0; c < CH; ++c) sv[c] += __shfl_xor_sync(0xffffffffu, sv[c], 1);
+                    if ((lane & 1) == 0) {
+#pragma unroll
+                        for (int c = 0; c < CH; ++c) {
+                            const int idx = c * 16 + (lane >> 1);
+                            smem_dot[warp][idx + (idx >> 5)] = sv[c];
+                        }
+                    }
+                    __syncwarp();
+                    if constexpr (CH == 12) {
+                        if (lane < 16) {
+                            const int q = lane >> 2, h = lane & 3;
+#pragma unroll
+                            for (int m = 0; m < 3; ++m)
+#pragma unroll
+                                for (int k = 0; k < 4; ++k) {
+                                    const int idx = (q + 4 * m) * 16 + 4 * h + k;
+                                    dot[tt][m * 4 + k] = smem_dot[warp][idx + (idx >> 5)];
+                                }
+                        }
+                    } else if constexpr (CH == 5 || CH == 6) {
+                        if (lane < 4 * CH) {
+#pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                const int idx = lane * 4 + k;
+                                dot[tt][k] = smem_dot[warp][idx + (idx >> 5)];
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < NBL; ++k) {
+                            const int idx = lane * NBL + k;
+                            dot[tt][k] = smem_dot[warp][idx + (idx >> 5)];
+                        }
+                    }
+#else
 #pragma unroll
                     for (int c = 0; c < CH; ++c) {
                         const uint4 a = c4[c * 32 + lane];
@@ -180,6 +235,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 #pragma unroll
                         for (int k = 0; k < NBL; ++k) dot[tt][k] = smem_dot[warp][lane * NBL + k];
                     }
+#endif
                 }
             }
 #else
@@ -212,9 +268,9 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 #pragma unroll
                 for (int tt = 0; tt < TB; ++tt) {
                     if (tt < nt) {
-                        const float in = __shfl_sync(0xffffffffu, acc[tt], pred);
+                        const float in = st == 0 ? 0.0f : __shfl_sync(0xffffffffu, acc[tt], pred);
                         if (my_step == st) {
-                            float a = st == 0 ? 0.0f : in;
+                            float a = in;
                             if constexpr (CH == 12) {
                                 const int q = lane >> 2, h = lane & 3;
 #pragma unroll

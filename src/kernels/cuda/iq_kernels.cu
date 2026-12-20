@@ -66,6 +66,20 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
     const uint32_t* table32 = (const uint32_t*) table;
+#if defined(BASALT_HIP_GFX11)
+    const uint32_t u = (uint32_t) q4;
+    const uint32_t t0 = table32[0], t1 = table32[1], t2 = table32[2], t3 = table32[3];
+    const uint32_t lo_sel = u & 0x07070707u;
+    const uint32_t hi_sel = (u >> 4) & 0x07070707u;
+    const uint32_t lo_m   = ((u >> 3) & 0x01010101u) * 0xFFu;
+    const uint32_t hi_m   = ((u >> 7) & 0x01010101u) * 0xFFu;
+    const uint32_t low0   = __builtin_amdgcn_perm(t1, t0, lo_sel);
+    const uint32_t high0  = __builtin_amdgcn_perm(t3, t2, lo_sel);
+    const uint32_t low1   = __builtin_amdgcn_perm(t1, t0, hi_sel);
+    const uint32_t high1  = __builtin_amdgcn_perm(t3, t2, hi_sel);
+    return make_int2((int) ((high0 & lo_m) | (low0 & ~lo_m)),
+                     (int) ((high1 & hi_m) | (low1 & ~hi_m)));
+#else
     uint32_t tmp[2];
     const uint32_t low_high_selection_indices = (0x32103210 | ((q4 & 0x88888888) >> 1));
 #pragma unroll
@@ -76,6 +90,7 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
         tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
     }
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+#endif
 }
 #define ggml_cuda_dp4a(a, b, c) DP4A((a), (b), (c))
 
