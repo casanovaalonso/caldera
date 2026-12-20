@@ -714,12 +714,22 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
     const float scale = rsqrtf((float) S);
     const int col = warp * 16 + d_col;
     const int v_off = head * S + vstart + col;
+#if defined(BASALT_HIP_GFX11)
+    __shared__ float st_lds[DV / 16][MT][8][32];
+#pragma unroll 1
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            st_lds[warp][m][i][lane] = state[(size_t) (m * 16 + d_half + 2 * i) * rs + v_off];
+    }
+#else
     v8f32 st[MT];
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) st[m][i] = state[(size_t) (m * 16 + d_half + 2 * i) * rs + v_off];
     }
+#endif
     const int ch = 2 * HK * S + v_off;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
     const float w[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -732,7 +742,11 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
         const ControlTile& p = sg.control;
 
         v8f32 pred = {0,0,0,0,0,0,0,0}, hist_acc = {0,0,0,0,0,0,0,0};
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int m = 0; m < MT; ++m) {
             const uint4 k0 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(d_col, m * 16));
             const uint4 k1 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(d_col, m * 16 + 8));
@@ -743,8 +757,13 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
             __builtin_memcpy(&ka, kp, 32);
             __builtin_memcpy(&qa, qp, 32);
             uint16_t sb_loc[8];
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sb_loc[i] = __bfloat16_as_ushort(__float2bfloat16_rn(st_lds[warp][m][i][lane]));
+#else
 #pragma unroll
             for (int i = 0; i < 8; ++i) sb_loc[i] = __bfloat16_as_ushort(__float2bfloat16_rn(st[m][i]));
+#endif
             uint32_t sm_u[4], sp_u[4];
             __builtin_memcpy(sm_u, sb_loc, 16);
 #pragma unroll
@@ -841,6 +860,22 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
         __builtin_memcpy(&db, db_u, 32);
         const float decay = p.prefix[CK - 1];
         const v8f32 vdec = {decay, decay, decay, decay, decay, decay, decay, decay};
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+        for (int m = 0; m < MT; ++m) {
+            v8f32 stm;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) stm[i] = st_lds[warp][m][i][lane] * decay;
+            uint16_t kt_u[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) kt_u[i] = __bfloat16_as_ushort(sg.qk.k[vector_index(i, m * 16 + d_col)]);
+            v16bf16 ka_t;
+            __builtin_memcpy(&ka_t, kt_u, 32);
+            stm = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka_t, db, stm);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st_lds[warp][m][i][lane] = stm[i];
+        }
+#else
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             st[m] = st[m] * vdec;
@@ -851,15 +886,24 @@ __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float* __
             __builtin_memcpy(&ka_t, kt_u, 32);
             st[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka_t, db, st[m]);
         }
+#endif
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[slot]);
     }
 
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) state[(size_t) (m * 16 + d_half + 2 * i) * rs + v_off] = st_lds[warp][m][i][lane];
+    }
+#else
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) state[(size_t) (m * 16 + d_half + 2 * i) * rs + v_off] = st[m][i];
     }
+#endif
 #endif
 }
 
