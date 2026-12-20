@@ -249,7 +249,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
                                                         const float* __restrict__ part_m,
                                                         const float* __restrict__ part_l, int n_chunks,
-                                                        float* __restrict__ attn, long long scratch_stride = 0) {
+                                                        float* __restrict__ attn, long long scratch_stride = 0,
+                                                        const float* __restrict__ q_full = nullptr,
+                                                        float* __restrict__ attn_gated = nullptr,
+                                                        void* __restrict__ xq = nullptr) {
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -268,7 +271,18 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
         L = fmaf(part_l[slot * G + hl], w, L);
         acc = fmaf(part_acc[((size_t) slot * G + hl) * HD + d], w, acc);
     }
-    attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+    const float out = L > 0.0f ? acc / L : 0.0f;
+    attn[(size_t) h * HD + d] = out;
+    if (q_full != nullptr && attn_gated != nullptr) {
+        const size_t gh = (size_t) blockIdx.y * (size_t) gridDim.x + (size_t) h;
+        const float raw = q_full[gh * (2 * HD) + HD + d];
+        const float gv = out * (1.0f / (1.0f + expf(-raw)));
+        attn_gated[gh * HD + d] = gv;
+        if (xq != nullptr) {
+            basalt::kernels::q8_1_store_fm(gv, static_cast<basalt::kernels::Q81Fm*>(xq),
+                                           (gh * HD + (size_t) d) / 32, d & 31);
+        }
+    }
 }
 
 #define ATTN_CHUNK(M) attn_chunk_kernel<M>
@@ -276,7 +290,8 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
 }  // namespace
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                           const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr) {
     if (n_q <= 0) return;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || n_q > 65535) {
@@ -314,7 +329,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
-                                                                                  attn, stride);
+                                                                                  attn, stride, q_full, attn_gated, xq);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_decode_attn_batch: %s", cudaGetErrorString(e));

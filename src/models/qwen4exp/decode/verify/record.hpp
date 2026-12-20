@@ -4,6 +4,7 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -61,9 +62,17 @@ struct Verifier::WindowRecorder {
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
     // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
+#if defined(BASALT_BACKEND_HIP)
+    const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
+                        basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape &&
+                        N == 2048 &&
+                        LayerView(wt, v_.lb_).get("hc_attn_down.weight") != nullptr &&
+                        kernels::hc_fp8_mix_has(LayerView(wt, v_.lb_).get("hc_attn_down.weight")->data);
+#else
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
                         (basalt::models::qwen4exp::shape_is_flash() ||
                          basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
+#endif
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;

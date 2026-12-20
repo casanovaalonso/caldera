@@ -50,9 +50,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool qb = n > 1 && !st.kv_q4;
     // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
     // indexer appends of the group's rows in one launch, the same bits
-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
+    const bool fp16_ok = !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
+    const bool fused_pre = (((st.kv_int8 || fp16_ok) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the
@@ -100,23 +100,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // gate the attention chunks; all join before them.
     if (qsaf_wide) {
 #if defined(BASALT_BACKEND_HIP)
-        // Single-stream execution inside HIP graph avoids 4-stream event barrier stalls (~3.5 ms/window)
-        // while keeping the exact same kernel sequence as qsaf_wide.
+        // Single-stream execution inside HIP graph avoids 4-stream event barrier stalls
+        // and merges paired GEMVs and split kv_post / q_post launches.
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+        bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
+                                 (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, cs);
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
-        {
-            QsaDecKvPost ka = kv_post_args();
-            ka.part = 1;
-            kv_post(ka, cs);
-        }
-        {
-            QsaDecKvPost ia = kv_post_args();
-            ia.part = 2;
-            kv_post(ia, cs);
-        }
+        kv_post(kv_post_args(), cs);
         stamp(l, 8);
         stamp(l, 9);
         if (qhalf) {
@@ -125,17 +117,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         } else {
             dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
         }
-        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, N, IQ * ID, n, cs);
-        {
-            QsaDecQPost qp1 = q_post_args();
-            qp1.part = 1;
-            qsa_dec_q_post(qp1, n, s, rope_scaling(), cs);
-        }
-        {
-            QsaDecQPost qi2 = q_post_args();
-            qi2.part = 2;
-            qsa_dec_q_post(qi2, n, s, rope_scaling(), cs);
-        }
+        qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
         if (v_.batch_rec_) {
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
@@ -387,7 +369,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. A `--kv q4_0`/nvfp4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
 #if defined(BASALT_BACKEND_HIP)
-    gated_merge = false;
+    gated_merge = !st.kv_rot && !st.kv_hybrid;
     chunk_attn = false;
 #else
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
@@ -407,8 +389,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
 #endif
                      st.kv_rot);
     else
-    qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
-                          s, v_.attn_scratch_, v_.attn_, n, cs);
+        qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
+                              s, v_.attn_scratch_, v_.attn_, n, cs,
+                              gated_merge ? v_.qfull_ : nullptr,
+                              gated_merge ? v_.attn32_ : nullptr,
+                              attn_q8 ? v_.xq_ : nullptr);
     }
     stamp(l, 13);
     if ((st.kv_rot || st.kv_hybrid) && !chunk_attn && !gated_merge) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
