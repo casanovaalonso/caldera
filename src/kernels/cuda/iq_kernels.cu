@@ -66,7 +66,7 @@ __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 }
 __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_t* table) {
     const uint32_t* table32 = (const uint32_t*) table;
-#if defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
     const uint32_t u = (uint32_t) q4;
     const uint32_t t0 = table32[0], t1 = table32[1], t2 = table32[2], t3 = table32[3];
     const uint32_t lo_sel = u & 0x07070707u;
@@ -1472,7 +1472,12 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1 split; the per-expe
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_nvfp4* b = (const block_nvfp4*) vbq + kbx;
         W r;
-#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX11)
+#if defined(BASALT_HIP_GFX12)
+        const uint2 q64 = *reinterpret_cast<const uint2*>(b->qs + 8 * iqs);
+        r.v[0] = get_int_from_table_16((int) q64.x, kvalues_fp4);
+        r.v[1] = get_int_from_table_16((int) q64.y, kvalues_fp4);
+        r.d4 = nvfp4_scale_dev(b->d[iqs]);
+#elif defined(BASALT_HIP_GFX11)
 
         const uint32_t* q32 = reinterpret_cast<const uint32_t*>(b->qs);
 #pragma unroll
