@@ -1025,18 +1025,24 @@ __global__ __launch_bounds__(256) void i8_gemm_hip_fallback_kernel(
     store_epilogue(dst, ld_dst, epi, t, r, v);
 }
 
-bool is_gfx12_device() {
+int rdna_i8_device_tier() {
     static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    if (cached >= 0) return cached;
     int dev = 0;
     cudaGetDevice(&dev);
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (prop.major == 11 || prop.major == 12 || (prop.major == 10 && prop.minor >= 3))) {
-        cached = 1;
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+        if (prop.major == 12) {
+            cached = 2;
+        } else if (prop.major == 11 || (prop.major == 10 && prop.minor >= 3)) {
+            cached = 1;
+        } else {
+            cached = 0;
+        }
     } else {
         cached = 0;
     }
-    return cached != 0;
+    return cached;
 }
 
 }  // namespace
@@ -1064,12 +1070,14 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (tokens <= 0) return;
     const auto* a = static_cast<const int8_t*>(act);
     const auto* as = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + pad16((size_t) tokens * (size_t) w_cols));
-    const bool gfx12 = is_gfx12_device();
+    const int tier = rdna_i8_device_tier();
+    const bool has_rdna = tier >= 1;
+    const bool is_gfx12 = tier >= 2;
     for (int i = 0; i < nseg; ++i) {
         if (seg[i].rows <= 0) continue;
         const float* ws = seg[i].scales ? seg[i].scales
             : reinterpret_cast<const float*>(static_cast<const uint8_t*>(seg[i].w) + pad16((size_t) seg[i].rows * (size_t) w_cols));
-        if (gfx12) {
+        if (has_rdna) {
             if (tokens <= 16) {
                 dim3 grid((unsigned)((seg[i].rows + 63) / 64), (unsigned)((tokens + 15) / 16));
                 if (seg[i].planes)
@@ -1083,7 +1091,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     dim3 grid((unsigned)((seg[i].rows + 127) / 128), (unsigned)((tokens + 127) / 128));
                     i8_gemm_wmma_128x128_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
                         seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
-                } else if ((w_cols & 15) == 0) {
+                } else if (is_gfx12 && (w_cols & 15) == 0) {
                     const unsigned total_tiles = (unsigned)(((seg[i].rows + 127) / 128) * ((tokens + 127) / 128));
                     i8_gemm_wmma_128x128_gfx12_kernel<<<total_tiles, 256, 0, (cudaStream_t) stream>>>(
                         static_cast<const int8_t*>(seg[i].w), ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi);
