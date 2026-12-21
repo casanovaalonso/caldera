@@ -28,7 +28,7 @@
 #            conversation disk tier is on, that tier
 #   /models  the .basalt model files
 
-ARG ROCM_TAG=6.4.1
+ARG ROCM_TAG=10.2.0-full
 
 # ------------------------------------------------------------------ build stage
 FROM rocm/dev-ubuntu-24.04:${ROCM_TAG} AS builder
@@ -50,6 +50,7 @@ COPY . /opt/basalt/
 
 RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="/opt/rocm" \
         -DBASALT_BACKEND=HIP \
         -DBASALT_MODELS="${BASALT_MODELS}" \
         -DBASALT_HIP_ARCHES="${BASALT_HIP_ARCHES}" \
@@ -65,7 +66,9 @@ FROM rocm/dev-ubuntu-24.04:${ROCM_TAG}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates libavcodec60 libavformat60 libavutil58 libswscale7 python3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && find /opt/rocm/ -maxdepth 2 -type d -name lib > /etc/ld.so.conf.d/rocm.conf \
+    && ldconfig
 
 WORKDIR /opt/basalt
 
