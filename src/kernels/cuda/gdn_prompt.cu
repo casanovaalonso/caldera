@@ -1291,6 +1291,9 @@ int pick_stripe(int v_heads, int sms) {
     int best = 64;
     double lowest = 1e300;
     for (const StripeCost& c : kStripes) {
+#if defined(__HIPCC__)
+        if (c.width < 16) continue;
+#endif
         const int64_t blocks = (int64_t) v_heads * (S / c.width), capacity = (int64_t) sms * c.resident;
         const int64_t waves = blocks / capacity, rest = blocks % capacity;
         double ns = (double) waves * c.full_ns;
@@ -1312,9 +1315,10 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
         static std::atomic<int> is_g12[64];
         int g12 = is_g12[dev].load(std::memory_order_relaxed);
         if (g12 == 0) {
-            int maj = 0;
+            int maj = 0, min = 0;
             (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-            g12 = (maj == 12) ? 2 : (maj == 11 ? 1 : -1);
+            (void) cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+            g12 = (maj == 12) ? 2 : ((maj == 11 || (maj == 10 && min >= 3)) ? 1 : -1);
             is_g12[dev].store(g12, std::memory_order_relaxed);
         }
         if (g12 == 2) {
