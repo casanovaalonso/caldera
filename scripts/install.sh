@@ -256,11 +256,11 @@ if [[ ! -d "${REPO_ROOT}/.venv" ]] && command -v uv >/dev/null 2>&1 && [[ -f "${
 fi
 
 # 6. Verify machine setup.
-if [[ "${SKIP_DOCTOR}" -eq 0 ]]; then
-  info "running bin/caldera doctor"
-  "${REPO_ROOT}/bin/caldera" doctor
+if [[ "${SKIP_DOCTOR}" -eq 0 && -x "${REPO_ROOT}/bin/basalt-device" ]]; then
+  info "running bin/basalt-device"
+  "${REPO_ROOT}/bin/basalt-device"
 else
-  info "skipping doctor (--skip-doctor)"
+  info "skipping device check (--skip-doctor)"
 fi
 
 info "install complete. Start the server with: bin/caldera serve --config examples/config-16gb.json"
