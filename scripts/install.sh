@@ -105,16 +105,45 @@ if [[ -d "${ROCM_PATH}/bin" ]]; then
 fi
 
 # 1. Check required tools.
-command -v hipcc >/dev/null 2>&1 || die "hipcc not found. Install ROCm 7.x+ and ensure \$ROCM_PATH/bin is on PATH."
-command -v cmake >/dev/null 2>&1 || die "cmake not found. Install CMake ${MIN_CMAKE_VERSION}+."
-command -v ninja >/dev/null 2>&1 || die "ninja not found. Install ninja-build."
+command -v cmake >/dev/null 2>&1 || die "cmake not found. Install CMake ${MIN_CMAKE_VERSION}+ (e.g. via pipx install cmake on Ubuntu 24.04)."
+command -v ninja >/dev/null 2>&1 || die "ninja not found. Install ninja-build (or pipx install ninja)."
 
 CMAKE_VER="$(cmake --version | head -n1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
 [[ -n "${CMAKE_VER}" ]] || die "could not determine cmake version"
-version_ge "${CMAKE_VER}" "${MIN_CMAKE_VERSION}" || die "cmake ${CMAKE_VER} is too old; need >= ${MIN_CMAKE_VERSION}"
+version_ge "${CMAKE_VER}" "${MIN_CMAKE_VERSION}" || die "cmake ${CMAKE_VER} is too old; need >= ${MIN_CMAKE_VERSION} (on Ubuntu 24.04, pipx install cmake works without root)"
 
-HIPCC_VER="$(hipcc --version 2>&1 | head -n1 || true)"
-info "hipcc: ${HIPCC_VER}"
+# Resolve ROCm Clang directly (CMake 3.30+ rejects the hipcc wrapper for CMAKE_HIP_COMPILER).
+HIP_CLANG=""
+for _cand in \
+  "${ROCM_PATH}/lib/llvm/bin/clang++" \
+  "$(command -v hipcc >/dev/null 2>&1 && echo "$(hipcc --hip-path 2>/dev/null || true)/lib/llvm/bin/clang++")" \
+  "/opt/rocm/lib/llvm/bin/clang++"; do
+  if [[ -n "${_cand}" && -x "${_cand}" ]]; then
+    HIP_CLANG="${_cand}"
+    break
+  fi
+done
+[[ -n "${HIP_CLANG}" ]] || die "ROCm clang++ not found under \$ROCM_PATH/lib/llvm/bin/clang++. Install ROCm (6.3+, 7.x, or Core SDK 10.x) and set ROCM_PATH."
+
+# Verify hipcub/rocprim headers are present (minimal ROCm Core SDK installs may omit them).
+HIPCUB_FOUND=0
+_search_prefixes="${ROCM_PATH}"
+if [[ -n "${CMAKE_PREFIX_PATH:-}" ]]; then
+  _search_prefixes="${_search_prefixes}:${CMAKE_PREFIX_PATH//;/:}"
+fi
+IFS=':' read -r -a _prefix_arr <<< "${_search_prefixes}"
+for _pfx in "${_prefix_arr[@]}"; do
+  [[ -n "${_pfx}" ]] || continue
+  if [[ -f "${_pfx}/include/hipcub/block/block_merge_sort.hpp" ]]; then
+    HIPCUB_FOUND=1
+    break
+  fi
+done
+if [[ "${HIPCUB_FOUND}" -eq 0 ]]; then
+  die "hipcub/rocprim headers not found under ${ROCM_PATH}/include (or CMAKE_PREFIX_PATH). Install hipcub and rocprim (or install them into a local prefix and export CMAKE_PREFIX_PATH)."
+fi
+
+info "hip clang: ${HIP_CLANG} ($("${HIP_CLANG}" --version 2>&1 | head -n1 || true))"
 info "cmake: ${CMAKE_VER}"
 info "ninja: $(ninja --version)"
 
@@ -178,12 +207,18 @@ else
 fi
 
 # 3. Configure and build.
+PREFIX_ARG="${ROCM_PATH}"
+if [[ -n "${CMAKE_PREFIX_PATH:-}" ]]; then
+  PREFIX_ARG="${ROCM_PATH};${CMAKE_PREFIX_PATH//:/;}"
+fi
 CMAKE_COMMON_ARGS=(
   "-DBASALT_BACKEND=HIP"
   "-DBASALT_MODELS=${MODELS}"
   "-DBASALT_HIP_ARCHES=${TARGET_ARCHS}"
   "-DCMAKE_HIP_ARCHITECTURES=${TARGET_ARCHS}"
   "-DGPU_TARGETS=${TARGET_ARCHS}"
+  "-DCMAKE_HIP_COMPILER=${HIP_CLANG}"
+  "-DCMAKE_PREFIX_PATH=${PREFIX_ARG}"
 )
 
 if [[ -n "${PRESET}" ]]; then
@@ -195,7 +230,6 @@ else
   info "configuring in '${BUILD_DIR}' (Ninja, Release)"
   cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_HIP_COMPILER="$(command -v hipcc)" \
     "${CMAKE_COMMON_ARGS[@]}"
   info "building in '${BUILD_DIR}'"
   cmake --build "${BUILD_DIR}"

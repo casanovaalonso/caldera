@@ -50,7 +50,9 @@ On 16 GB Radeon cards (`RX 9070 XT`, `RX 7800 XT`), Caldera runs **+44% to +67% 
 
 ## Quick Start
 
-### Linux (ROCm 6.3+ / 7.x)
+### Linux (ROCm 6.3+ / 7.x / Core SDK 10.x)
+
+Requires CMake 3.30+, Ninja, and `hipcub`/`rocprim` headers (on Ubuntu 24.04 you can install newer CMake and Ninja without root via `pipx install cmake` and `pipx install ninja`; minimal ROCm Core SDK installs may need `hipcub` and `rocprim` installed into a prefix on `CMAKE_PREFIX_PATH`).
 
 The fastest way to build for your local GPU (auto-detects your `gfx*` target via `rocminfo`):
 
