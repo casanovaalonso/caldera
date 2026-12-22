@@ -283,7 +283,9 @@ bool hold_ram(void* base, uint64_t bytes, std::string& note) {
     if constexpr (platform::kBoundHostRegistration) {
         const platform::LockResult lr = platform::lock_resident(base, bytes);
         note = lr.note;
-        return lr.ok && lr.locked_bytes >= bytes;
+        const bool held = lr.ok && lr.locked_bytes >= bytes;
+        if (!held) platform::unlock_resident(base, lr.locked_bytes);   // the caller releases only what is held
+        return held;
     } else {
         // mapped: a card that gathers the table's rows itself reads this one registration (held_ram_device)
         const cudaError_t e = cudaHostRegister(base, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
