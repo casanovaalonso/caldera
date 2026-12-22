@@ -1839,6 +1839,15 @@ __device__ __forceinline__ int dq_sm_idx(int r, int c) {
 #endif
 }
 
+static __device__ __forceinline__ void lds_barrier_exl3_gfx11() {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+#else
+    __syncthreads();
+#endif
+}
+
 template<int K2, int N, bool FP8 = false>
 __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
     const uint32_t* __restrict__ w = M.w;
@@ -1878,7 +1887,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             }
         }
     }
-    __syncthreads();
+    lds_barrier_exl3_gfx11();
     {   // the inputs' stages 2 to 16: a row's 8 groups of 16 values 2 apart, the tile's 1024 groups two a thread
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
@@ -1894,7 +1903,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             for (int m = 0; m < 16; ++m) sm[dq_sm_idx(rr, cc + 2 * m)] = v[m];
         }
     }
-    __syncthreads();
+    lds_barrier_exl3_gfx11();
     {   // 8 outputs x 4 inputs 32 apart: the inputs' stages 32 and 64, then the outputs' stages 1 to 4
         const int r0 = (t >> 5) * 8;
         const int c0 = t & 31;
@@ -1908,7 +1917,7 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
 #pragma unroll
         for (int m = 0; m < 32; ++m) sm[dq_sm_idx(r0 + (m & 7), c0 + (m >> 3) * 32)] = v[m];
     }
-    __syncthreads();
+    lds_barrier_exl3_gfx11();
     if constexpr (FP8) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
         // Write final dequantized floats back into sm[] in place (zero extra VGPRs), then 1 warp/row coalesced FP8 store.

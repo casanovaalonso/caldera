@@ -709,7 +709,15 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 ? static_cast<uint16_t>(s | (em == 0x7Fu ? 0x7E00u : ((em << 7) + 0x2000u)))
                 : static_cast<uint16_t>(s | kSub[em]);
         }
-        __syncthreads();
+        auto lds_sync_init = []() {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            __builtin_amdgcn_s_barrier();
+#else
+            __syncthreads();
+#endif
+        };
+        lds_sync_init();
         auto lut_unpack = [&](uint4 v, uint16_t* dst) {
             const uint32_t wv[4] = {v.x, v.y, v.z, v.w};
             uint32_t out[8];
@@ -747,12 +755,23 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         };
         uint4 va, vb;
         if (LR > 0) load_tile(0, va, vb);
+        auto lds_sync = []() {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            __builtin_amdgcn_s_barrier();
+#else
+            __syncthreads();
+#endif
+        };
 #pragma unroll 1
         for (int kt = 0; kt < LR; kt += 32) {
             lut_unpack(va, reinterpret_cast<uint16_t*>(sa + load_row * SA_STRIDE + load_ch * 16));
             lut_unpack(vb, reinterpret_cast<uint16_t*>(sb + load_row * SA_STRIDE + load_ch * 16));
-            __syncthreads();
+            lds_sync();
             if (kt + 32 < LR) load_tile(kt + 32, va, vb);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+            __builtin_amdgcn_s_setprio(1);
+#endif
 #pragma unroll
             for (int ks = 0; ks < 32; ks += 16) {
                 v16f16 a_frag[2];
@@ -769,7 +788,10 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                     }
                 }
             }
-            __syncthreads();
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+            __builtin_amdgcn_s_setprio(0);
+#endif
+            lds_sync();
         }
         const int d = d0 + wn * 16 + l_row;
         float wv[HC], sw[HC];
