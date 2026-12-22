@@ -23,6 +23,7 @@
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include "basalt/gpu/runtime.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
 
 #include <cmath>
@@ -44,6 +45,12 @@ constexpr int kHipMaxParts = 16;
 constexpr int kHipTileT = 8;
 constexpr int kHipDownKSplit = 4;
 constexpr int kHipDownKSplitGfx11 = 4;
+
+struct HipQ81Block {
+    half2 ds;
+    std::int8_t qs[32];
+};
+static_assert(sizeof(HipQ81Block) == 36 && alignof(HipQ81Block) == 4);
 
 struct HipFp8Copy {
     const std::uint8_t* codes;
@@ -411,6 +418,123 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
             const float s = s_wsum[tid][0] + s_wsum[tid][1] + s_wsum[tid][2] + s_wsum[tid][3]
                           + s_wsum[tid][4] + s_wsum[tid][5] + s_wsum[tid][6] + s_wsum[tid][7];
             inject_out[(std::size_t) (t0 + tid) * kHipStreams + row] = s;
+        }
+    }
+}
+
+__device__ unsigned g_hip_q8_cnt[kHipWidth / 32];
+
+__global__ void __launch_bounds__(128)
+hip_hc_up_mix_t1_q8_kernel(const std::uint16_t* __restrict__ xn,
+                           const float* __restrict__ lo,
+                           const std::uint8_t* __restrict__ up_codes,
+                           const std::uint16_t* __restrict__ up_scales,
+                           float* __restrict__ mixed_out,
+                           HipQ81Block* __restrict__ xq_out) {
+    // 256 blocks (COLS=8) x 128 threads (8 half-warps of 16 lanes) keeps all CUs busy;
+    // the 4th block to finish each 32-column q8_1 block quantizes it in warp 0.
+    constexpr int COLS = 8;
+    const int tid = (int) threadIdx.x;
+    const int hw = tid >> 4;   // 0..7 = column within block
+    const int hl = tid & 15;   // 0..15 = 16-byte chunk along kHipRank (256)
+    const int d0 = (int) blockIdx.x * COLS;
+    const int k = hl * 16;
+
+    auto hw16_sum = [](float v) -> float {
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        return v;
+    };
+
+#if !BASALT_HIP_HW_FP8 && defined(BASALT_HIP_GFX11)
+    __shared__ float s_e4m3_lut[256];
+    s_e4m3_lut[tid] = hip_e4m3_to_f32_alu((std::uint8_t) tid);
+    s_e4m3_lut[tid + 128] = hip_e4m3_to_f32_alu((std::uint8_t) (tid + 128));
+#endif
+    const float4* lp = reinterpret_cast<const float4*>(lo + k);
+    const float4 ls[4] = {lp[0], lp[1], lp[2], lp[3]};
+
+    uint4 pks[kHipStreams];
+#pragma unroll
+    for (int s = 0; s < kHipStreams; ++s) {
+        const int n = s * kHipWidth + d0 + hw;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+        const v4u32 pv = __builtin_nontemporal_load(
+            reinterpret_cast<const v4u32*>(up_codes + (std::size_t) n * kHipRank) + hl);
+        pks[s] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#else
+        pks[s] = reinterpret_cast<const uint4*>(up_codes + (std::size_t) n * kHipRank)[hl];
+#endif
+    }
+
+#if !BASALT_HIP_HW_FP8 && defined(BASALT_HIP_GFX11)
+    __syncthreads();
+#endif
+    float g[kHipStreams];
+#pragma unroll
+    for (int s = 0; s < kHipStreams; ++s) {
+        const int n = s * kHipWidth + d0 + hw;
+        const std::uint32_t ws[4] = {pks[s].x, pks[s].y, pks[s].z, pks[s].w};
+        float a = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const std::uint32_t p = ws[q];
+            float wf0, wf1, wf2, wf3;
+#if BASALT_HIP_HW_FP8
+            hip_e4m3x4_to_f32(p, wf0, wf1, wf2, wf3);
+#elif defined(BASALT_HIP_GFX11)
+            wf0 = s_e4m3_lut[p & 0xffu];
+            wf1 = s_e4m3_lut[(p >> 8) & 0xffu];
+            wf2 = s_e4m3_lut[(p >> 16) & 0xffu];
+            wf3 = s_e4m3_lut[p >> 24];
+#else
+            wf0 = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
+            wf1 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
+            wf2 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 16) & 0xffu));
+            wf3 = hip_e4m3_to_f32_alu((std::uint8_t) (p >> 24));
+#endif
+            a = (q == 0) ? (wf0 * ls[0].x) : fmaf(wf0, ls[q].x, a);
+            a = fmaf(wf1, ls[q].y, a);
+            a = fmaf(wf2, ls[q].z, a);
+            a = fmaf(wf3, ls[q].w, a);
+        }
+        const float sum = hw16_sum(a);
+        if (hl == 0) {
+            const float scale = hip_bf16_to_f32(up_scales[n]);
+            const float x = hip_bf16_to_f32(xn[n]);
+            g[s] = __fmul_rn(x, hip_sigmoid(sum * scale));
+        }
+    }
+
+    if (hl == 0) {
+        mixed_out[d0 + hw] = 0.25f * (((g[0] + g[1]) + g[2]) + g[3]);
+    }
+    if (xq_out != nullptr) {
+        __shared__ int s_last;
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            const int ib = d0 >> 5;
+            s_last = (atomicInc(&g_hip_q8_cnt[ib], 3u) == 3u) ? 1 : 0;
+        }
+        __syncthreads();
+        if (s_last && tid < 32) {
+            const int ib = d0 >> 5;
+            const float xi = *reinterpret_cast<const volatile float*>(mixed_out + ib * 32 + tid);
+            float amax = fabsf(xi);
+            float sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
+            const float d = q8_1_finite(amax / 127.0f);
+            const std::int8_t q = q8_1_quant(xi, d, amax);
+            xq_out[ib].qs[tid] = q;
+            if (tid == 0) xq_out[ib].ds = q8_1_ds(d, sum);
         }
     }
 }
@@ -1070,8 +1194,13 @@ void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipF
     const unsigned down_blocks = (unsigned) (kHipRank + (a.w_inject != nullptr ? kHipStreams : 0));
     hip_hc_down_inject_fast_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
         sc.xn, down.codes, down.scales, a.w_inject, sc.lo, a.w_inject != nullptr ? a.inject_out : nullptr, a.T);
-    hip_hc_up_mix_fast_kernel<NT><<<dim3((unsigned) (kHipWidth / 8), (unsigned) n_tiles, 1u), dim3(128u), 0, stream>>>(
-        sc.xn, sc.lo, up.codes, up.scales, a.mixed, a.T);
+    if constexpr (NT == 1) {
+        hip_hc_up_mix_t1_q8_kernel<<<dim3((unsigned) (kHipWidth / 8), 1u, 1u), dim3(128u), 0, stream>>>(
+            sc.xn, sc.lo, up.codes, up.scales, a.mixed, reinterpret_cast<HipQ81Block*>(a.xq));
+    } else {
+        hip_hc_up_mix_fast_kernel<NT><<<dim3((unsigned) (kHipWidth / 8), (unsigned) n_tiles, 1u), dim3(128u), 0, stream>>>(
+            sc.xn, sc.lo, up.codes, up.scales, a.mixed, a.T);
+    }
 }
 
 }  // namespace
@@ -1133,7 +1262,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
         case 8: launch_hip_down_up<8>(sc, down, up, a, n_tiles, stream); break;
         default: launch_hip_down_up<0>(sc, down, up, a, n_tiles, stream); break;
     }
-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.xq != nullptr && (sc.is_gfx12 || a.T != 1)) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     return cudaGetLastError() == cudaSuccess;
 }
 

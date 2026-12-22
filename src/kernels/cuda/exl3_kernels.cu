@@ -1518,7 +1518,7 @@ __device__ __forceinline__ void band_rows_pair_t1_gfx11(const uint32_t* __restri
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : 4) exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a) {
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 16 : 4) exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a) {
     alignas(16) __shared__ float part[NWARP][16];
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
