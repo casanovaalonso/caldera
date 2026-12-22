@@ -1517,8 +1517,8 @@ __device__ __forceinline__ void band_rows_pair_t1_gfx11(const uint32_t* __restri
     }
 }
 
-constexpr int kExl3MidCntCap = 16 * 32;   // up to 16 entries * 32 Hadamard blocks (nf <= 4096)
-constexpr int kExl3OutCntCap = 16 * 64;   // up to 16 entries * 64 Hadamard blocks (ne <= 8192)
+constexpr int kExl3MidCntCap = 256 * 32;   // up to 256 entries * 32 Hadamard blocks (nf <= 4096)
+constexpr int kExl3OutCntCap = 256 * 64;   // up to 256 entries * 64 Hadamard blocks (ne <= 8192)
 __device__ unsigned g_exl3_mid_cnt[kExl3MidCntCap];
 __device__ unsigned g_exl3_out_cnt[kExl3OutCntCap];
 
@@ -1629,7 +1629,7 @@ exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a, Exl3FusedEpilogue ep = {}) {
 }
 #endif
 
-template<int NWARP>
+template<int NWARP, int EPILOGUE = 0>
 #if defined(BASALT_HIP_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : 4) exl3_pair_rows_v8_dev_kernel(
 #elif defined(BASALT_HIP_GFX103)
@@ -1639,8 +1639,19 @@ __global__ void __launch_bounds__(32 * NWARP, 4) exl3_pair_rows_v8_dev_kernel(
 #else
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 : 4)) exl3_pair_rows_v8_dev_kernel(
 #endif
-    PairV8DevArgs a) {
-    alignas(16) __shared__ float part[NWARP][kPairPartRows][16];
+    PairV8DevArgs a
+#if defined(__HIPCC__)
+    , Exl3FusedEpilogue ep = {}
+#endif
+    ) {
+    alignas(16) __shared__ union {
+        float part[NWARP][kPairPartRows][16];
+        float sm[kHad];
+    } sh;
+#if defined(__HIPCC__)
+    __shared__ float smax[4];
+    __shared__ int s_last;
+#endif
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
@@ -1689,14 +1700,84 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         if (n <= 42) {
             for (int e = e0; e < e1; e += 8)
                 band_entries_pair_dyn<1, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(8, e1 - e),
-                                                a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part,
-                                                e + 8 < e1 || more_groups);
+                                                a.n_in, om + (size_t) e * a.n_out, a.n_out, band, sh.part,
+                                                e + 8 < e1 || (EPILOGUE == 0 && more_groups));
         } else {
             for (int e = e0; e < e1; e += 8)
                 band_entries_pair_dyn<2, NWARP>(tiles, n, mult, mask0, mask1, xm, (size_t) e, min(8, e1 - e),
-                                                a.n_in, om + (size_t) e * a.n_out, a.n_out, band, part,
-                                                e + 8 < e1 || more_groups);
+                                                a.n_in, om + (size_t) e * a.n_out, a.n_out, band, sh.part,
+                                                e + 8 < e1 || (EPILOGUE == 0 && more_groups));
         }
+#if defined(__HIPCC__)
+        if constexpr (EPILOGUE == 1 && NWARP == 4) {
+            // band_entries_pair_dyn writes om from threads < 16*nc across warps; sync before releasing the atomic.
+            __syncthreads();
+            const int had_blk = band >> 3;
+            const int n_had = a.n_out / kHad;
+            const int slot = e0 * n_had + had_blk;
+            if (threadIdx.x == 0) {
+                __threadfence();
+                const unsigned prev =
+                    __hip_atomic_fetch_add(&g_exl3_mid_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                s_last = (prev == 15u) ? 1 : 0;
+                if (prev == 15u) {
+                    __hip_atomic_store(&g_exl3_mid_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            if (s_last) {
+                const int tx = (int) threadIdx.x;
+                const int i = had_blk * kHad + tx;
+                const volatile float* vout = a.out;
+                const __half* vec = (const __half*) (a.grp_ptr[g] + (size_t) d.vec_off);
+                const float sc_g = __half2float(vec[a.n_in + i]);
+                const float sc_u = __half2float(vec[2 * a.n_in + a.n_out + i]);
+                const float sc_d = __half2float(vec[2 * (a.n_in + a.n_out) + i]);
+                for (int e = e0; e < e1; ++e) {
+                    float gv = fwht128(vout[(size_t) e * a.n_out + i], sh.sm, (unsigned) tx) * sc_g;
+                    float uv = fwht128(vout[((size_t) a.cap + e) * a.n_out + i], sh.sm, (unsigned) tx) * sc_u;
+                    if (ep.swiglu_limit > 0.f) {
+                        gv = fminf(gv, ep.swiglu_limit);
+                        uv = fmaxf(fminf(uv, ep.swiglu_limit), -ep.swiglu_limit);
+                    }
+                    const float h = (gv / (1.f + expf(-gv))) * uv;
+                    split128(fwht128(h * sc_d, sh.sm, (unsigned) tx),
+                             smax, ep.ha, (size_t) e, a.n_out, (unsigned) had_blk, (unsigned) tx);
+                    if (e + 1 < e1) __syncthreads();
+                }
+            }
+            if (more_groups) __syncthreads();
+        } else if constexpr (EPILOGUE == 2 && NWARP == 4) {
+            __syncthreads();
+            const int had_blk = band >> 3;
+            const int n_had = a.n_out / kHad;
+            const int slot = e0 * n_had + had_blk;
+            if (threadIdx.x == 0) {
+                __threadfence();
+                const unsigned prev =
+                    __hip_atomic_fetch_add(&g_exl3_out_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                s_last = (prev == 7u) ? 1 : 0;
+                if (prev == 7u) {
+                    __hip_atomic_store(&g_exl3_out_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            __syncthreads();
+            if (s_last) {
+                const int tx = (int) threadIdx.x;
+                const int i = had_blk * kHad + tx;
+                const volatile float* vout = a.out;
+                const __half* svh = (const __half*) (a.grp_ptr[g] + (size_t) d.vec_off) +
+                                    2 * (a.n_out + a.n_in) + a.n_in;
+                const float sc_o = __half2float(svh[i]);
+                for (int e = e0; e < e1; ++e) {
+                    ep.final_out[(size_t) a.ent_dst[e] * a.n_out + i] =
+                        fwht128(vout[(size_t) e * a.n_out + i], sh.sm, (unsigned) tx) * sc_o;
+                    if (e + 1 < e1) __syncthreads();
+                }
+            }
+            if (more_groups) __syncthreads();
+        }
+#endif
     }
 }
 
@@ -2313,9 +2394,23 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
         } else
 #endif
         {
+#if defined(__HIPCC__)
+            if (exl3_is_gfx11_device() && nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
+                Exl3FusedEpilogue ep{ha, nullptr, swiglu_limit};
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 1>, grid, dim3(32 * 4), 0, s, a, ep);
+                fused_mid = true;
+            } else if (nb % 4 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 0>, grid, dim3(32 * 4), 0, s, a, Exl3FusedEpilogue{});
+            } else if (nb % 5 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<5, 0>, grid, dim3(32 * 5), 0, s, a, Exl3FusedEpilogue{});
+            } else {
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<8, 0>, grid, dim3(32 * 8), 0, s, a, Exl3FusedEpilogue{});
+            }
+#else
             if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, a);
             else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, a);
             else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+#endif
         }
     }
     if (!fused_mid) {
@@ -2346,9 +2441,23 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
         } else
 #endif
         {
+#if defined(__HIPCC__)
+            if (exl3_is_gfx11_device() && nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
+                Exl3FusedEpilogue ep{{}, out, 0.f};
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 2>, grid, dim3(32 * 4), 0, s, d, ep);
+                fused_out = true;
+            } else if (nb % 4 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<4, 0>, grid, dim3(32 * 4), 0, s, d, Exl3FusedEpilogue{});
+            } else if (nb % 5 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<5, 0>, grid, dim3(32 * 5), 0, s, d, Exl3FusedEpilogue{});
+            } else {
+                launch_pdl(exl3_pair_rows_v8_dev_kernel<8, 0>, grid, dim3(32 * 8), 0, s, d, Exl3FusedEpilogue{});
+            }
+#else
             if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
             else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
             else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+#endif
         }
     }
     if (!fused_out) {

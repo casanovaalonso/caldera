@@ -406,10 +406,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             const bool fused_route_pair_t1 =
                 n == 1 && sh_pair && route_planned && !sh_fork && (N & 1) == 0 &&
                 ((NE == 256 && K == 8) || (NE == 512 && K == 10));
+            const bool fused_route_pair_multi =
+                n >= 2 && n <= 8 && n * (int) K <= 64 && sh_pair && route_planned && !sh_fork && (N & 1) == 0 &&
+                ((NE == 256 && K == 8) || (NE == 512 && K == 10));
 #else
             const bool fused_route_pair_t1 = false;
+            const bool fused_route_pair_multi = false;
 #endif
-            if (!fused_route_pair_t1) {
+            if (!fused_route_pair_t1 && !fused_route_pair_multi) {
                 if (sh_pair) {
                     bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
                                              (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
@@ -438,6 +442,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     native_router_bf16_pair_plan_t1(v_.mixed_, (const uint16_t*) w_router->data, v_.logits_, (int) NE,
                                                     (const uint16_t*) w_gi->data, v_.sh_g_, (int) N, v_.ids_, v_.w_,
                                                     (int) K, g.norm_topk, pa, cs);
+                } else if (fused_route_pair_multi) {
+                    native_router_bf16_pair_plan_multi(v_.mixed_, (const uint16_t*) w_router->data, v_.logits_, (int) NE,
+                                                       (const uint16_t*) w_gi->data, v_.sh_g_, (int) N, n, v_.ids_, v_.w_,
+                                                       (int) K, g.norm_topk, pa, cs);
                 } else {
                     native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
                 }

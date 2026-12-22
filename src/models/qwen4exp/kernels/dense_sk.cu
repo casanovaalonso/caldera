@@ -775,14 +775,22 @@ __global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_
     for (int k = 0; k < NBL; ++k)
         dsc_l[k] = __half2float(*reinterpret_cast<const __half*>(x + (size_t) (lane * NBL + k) * kQ81B));
     const int stride = gridDim.x * R;
-    for (int g = blockIdx.x * R + warp; g < n0 + n1; g += stride) {
+    const int total = n0 + n1;
+    int g0 = blockIdx.x * R + warp;
+    if (g0 >= total) return;
+    uint4 wv[CH];
+    {
+        const bool second0 = g0 >= n0;
+        const int row0 = second0 ? g0 - n0 : g0;
+        const uint8_t* wm0 = second0 ? w1 : w0;
+        const uint4* wr4_0 = reinterpret_cast<const uint4*>(wm0 + (size_t) row0 * K);
+#pragma unroll
+        for (int c = 0; c < CH; ++c) wv[c] = dense_stream16(wr4_0 + c * 32 + lane);
+    }
+    for (int g = g0; g < total; g += stride) {
         const bool second = g >= n0;
         const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
         const uint8_t* wm = second ? w1 : w0;
-        const uint4* wr4 = reinterpret_cast<const uint4*>(wm + (size_t) row * K);
-        uint4 wv[CH];
-#pragma unroll
-        for (int c = 0; c < CH; ++c) wv[c] = dense_stream16(wr4 + c * 32 + lane);
         const float rscale = __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row);
         float* y = (second ? y1 : y0) + (size_t) blockIdx.y * n_out;
         int sv[CH];
@@ -794,6 +802,15 @@ __global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_
             s = __dp4a((int) b.z, (int) a[c].z, s);
             s = __dp4a((int) b.w, (int) a[c].w, s);
             sv[c] = s;
+        }
+        const int gn = g + stride;
+        if (gn < total) {
+            const bool second_n = gn >= n0;
+            const int row_n = second_n ? gn - n0 : gn;
+            const uint8_t* wm_n = second_n ? w1 : w0;
+            const uint4* wr4_n = reinterpret_cast<const uint4*>(wm_n + (size_t) row_n * K);
+#pragma unroll
+            for (int c = 0; c < CH; ++c) wv[c] = dense_stream16(wr4_n + c * 32 + lane);
         }
 #pragma unroll
         for (int c = 0; c < CH; ++c) sv[c] += __shfl_xor_sync(0xffffffffu, sv[c], 1);
@@ -874,7 +891,7 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
         if (dev >= 0 && dev < 64 && arch_major[dev] == 11) {
             constexpr int R = (CH == 4) ? 4 : 2;
             const int max_blocks = (n0 + n1) / R;
-            const int mult = (CH == 4) ? 8 : 8;
+            const int mult = 8;
             const int pers_blocks = sm_count[dev] > 0 ? sm_count[dev] * mult : max_blocks;
             const int grid = max_blocks < pers_blocks ? max_blocks : pers_blocks;
             launch_pdl(dense_sk_t1_direct_kernel<CH, R>, dim3((unsigned) grid, (unsigned) tiles),

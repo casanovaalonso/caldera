@@ -299,44 +299,94 @@ __global__ void __launch_bounds__(128) hip_i8row_shexp_t1_kernel(
         const int nb = n_embd / 32;
         const int steps = (n_embd + 511) / 512;
         const int tiles = (n_ff + 3) / 4;
-        for (int tile = (int) blockIdx.x; tile < tiles; tile += (int) gridDim.x) {
-            const int row = tile * 4 + warp;
-            const bool valid = row < n_ff;
-            const int r = valid ? row : n_ff - 1;
-            const uint8_t* wr_g = reinterpret_cast<const uint8_t*>(w_gate + (size_t) r * n_embd) + 16 * lane;
-            const uint8_t* wr_u = reinterpret_cast<const uint8_t*>(w_up + (size_t) r * n_embd) + 16 * lane;
-            float ag = 0.0f;
-            float au = 0.0f;
-            for (int s = 0; s < steps; ++s) {
-                const int kb = s * 16 + b;
-                if (kb < nb) {
-                    const uint4 wg = hip_shexp_load16(wr_g + (size_t) s * 512);
-                    const uint4 wu = hip_shexp_load16(wr_u + (size_t) s * 512);
-                    const HipShQ81Block* xb = x_q8 + kb;
-                    const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
-                    const int vg = DP4A(int(wg.x), u[0], DP4A(int(wg.y), u[1], DP4A(int(wg.z), u[2], DP4A(int(wg.w), u[3], 0))));
-                    const int vu = DP4A(int(wu.x), u[0], DP4A(int(wu.y), u[1], DP4A(int(wu.z), u[2], DP4A(int(wu.w), u[3], 0))));
-                    const float dx = __low2float(xb->ds);
-                    ag = fmaf(dx, float(vg), ag);
-                    au = fmaf(dx, float(vu), au);
+        if (n_embd == 2048) {
+            int4 ux[4];
+            float dx[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const HipShQ81Block* xb = x_q8 + (s * 16 + b);
+                ux[s] = *(reinterpret_cast<const int4*>(xb->qs) + h);
+                dx[s] = __low2float(xb->ds);
+            }
+            for (int tile = (int) blockIdx.x; tile < tiles; tile += (int) gridDim.x) {
+                const int row = tile * 4 + warp;
+                const bool valid = row < n_ff;
+                const int r = valid ? row : n_ff - 1;
+                const uint8_t* wr_g = reinterpret_cast<const uint8_t*>(w_gate + (size_t) r * 2048) + 16 * lane;
+                const uint8_t* wr_u = reinterpret_cast<const uint8_t*>(w_up + (size_t) r * 2048) + 16 * lane;
+                uint4 wg[4], wu[4];
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    wg[s] = hip_shexp_load16(wr_g + (size_t) s * 512);
+                    wu[s] = hip_shexp_load16(wr_u + (size_t) s * 512);
+                }
+                float ag = 0.0f;
+                float au = 0.0f;
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int vg = DP4A(int(wg[s].x), ux[s].x, DP4A(int(wg[s].y), ux[s].y, DP4A(int(wg[s].z), ux[s].z, DP4A(int(wg[s].w), ux[s].w, 0))));
+                    const int vu = DP4A(int(wu[s].x), ux[s].x, DP4A(int(wu[s].y), ux[s].y, DP4A(int(wu[s].z), ux[s].z, DP4A(int(wu[s].w), ux[s].w, 0))));
+                    ag = fmaf(dx[s], float(vg), ag);
+                    au = fmaf(dx[s], float(vu), au);
+                }
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 1));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 2));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 4));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 8));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 16));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 1));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 2));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 4));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 8));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 16));
+                if (lane == 0 && valid) {
+                    const float gv = ag * __ldg(s_gate + row);
+                    const float uv = au * __ldg(s_up + row);
+                    gate_out[row] = gv;
+                    up_out[row] = uv;
+                    g_hip_shexp_h[row] = __fmul_rn(__fdividef(gv, __fadd_rn(1.0f, __expf(-gv))), uv);
                 }
             }
-            ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 1));
-            ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 2));
-            ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 4));
-            ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 8));
-            ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 16));
-            au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 1));
-            au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 2));
-            au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 4));
-            au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 8));
-            au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 16));
-            if (lane == 0 && valid) {
-                const float gv = ag * __ldg(s_gate + row);
-                const float uv = au * __ldg(s_up + row);
-                gate_out[row] = gv;
-                up_out[row] = uv;
-                g_hip_shexp_h[row] = __fmul_rn(__fdividef(gv, __fadd_rn(1.0f, __expf(-gv))), uv);
+        } else {
+            for (int tile = (int) blockIdx.x; tile < tiles; tile += (int) gridDim.x) {
+                const int row = tile * 4 + warp;
+                const bool valid = row < n_ff;
+                const int r = valid ? row : n_ff - 1;
+                const uint8_t* wr_g = reinterpret_cast<const uint8_t*>(w_gate + (size_t) r * n_embd) + 16 * lane;
+                const uint8_t* wr_u = reinterpret_cast<const uint8_t*>(w_up + (size_t) r * n_embd) + 16 * lane;
+                float ag = 0.0f;
+                float au = 0.0f;
+                for (int s = 0; s < steps; ++s) {
+                    const int kb = s * 16 + b;
+                    if (kb < nb) {
+                        const uint4 wg = hip_shexp_load16(wr_g + (size_t) s * 512);
+                        const uint4 wu = hip_shexp_load16(wr_u + (size_t) s * 512);
+                        const HipShQ81Block* xb = x_q8 + kb;
+                        const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
+                        const int vg = DP4A(int(wg.x), u[0], DP4A(int(wg.y), u[1], DP4A(int(wg.z), u[2], DP4A(int(wg.w), u[3], 0))));
+                        const int vu = DP4A(int(wu.x), u[0], DP4A(int(wu.y), u[1], DP4A(int(wu.z), u[2], DP4A(int(wu.w), u[3], 0))));
+                        const float dx = __low2float(xb->ds);
+                        ag = fmaf(dx, float(vg), ag);
+                        au = fmaf(dx, float(vu), au);
+                    }
+                }
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 1));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 2));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 4));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 8));
+                ag = __fadd_rn(ag, __shfl_down_sync(0xffffffffu, ag, 16));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 1));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 2));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 4));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 8));
+                au = __fadd_rn(au, __shfl_down_sync(0xffffffffu, au, 16));
+                if (lane == 0 && valid) {
+                    const float gv = ag * __ldg(s_gate + row);
+                    const float uv = au * __ldg(s_up + row);
+                    gate_out[row] = gv;
+                    up_out[row] = uv;
+                    g_hip_shexp_h[row] = __fmul_rn(__fdividef(gv, __fadd_rn(1.0f, __expf(-gv))), uv);
+                }
             }
         }
     }
@@ -377,30 +427,63 @@ __global__ void __launch_bounds__(128) hip_i8row_shexp_t1_kernel(
     const float gt = __fdividef(1.0f, 1.0f + __expf(-g[0]));
     const int steps_d = (n_ff + 511) / 512;
     const int tiles_d = (n_embd + 3) / 4;
-    for (int tile = (int) blockIdx.x; tile < tiles_d; tile += (int) gridDim.x) {
-        const int row = tile * 4 + warp;
-        const bool valid = row < n_embd;
-        const int r = valid ? row : n_embd - 1;
-        const uint8_t* wr = reinterpret_cast<const uint8_t*>(w_down + (size_t) r * n_ff) + 16 * lane;
-        float a = 0.0f;
-        for (int s = 0; s < steps_d; ++s) {
-            const int kb = s * 16 + b;
-            if (kb < nb_ff) {
-                const uint4 wq = hip_shexp_load16(wr + (size_t) s * 512);
-                const HipShQ81Block* xb = sh_xs + kb;
-                const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
-                const int v = DP4A(int(wq.x), u[0], DP4A(int(wq.y), u[1], DP4A(int(wq.z), u[2], DP4A(int(wq.w), u[3], 0))));
-                const float dx = __low2float(xb->ds);
-                a = fmaf(dx, float(v), a);
+    if (n_ff == 512) {
+        const HipShQ81Block* xb = sh_xs + b;
+        const int4 u_d = *(reinterpret_cast<const int4*>(xb->qs) + h);
+        const float dx_d = __low2float(xb->ds);
+        if ((int) blockIdx.x < tiles_d) {
+            int tile = (int) blockIdx.x;
+            int row = tile * 4 + warp;
+            bool valid = row < n_embd;
+            int r = valid ? row : n_embd - 1;
+            uint4 wq = hip_shexp_load16(reinterpret_cast<const uint8_t*>(w_down + (size_t) r * 512) + 16 * lane);
+            for (; tile < tiles_d; tile += (int) gridDim.x) {
+                row = tile * 4 + warp;
+                valid = row < n_embd;
+                const int v = DP4A(int(wq.x), u_d.x, DP4A(int(wq.y), u_d.y, DP4A(int(wq.z), u_d.z, DP4A(int(wq.w), u_d.w, 0))));
+                const int next_tile = tile + (int) gridDim.x;
+                if (next_tile < tiles_d) {
+                    const int nrow = next_tile * 4 + warp;
+                    const int nr = nrow < n_embd ? nrow : n_embd - 1;
+                    wq = hip_shexp_load16(reinterpret_cast<const uint8_t*>(w_down + (size_t) nr * 512) + 16 * lane);
+                }
+                float a = dx_d * float(v);
+                a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1));
+                a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2));
+                a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4));
+                a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 8));
+                a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 16));
+                if (lane == 0 && valid) {
+                    out[row] = (a * __ldg(s_down + row)) * gt;
+                }
             }
         }
-        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1));
-        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2));
-        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4));
-        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 8));
-        a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 16));
-        if (lane == 0 && valid) {
-            out[row] = (a * __ldg(s_down + row)) * gt;
+    } else {
+        for (int tile = (int) blockIdx.x; tile < tiles_d; tile += (int) gridDim.x) {
+            const int row = tile * 4 + warp;
+            const bool valid = row < n_embd;
+            const int r = valid ? row : n_embd - 1;
+            const uint8_t* wr = reinterpret_cast<const uint8_t*>(w_down + (size_t) r * n_ff) + 16 * lane;
+            float a = 0.0f;
+            for (int s = 0; s < steps_d; ++s) {
+                const int kb = s * 16 + b;
+                if (kb < nb_ff) {
+                    const uint4 wq = hip_shexp_load16(wr + (size_t) s * 512);
+                    const HipShQ81Block* xb = sh_xs + kb;
+                    const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
+                    const int v = DP4A(int(wq.x), u[0], DP4A(int(wq.y), u[1], DP4A(int(wq.z), u[2], DP4A(int(wq.w), u[3], 0))));
+                    const float dx = __low2float(xb->ds);
+                    a = fmaf(dx, float(v), a);
+                }
+            }
+            a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 1));
+            a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 2));
+            a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 4));
+            a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 8));
+            a = __fadd_rn(a, __shfl_down_sync(0xffffffffu, a, 16));
+            if (lane == 0 && valid) {
+                out[row] = (a * __ldg(s_down + row)) * gt;
+            }
         }
     }
 

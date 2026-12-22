@@ -45,6 +45,10 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
 void native_router_bf16_pair_plan_t1(const float* x, const uint16_t* w_router, float* logits, int n_expert,
                                      const uint16_t* w_gate, float* gate_out, int n_in, int32_t* ids, float* weights,
                                      int k, bool norm, const ResidentPlanArgs& plan, void* stream);
+/// Small-window (2..8 tokens, n_tok * k <= 64) fused BF16 router + shared-expert gate GEMV + resident plan.
+void native_router_bf16_pair_plan_multi(const float* x, const uint16_t* w_router, float* logits, int n_expert,
+                                        const uint16_t* w_gate, float* gate_out, int n_in, int n_tok, int32_t* ids,
+                                        float* weights, int k, bool norm, const ResidentPlanArgs& plan, void* stream);
 #endif
 /// Residency-biased routing (opt-in, changes the output): n_tok rows as native_router_multi, except that an
 /// expert a GPU holds (any table of `held` has a slot for it) is picked as if its probability were exp(lambda) times
