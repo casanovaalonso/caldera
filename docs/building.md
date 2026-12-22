@@ -66,6 +66,9 @@ model).
 
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 
+A HIP build with tests also needs ROCm's clang as the host compiler: `-DCMAKE_CXX_COMPILER=$ROCM_PATH/lib/llvm/bin/clang++`.
+g++ cannot compile ROCm's `hip_fp8.h` and `hip_bf16.h`, which the parity tests include.
+
 - Kernel parity tests need the GPU. `expert_parity` and `pool_test` use a synthetic fixture; `--file experts.bin` checks real blobs.
 - Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.
 - Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
