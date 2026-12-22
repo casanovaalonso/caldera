@@ -1680,16 +1680,22 @@ class CheckpointMtp:
         """A tensor's values as BF16 bits (uint16), shaped."""
         p, off, dt, shape, nb = self.ck.t[name]
         if dt == "BF16":
-            return np.fromfile(p, dtype="<u2", count=nb // 2, offset=off).reshape(shape)
+            u = np.fromfile(p, dtype="<u2", count=nb // 2, offset=off).reshape(shape)
+            if ((u & 0x7F80) == 0x7F80).any():
+                raise S.ConvertError(f"{name} has a non-finite value")
+            return u
         base = name[:-len(".weight")] if name.endswith(".weight") else name
         if dt == "F8_E4M3" and base + ".weight_scale_inv" in self.ck.t and len(shape) == 2:
             sc = np.asarray(self.ck.values(base + ".weight_scale_inv"), np.float32)
             codes = np.fromfile(p, dtype=np.uint8, count=nb, offset=off).reshape(shape)
             x = fp8_block_dequant(codes, sc, np.arange(shape[0]), shape[1])
-            return _round_bf16(x)
-        if dt == "F32":
-            return _round_bf16(np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape))
-        raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
+        elif dt == "F32":
+            x = np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape)
+        else:
+            raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
+        if not np.isfinite(x).all():
+            raise S.ConvertError(f"{name} has a non-finite value")
+        return _round_bf16(x)
 
     @staticmethod
     def dense_name(name: str) -> str:
@@ -1782,6 +1788,8 @@ def _ck_mtp_expert_job(args):
     else:
         gate, up, down = (_ck_mat(m) for m in a)
         g, d = np.concatenate([gate, up]), down
+    if not (np.isfinite(g).all() and np.isfinite(d).all()):
+        raise S.ConvertError(f"the drafter's expert {e} has a non-finite value")
     g = S.q2_0(g).reshape(2 * ff, h // 64, 18)
     d = S.q2_0(d).reshape(h, ff // 64, 18)
     return S.mtp_blob(g, d)
