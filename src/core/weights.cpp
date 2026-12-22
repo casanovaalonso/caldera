@@ -385,6 +385,13 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
                       std::to_string(r.dst_bytes) + " B in the arena";
                 bad = true;
             }
+            if (!bad && (r.raw16 || r.kind == WeightKind::F32) &&
+                (!mul_u64(row_elems, r.raw16 ? 2 : 4, want_dst) || r.dst_bytes != want_dst)) {
+                // the layout checks compare shapes, so a short row would be read past its end
+                err = r.name + ": holds " + std::to_string(r.dst_bytes) + " B, which is not the size of its " +
+                      std::to_string(row_elems) + " elements";
+                bad = true;
+            }
             segs[n_segs++] = Seg{0, r.src_bytes, 0, r.dst_bytes, c};
         }
         for (int i = 0; i < n_segs && !bad; ++i) {

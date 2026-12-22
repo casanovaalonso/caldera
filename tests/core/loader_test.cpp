@@ -1052,14 +1052,16 @@ void pinned_fallback(const TestFile& f) {
     std::filesystem::remove(path, ec);
 }
 
-// a dense index row that is copied as it is has one size: with two, the read runs past the row in the arena or leaves
-// its tail unset
+// a dense index row that is copied as it is has one size, the one its shape gives: with two, the read runs past the row
+// in the arena or leaves its tail unset; with too few bytes for the shape, a kernel reads into the next tensor
 void copied_row_sizes(const TestFile& f) {
     const std::string index = f.path + ".index";
-    struct Sizes { int src, dst; };
-    for (const Sizes s : {Sizes{64, 64}, Sizes{128, 64}, Sizes{32, 64}}) {
-        std::ofstream(index, std::ios::binary) << "# align 64 pool 64 tensors 1\nw 0 2 0 " << s.src << " 0 " << s.dst
-                                               << " 16 1 0 0 1 0 0 0 0 0 0 0\n";
+    struct Row { int kind, src, dst, ne0; bool ok; };   // kind 2 is F32, 4 and 5 are 16-bit floats
+    for (const Row r : {Row{2, 64, 64, 16, true}, Row{2, 128, 64, 16, false}, Row{2, 32, 64, 16, false},
+                        Row{2, 64, 64, 4096, false}, Row{4, 64, 64, 32, true}, Row{4, 64, 64, 4096, false},
+                        Row{5, 64, 64, 32, true}, Row{5, 64, 64, 4096, false}}) {
+        std::ofstream(index, std::ios::binary) << "# align 64 pool 64 tensors 1\nw 0 " << r.kind << " 0 " << r.src << " 0 "
+                                               << r.dst << ' ' << r.ne0 << " 1 0 0 1 0 0 0 0 0 0 0\n";
         PackFiles pack;
         pack.index = FileRange(index);
         pack.files[0] = FileRange(f.path);
@@ -1068,7 +1070,7 @@ void copied_row_sizes(const TestFile& f) {
         WeightTable table;
         std::string err;
         const bool ok = table.load(pack, arena.data(), arena.size(), err, nullptr, false, &plan);
-        check(ok == (s.src == s.dst), "copied row: loads only when both sizes agree");
+        check(ok == r.ok, "copied row: loads only when both sizes are the shape's");
     }
     std::error_code ec;
     std::filesystem::remove(index, ec);
