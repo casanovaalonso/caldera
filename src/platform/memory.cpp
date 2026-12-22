@@ -476,7 +476,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
             if (path == root) break;
         }
     }
-    m.available = bytes;
+    m.available = std::max<uint64_t>(bytes, 1);   // a full group is a reading: 0 would say there is none
     m.pinnable = std::min(m.pinnable, bytes);
     return true;
 }

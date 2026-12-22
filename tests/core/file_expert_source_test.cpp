@@ -592,6 +592,9 @@ void test_host_memory() {
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");   // the v2 group above, its limit back
     require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available,
             "a cgroup room below the pinnable RAM caps it");
+    put("fs/box/memory.max", std::to_string(1 * GiB) + "\n");   // a group with no room left
+    require(probe("0::/box\n") && ram_below_floor(m.available, 1 * GiB) && m.pinnable == 0,
+            "a full cgroup reads as low RAM, not as no reading");
     put("fs/box/memory.max", std::to_string(112 * GiB) + "\n");   // a room between the pinnable and available RAM
     require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB,
             "a cgroup room above the pinnable RAM keeps CmaFree out");
