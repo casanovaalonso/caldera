@@ -576,7 +576,7 @@ def build_pack(
                 raise IOError(f"{engram_from}: copied 'engram' section SHA-256 does not match header")
 
         wrote_engram = False
-        for sec_name, (sec_off, sec_sz, _) in mf.sections.items():
+        for sec_name, (sec_off, sec_sz, sec_sha) in mf.sections.items():
             if sec_name in ("experts", "experts.layout", "meta"):
                 continue
             if sec_name == "engram" and engram_mf is not None:
@@ -586,6 +586,8 @@ def build_pack(
             if sec_sz >= 100 << 20:
                 print(f"Copying section '{sec_name}' ({sec_sz / 1024**3:.2f} GiB) from {base_path.name}...", flush=True)
             w.add_file(sec_name, str(base_path), sec_off, sec_sz)
+            if w.entries[-1][3] != sec_sha:
+                raise IOError(f"{base_path}: copied '{sec_name}' section SHA-256 does not match header")
 
         if engram_mf is not None and not wrote_engram:
             copy_engram()

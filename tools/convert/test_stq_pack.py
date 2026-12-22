@@ -304,6 +304,20 @@ class TestStqPack(unittest.TestCase):
             self.assertEqual(omf.read("engram"), engram_payload)
             self.assertEqual(json.loads(omf.read("meta"))["engram"], engram_meta)
 
+    def test_a_base_section_that_does_not_match_its_hash_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fx = _make_synthetic_pack_inputs(root)
+            off, _ = ModelFile(str(fx["base_path"])).section("engram")
+            with open(fx["base_path"], "r+b") as f:
+                f.seek(off)
+                f.write(b"\x00")
+            out_path = root / "out.basalt"
+            with self.assertRaisesRegex(IOError, "'engram' section SHA-256 does not match header"):
+                sp.build_pack(fx["base_path"], fx["stq_lo"], out_path, verify=True)
+            self.assertFalse(out_path.exists())
+            self.assertEqual(list(root.glob("*.partial")), [])
+
     def test_engram_from_missing_section_or_meta_fails_upfront(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
