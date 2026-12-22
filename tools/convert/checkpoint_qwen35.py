@@ -739,6 +739,8 @@ class Drafter:
         for f in self.files:
             head, base = S.read_safetensors_header(f)
             for k, v in sorted(((k, v) for k, v in head.items() if k != "__metadata__"), key=lambda kv: kv[1]["data_offsets"][0]):
+                if k in self.t:
+                    raise S.ConvertError(f"{f.name}: duplicate tensor {k}")
                 a_, b_ = v["data_offsets"]
                 self.t[k] = (f, base + a_, v["dtype"], list(v["shape"]), b_ - a_)
         self.tensors, self.slices = {}, {}
@@ -769,6 +771,13 @@ class Drafter:
             self.tensors[name] = Tensor(name, rule[1], k, "id", list(reversed(shape)))
         for name, (kind, dims, _) in self.generated.items():
             self.tensors[name] = Tensor(name, kind, name, "id", dims)
+        need = [f"dflash.fc.{j}.weight" for j in range(len(dc["target_layer_ids"]))]
+        need += ["dflash." + r[0] for r in DRAFTER_GLOBAL.values()]
+        need += [f"dflash.blk.{l}.{r[0]}" for l in range(int(self.config["num_hidden_layers"])) for k, r in DRAFTER_LAYER.items()
+                 if not (self.ubtree and "_conv." in k)]
+        missing = [x for x in need if x not in self.tensors]
+        if missing:
+            raise S.ConvertError(f"{self.dir} lacks " + ", ".join(missing[:8]))
 
     def _ubtree_factors(self, ck):
         """Materialize the trained token MLPs against the target's BF16 embedding, in bounded row chunks."""

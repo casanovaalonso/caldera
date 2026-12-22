@@ -830,6 +830,31 @@ class Qwen35DrafterTest(unittest.TestCase):
             for j in range(2):   # one [H][H] block per target layer
                 self.assertEqual(p.raw(f"dflash.fc.{j}.weight"), S.q8_0(np.ascontiguousarray(fc[:, j * H:(j + 1) * H]).reshape(-1)))
 
+    def test_a_missing_or_repeated_tensor_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ck").mkdir()
+            (t / "dr").mkdir()
+            Fixture(t / "ck")
+            ck = C.Checkpoint(t / "ck")
+            write_drafter(t / "dr")
+            f = t / "dr" / "model.safetensors"
+            head, base = S.read_safetensors_header(f)
+            raw = f.read_bytes()
+            tens = {k: (v["dtype"], v["shape"], raw[base + v["data_offsets"][0]:base + v["data_offsets"][1]])
+                    for k, v in head.items() if k != "__metadata__"}
+            Q.Drafter(t / "dr", ck)
+            for k, name in (("fc.weight", "dflash.fc.0.weight"), ("norm.weight", "dflash.norm.weight"),
+                            ("layers.0.mlp_conv.base_kernel", "dflash.blk.0.ffn_conv.base")):
+                with self.subTest(k):
+                    write_safetensors(f, {n: v for n, v in tens.items() if n != k})
+                    with self.assertRaisesRegex(S.ConvertError, "lacks " + name):
+                        Q.Drafter(t / "dr", ck)
+            write_safetensors(f, tens)
+            write_safetensors(t / "dr" / "model-2.safetensors", {"norm.weight": tens["norm.weight"]})
+            with self.assertRaisesRegex(S.ConvertError, "duplicate tensor norm.weight"):
+                Q.Drafter(t / "dr", ck)
+
 
 class UBTreeDrafterTest(unittest.TestCase):
     def test_factor_tables_and_metadata(self):
@@ -857,6 +882,9 @@ class UBTreeDrafterTest(unittest.TestCase):
             put("hidden_norm.weight", np.ones(H))
             put("norm.weight", np.ones(H))
             put("ubtree_selector.hidden_projection.weight", np.zeros((rank, H)))
+            for name, (row, _) in Q.DRAFTER_LAYER.items():
+                if "_conv." not in name:
+                    put(f"layers.0.{name}", np.ones(H if "norm" in row else (H, H)))
             for offset, role in ((0, "predecessor"), (width, "successor")):
                 wi, wo = np.zeros((width, H)), np.zeros((rank, width))
                 wi[np.arange(width), offset + np.arange(width)] = 1
