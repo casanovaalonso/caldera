@@ -91,6 +91,11 @@ static void test_object() {
           !pre(excluded, "{\"" + std::string(1000, 'a') + "\":null") && ok(excluded, "{\"" + std::string(999, 'a') + "\":null}"));
     std::string err;
     CHECK(json_schema_to_gbnf(long_name(100000), err).empty() && err.find("too long") != std::string::npos);
+    // thousands of optional properties cost no stack
+    std::string many = R"({"type":"object","properties":{"p0":{"type":"null"})";
+    for (int i = 1; i < 10000; ++i) many += ",\"p" + std::to_string(i) + "\":{\"type\":\"null\"}";
+    auto optional = build(many + "}}");
+    CHECK(optional && ok(optional, R"({"p0":null,"p5000":null,"p9999":null})") && !pre(optional, R"({"p2":null,"p1")"));
 }
 
 static void test_array_nested() {

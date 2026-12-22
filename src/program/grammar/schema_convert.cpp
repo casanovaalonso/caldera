@@ -1162,26 +1162,21 @@ struct SchemaConverter::Impl {
             rule += " (";
             if (!required_kv_rules.empty()) rule += " \",\" space ( ";
 
-            std::function<std::string(size_t, bool)> get_recursive_refs = [&](size_t idx, bool first_is_optional) {
-                std::string res;
-                if (idx >= optional_props.size()) return res;
-                const OptProp& p = optional_props[idx];
-                std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
-                if (first_is_optional) {
-                    res = comma_ref + (p.is_additional ? "*" : "?");
-                } else {
-                    res = p.kv_rule + (p.is_additional ? " " + comma_ref + "*" : "");
-                }
-                if (idx + 1 < optional_props.size()) {
-                    res += " " + add_rule(name + (name.empty() ? "" : "-") + p.name + "-rest",
-                                          get_recursive_refs(idx + 1, true));
-                }
-                return res;
-            };
+            // rest_rules[i]: property i and every later one, each optional. Built from the last property backwards.
+            const size_t n = optional_props.size();
+            const auto comma_ref = [&](size_t i) { return "( \",\" space " + optional_props[i].kv_rule + " )"; };
+            std::vector<std::string> rest_rules(n);
+            for (size_t i = n; --i > 0;) {
+                rest_rules[i] = add_rule(name + (name.empty() ? "" : "-") + optional_props[i - 1].name + "-rest",
+                                         comma_ref(i) + (optional_props[i].is_additional ? "*" : "?") +
+                                             (i + 1 < n ? " " + rest_rules[i + 1] : ""));
+            }
 
-            for (size_t i = 0; i < optional_props.size(); i++) {
+            for (size_t i = 0; i < n; i++) {
                 if (i > 0) rule += " | ";
-                rule += get_recursive_refs(i, false);
+                rule += optional_props[i].kv_rule;
+                if (optional_props[i].is_additional) rule += " " + comma_ref(i) + "*";
+                if (i + 1 < n) rule += " " + rest_rules[i + 1];
             }
             if (!required_kv_rules.empty()) rule += " )";
             rule += " )?";
