@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_deepseek41 as D  # noqa: E402
 import model_sections as S  # noqa: E402
-from gguf_reader import GGUFFile  # noqa: E402
+from gguf_reader import GGUFFile, TensorInfo  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ENTRY, HEADER, HEADER_BYTES, MAX_SECTIONS, SECTION_ALIGN, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
 
@@ -199,6 +199,10 @@ class GgufWriterUtf8Test(unittest.TestCase):
                 f.seek(g.data_start + g.tensors[0].offset)
                 got = np.frombuffer(f.read(arr.nbytes), dtype="<f4")
             np.testing.assert_array_equal(got, arr)
+
+    def test_rows_that_are_not_whole_blocks_have_no_size(self):
+        self.assertEqual(TensorInfo("t", [256, 8], 14, "Q6_K", 0).expected_bytes(), 8 * 210)
+        self.assertIsNone(TensorInfo("t", [32, 8], 14, "Q6_K", 0).expected_bytes())   # 256 values, but no whole row of blocks
 
 
 class ModelFileAppendUndoTest(unittest.TestCase):

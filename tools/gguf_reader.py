@@ -67,7 +67,7 @@ class TensorInfo:
         if geom is None:
             return None
         block_elems, block_bytes = geom
-        if self.elements % block_elems:
+        if self.shape[0] % block_elems:   # a row is whole blocks, as the engine's tensor_payload_bytes requires
             return None
         return self.elements // block_elems * block_bytes
 
