@@ -651,6 +651,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             PartFile& p = parts_[f.name];
             p.bytes = f.bytes;
             p.mtime = f.mtime;
+            p.found = true;
             continue;
         }
         auto e = std::make_unique<Entry>();
@@ -739,13 +740,17 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             ++stats_.dropped;
             continue;
         }
-        for (const auto& r : e.refs) ++parts_[r].refs;
+        for (const auto& r : e.refs) {
+            PartFile& p = parts_[r];
+            ++p.refs;
+            p.found = false;
+        }
         ++i;
     }
     open_ = true;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        gc_locked(kOrphanAge);
+        gc_locked();
         evict_locked();
     }
     thread_ = std::thread([this] { writer(); });
@@ -954,7 +959,7 @@ private:
         try {   // (run from the destructor as well: a failed allocation leaves the files to a later pass)
             store_.unlink_unread_locked();
             // the block and state files that waited for it too, once no write is queued or in progress
-            if (store_.queue_.empty() && !store_.busy_) store_.gc_locked(0);
+            if (store_.queue_.empty() && !store_.busy_) store_.gc_locked();
         } catch (const std::bad_alloc&) {
         }
     }
@@ -1020,7 +1025,7 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
         ++i;
     }
     if (!dropped_self) ++stats_.dropped;
-    gc_locked(0);
+    gc_locked();
 }
 
 bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error,
@@ -1127,10 +1132,11 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     // the files of the read: the conversation's, then each block and state file it needs
     std::vector<Opened> opened;
     opened.reserve(3 + blocks.size());   // no reallocation: parts point into the tables
+    bool refused = false;   // a file that is there did not open (no descriptor free): nothing says it is bad
     auto fail = [&](const std::string& why, size_t bad) {
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + why;
-        drop_read(name, entry_id, bad > 0 && bad < opened.size() ? opened[bad].name : "", error);
+        if (!refused) drop_read(name, entry_id, bad > 0 && bad < opened.size() ? opened[bad].name : "", error);
         return false;
     };
     auto open_file = [&](const std::string& fname, uint32_t kind, uint64_t key) -> bool {
@@ -1140,9 +1146,12 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         f.rf = std::make_unique<ReadFd>(path);
         uint64_t file_bytes = 0;
         std::string why;
-        const bool ok = f.rf->fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
+        const bool there = basalt::platform::file_size(path, file_bytes);
+        const bool ok = f.rf->fd >= 0 && there &&
                         read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) && f.h.identity == identity_ &&
                         f.h.file_kind == kind && f.h.key == key;
+        refused = there && f.rf->fd < 0;
+        if (refused) why = "cannot open " + fname;
         opened.push_back(std::move(f));
         if (!ok) error = why.empty() ? "a file of the read does not check out" : why;
         return ok;
@@ -1658,7 +1667,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
                 ++st.stats_.dropped;
             }
             try {
-                if (st.queue_.empty()) st.gc_locked(0);
+                if (st.queue_.empty()) st.gc_locked();
                 st.unlink_unread_locked();
             } catch (const std::bad_alloc&) {
             }
@@ -1780,10 +1789,12 @@ void ConversationStore::unlink_unread_locked() {
     }
 }
 
-void ConversationStore::gc_locked(int64_t min_age) {
-    const int64_t now = min_age > 0 ? basalt::platform::file_time_now() : 0;
+void ConversationStore::gc_locked(bool over_budget) {
+    const int64_t now = basalt::platform::file_time_now();
     for (auto it = parts_.begin(); it != parts_.end();) {
-        if (it->second.refs > 0 || reading_.count(it->first) || (min_age > 0 && now - it->second.mtime < min_age)) {
+        const PartFile& p = it->second;
+        const bool others = !over_budget && p.found && now - p.mtime < kOrphanAge;   // perhaps another process's write
+        if (p.refs > 0 || reading_.count(it->first) || others) {
             ++it;
             continue;
         }
@@ -1798,7 +1809,7 @@ void ConversationStore::evict_locked() {
     auto total = [&]() { return counted_bytes_locked(); };
     uint64_t have = total();
     if (have > budget_) {   // what nobody uses goes first
-        gc_locked(0);
+        gc_locked(true);
         have = total();
     }
     while (have > budget_) {
@@ -1807,7 +1818,7 @@ void ConversationStore::evict_locked() {
             if (!entries_[i]->job && (victim == SIZE_MAX || entries_[i]->used < entries_[victim]->used)) victim = i;
         if (victim == SIZE_MAX) break;
         drop_locked(victim);
-        gc_locked(0);
+        gc_locked(true);
         ++stats_.evicted;
         have = total();
     }
@@ -1880,7 +1891,7 @@ void ConversationStore::writer() {
                 ++stats_.dropped;
             }
         }
-        if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
+        if (queue_.empty()) gc_locked();   // between bursts: the files the writes left behind
         evict_locked();
         unlink_unread_locked();
         lk.unlock();
@@ -1955,6 +1966,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             job.held.push_back(name);
             if (it != parts_.end()) {   // there (or being written by this job): one more reference
                 ++it->second.refs;
+                it->second.found = false;
                 whole += it->second.bytes;
                 return true;
             }

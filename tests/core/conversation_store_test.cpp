@@ -1118,6 +1118,66 @@ void read_without_buffers(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// A file that does not open while the process has no descriptor left is no bad file: the read fails, the conversation
+// stays stored, and the next read gives it back.
+void read_without_descriptors(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.put(SavedConversation(x), 1ull << 30));
+    st.flush();
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    const std::string file = dir + "/" + files_of(dir, 0).at(0);
+    constexpr size_t kMost = 1 << 17;   // a limit above this is not worth reaching
+    std::vector<int> held;
+    for (int fd; held.size() < kMost && (fd = basalt::platform::open_fd_utf8(file)) >= 0;) held.push_back(fd);
+    const bool none_left = held.size() < kMost;
+    SavedConversation got;
+    // the conversation's own file, then (one descriptor free for it) the first file it refers to
+    for (int free_fds = 0; none_left && free_fds < 2; ++free_fds) {
+        if (free_fds > 0) {
+            basalt::platform::close_fd(held.back());
+            held.pop_back();
+        }
+        CHECK(!st.load(m, got, err) && err.find("cannot open") != std::string::npos);
+    }
+    for (int fd : held) basalt::platform::close_fd(fd);
+    CHECK(st.stats().files == 1 && st.stats().dropped == 0);
+    CHECK(st.load(m, got, err) && same_state(got.live, x.live) && same_kv(got.kv, x.kv));
+    remove_dir(dir);
+}
+
+// A block file no conversation refers to, just written when the store opens (another process's write in progress),
+// outlives this store's writes; over the budget it goes first.
+void young_block_of_another_process(const std::string& dir, uint64_t id) {
+    std::string err, name = "0000000000000000-b0123456789abcdef.bcs";
+    for (int i = 0; i < 16; ++i) name[(size_t) i] = "0123456789abcdef"[(id >> (60 - 4 * i)) & 15];
+    CHECK(basalt::platform::make_dirs(dir));
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    uint64_t bytes = 0;
+    for (const bool over_budget : {false, true}) {
+        std::FILE* f = std::fopen((dir + "/" + name).c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            const std::vector<uint8_t> block(1u << 20);
+            CHECK(std::fwrite(block.data(), 1, block.size(), f) == block.size());
+            std::fclose(f);
+        }
+        Store st;
+        CHECK(st.open(dir, id, over_budget ? bytes + (1u << 19) : 1ull << 30, err));
+        CHECK(st.put(SavedConversation(x), 1ull << 30));
+        st.flush();
+        CHECK(basalt::platform::file_size(dir + "/" + name, bytes) == !over_budget);
+        CHECK(st.stats().files == 1);
+        bytes = dir_bytes(dir) - (1u << 20);
+    }
+    remove_dir(dir);
+}
+
 // A read with the K/V left in its files that finds a bad block after its conversation left the index (its next turn
 // superseded it): the block goes, and so does another conversation that shares it.
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
@@ -1619,6 +1679,8 @@ int main() {
     write_within_a_write(dir + "-within", id);
     ram_tier_to_store(dir + "-tiers", id);
     read_without_buffers(dir + "-buffers", id);
+    read_without_descriptors(dir + "-descriptors", id);
+    young_block_of_another_process(dir + "-another", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);
     {
         const std::string dir2 = dir + "-rows";

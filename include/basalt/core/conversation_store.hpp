@@ -161,6 +161,7 @@ private:
         uint64_t bytes = 0;
         int refs = 0;
         int64_t mtime = 0;
+        bool found = false;                  ///< listed at open and used by no conversation of this store since
     };
     class KvFileRead;
     class KvQueuedRead;
@@ -179,7 +180,9 @@ private:
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
-    void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
+    /// Removes the block and state files no conversation uses.  One found at open and still young may be another
+    /// process's write in progress: it stays, unless the store is over its budget.
+    void gc_locked(bool over_budget = false);
     /// What the budget holds now: every indexed conversation's bytes and every shared file's, other settings' included.
     /// The figure evict_locked() compares against `budget_`, and the one stats() reports.
     uint64_t counted_bytes_locked() const;
