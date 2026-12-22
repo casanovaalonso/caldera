@@ -6,10 +6,26 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <vector>
 
 using namespace basalt::vision;
+
+// The test's operator new records the largest block asked for.  Its delete frees through a pointer, which the compiler
+// does not pair with a new it sees.
+static size_t largest_allocation = 0;
+static void free_new(void* p) { std::free(p); }
+static void (*volatile release)(void*) = free_new;
+
+void* operator new(size_t n) {
+    if (n > largest_allocation) largest_allocation = n;
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { release(p); }
+void operator delete(void* p, size_t) noexcept { release(p); }
 
 int main() {
     int failures = 0;
@@ -105,6 +121,29 @@ int main() {
         std::fprintf(stderr, "FAIL to_canvas 13x7 -> 6x10: %dx%d, %zu bytes, not Pillow's pixels\n", got.w, got.h,
                      got.rgb.size());
         ++failures;
+    }
+
+    // both passes together give the pixels of one after the other, for a side that grows, shrinks or shrinks a lot
+    {
+        Image big{37, 211, std::vector<uint8_t>(37 * 211 * 3)};
+        for (size_t i = 0; i < big.rgb.size(); ++i) big.rgb[i] = (uint8_t) ((i * i / 7 + i * 31) & 255);
+        for (const int w : {1, 5, 36, 80})
+            for (const int h : {1, 3, 50, 210, 212, 500})
+                if (resize_bicubic_to(big, w, h).rgb != resize_bicubic_to(resize_bicubic_to(big, w, big.h), w, h).rgb) {
+                    std::fprintf(stderr, "FAIL resize 37x211 to %dx%d differs from its two passes\n", w, h);
+                    ++failures;
+                }
+    }
+
+    // a tall, narrow picture: widening every source row at once would take 96 MB for this 3 MB one
+    {
+        const Image tall{1, 1 << 20, std::vector<uint8_t>((size_t) 3 << 20, 90)};
+        largest_allocation = 0;
+        const Image out = to_canvas(tall, {32, 32});
+        if (largest_allocation > (size_t) 32 << 20 || out.rgb != std::vector<uint8_t>(32 * 32 * 3, 90)) {
+            std::fprintf(stderr, "FAIL resize 1x1048576 to 32x32: one allocation of %zu bytes\n", largest_allocation);
+            ++failures;
+        }
     }
 
     // a picture at the top left of whole merge groups (4-pixel patches, 8-pixel groups: 11 x 5 on 16 x 8), -1 past it on the

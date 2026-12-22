@@ -155,30 +155,33 @@ Taps make_taps(int in, int out) {
 
 uint8_t clip8(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
 
-std::vector<uint8_t> resample_x(const uint8_t* src, int iw, int ih, int ow, const Taps& t) {
+void resample_row(const uint8_t* row, int ow, const Taps& t, uint8_t* d) {
     constexpr int kBits = 22;
-    std::vector<uint8_t> dst((size_t) ow * ih * 3);
-    for (int y = 0; y < ih; ++y) {
-        const uint8_t* row = src + (size_t) y * iw * 3;
-        uint8_t* d = dst.data() + (size_t) y * ow * 3;
-        for (int x = 0; x < ow; ++x) {
-            const int32_t* k = &t.w[(size_t) x * t.ksize];
-            const uint8_t* p = row + (size_t) t.start[x] * 3;
-            int32_t s0 = 1 << (kBits - 1), s1 = s0, s2 = s0;
-            for (int i = 0; i < t.count[x]; ++i, p += 3) {
-                s0 += p[0] * k[i];
-                s1 += p[1] * k[i];
-                s2 += p[2] * k[i];
-            }
-            d[x * 3] = clip8(s0 >> kBits);
-            d[x * 3 + 1] = clip8(s1 >> kBits);
-            d[x * 3 + 2] = clip8(s2 >> kBits);
+    for (int x = 0; x < ow; ++x) {
+        const int32_t* k = &t.w[(size_t) x * t.ksize];
+        const uint8_t* p = row + (size_t) t.start[x] * 3;
+        int32_t s0 = 1 << (kBits - 1), s1 = s0, s2 = s0;
+        for (int i = 0; i < t.count[x]; ++i, p += 3) {
+            s0 += p[0] * k[i];
+            s1 += p[1] * k[i];
+            s2 += p[2] * k[i];
         }
+        d[x * 3] = clip8(s0 >> kBits);
+        d[x * 3 + 1] = clip8(s1 >> kBits);
+        d[x * 3 + 2] = clip8(s2 >> kBits);
     }
+}
+
+std::vector<uint8_t> resample_x(const uint8_t* src, int iw, int ih, int ow, const Taps& t) {
+    std::vector<uint8_t> dst((size_t) ow * ih * 3);
+    for (int y = 0; y < ih; ++y)
+        resample_row(src + (size_t) y * iw * 3, ow, t, dst.data() + (size_t) y * ow * 3);
     return dst;
 }
 
-std::vector<uint8_t> resample_y(const uint8_t* src, int iw, int oh, const Taps& t) {
+/// `source_row(y)` is row `y` of the source, `iw` pixels wide.
+template <class SourceRow>
+std::vector<uint8_t> resample_y(SourceRow source_row, int iw, int oh, const Taps& t) {
     constexpr int kBits = 22;
     const size_t row = (size_t) iw * 3;
     std::vector<uint8_t> dst(row * oh);
@@ -187,7 +190,7 @@ std::vector<uint8_t> resample_y(const uint8_t* src, int iw, int oh, const Taps& 
         std::fill(acc.begin(), acc.end(), 1 << (kBits - 1));
         const int32_t* k = &t.w[(size_t) y * t.ksize];
         for (int i = 0; i < t.count[y]; ++i) {
-            const uint8_t* s = src + (size_t) (t.start[y] + i) * row;
+            const uint8_t* s = source_row(t.start[y] + i);
             for (size_t j = 0; j < row; ++j) acc[j] += s[j] * k[i];
         }
         for (size_t j = 0; j < row; ++j) dst[(size_t) y * row + j] = clip8(acc[j] >> kBits);
@@ -202,13 +205,24 @@ Image resize_bicubic(const Image& s, int ow, int oh) {
     const bool hx = ow != s.w, hy = oh != s.h;
     if (hx && hy) {
         // horizontal pass first, as torchvision's resize (the processors' own) and Pillow up to 12.3 do; Pillow 13 runs
-        // the vertical pass first when the height shrinks by more than twice what the width does
-        const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
-        d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh));
+        // the vertical pass first when the height shrinks by more than twice what the width does. Only the rows one
+        // output row reads are kept: the whole horizontal pass over a tall, narrow picture would take gigabytes
+        const Taps tx = make_taps(s.w, ow), ty = make_taps(s.h, oh);
+        const size_t row = (size_t) ow * 3;
+        const int kept = std::min(ty.ksize, s.h);
+        std::vector<uint8_t> window(row * kept);
+        int next = 0;
+        const auto across = [&](int y) -> const uint8_t* {
+            for (; next <= y; ++next)
+                resample_row(s.rgb.data() + (size_t) next * s.w * 3, ow, tx, &window[(size_t) (next % kept) * row]);
+            return &window[(size_t) (y % kept) * row];
+        };
+        d.rgb = resample_y(across, ow, oh, ty);
     } else if (hx) {
         d.rgb = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
     } else if (hy) {
-        d.rgb = resample_y(s.rgb.data(), s.w, oh, make_taps(s.h, oh));
+        const auto source = [&](int y) { return s.rgb.data() + (size_t) y * s.w * 3; };
+        d.rgb = resample_y(source, s.w, oh, make_taps(s.h, oh));
     } else {
         d.rgb = s.rgb;
     }
