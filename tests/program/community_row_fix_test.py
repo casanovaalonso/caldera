@@ -90,15 +90,16 @@ with tempfile.TemporaryDirectory() as d:
         n = sum(len(fs) for _, _, fs in os.walk(os.path.join(community, cb.RUNS_DIR)))
         report(f"{case} run again overwrites its file", again.returncode == 0 and n == 1 and check(community)[0] == 0)
 
-    # the id agrees with the checker's on every real run file and on the odd rows; the setup rule agrees too
-    real_files = [full for _, full in cb.list_runs(os.path.join(root, "docs", "community"))[0]]
+    # the id agrees with the checker's on every real run file and on the odd rows; the setup rule agrees too. The paths
+    # are relative to the root: hundreds of absolute ones pass the 32767 characters Windows allows a command line
+    real_files = [os.path.relpath(full, root) for _, full in cb.list_runs(os.path.join(root, "docs", "community"))[0]]
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
-    ran = subprocess.run([exe, "--ids", *files], capture_output=True, text=True)
-    want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
+    ran = subprocess.run([exe, "--ids", *files], capture_output=True, text=True, cwd=root)
+    want = [cb.row_id(json.loads(cb.read_text(os.path.join(root, f)))) for f in files]
     report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
-    ran = subprocess.run([exe, "--dup", *real_files], capture_output=True, text=True)
+    ran = subprocess.run([exe, "--dup", *real_files], capture_output=True, text=True, cwd=root)
     report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that
