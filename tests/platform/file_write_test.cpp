@@ -9,6 +9,12 @@
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
+#if defined(__linux__)
+#include <dirent.h>
+#include <dlfcn.h>
+
+#include <cerrno>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -17,6 +23,20 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+// std::filesystem lists a directory with readdir: this definition is called first and can fail after some entries.
+namespace { int g_entries_left = -1; }   // -1: every entry
+extern "C" struct dirent* readdir(DIR* d) {
+    static const auto next = (struct dirent* (*)(DIR*)) ::dlsym(RTLD_NEXT, "readdir");
+    if (g_entries_left == 0) {
+        errno = EIO;
+        return nullptr;
+    }
+    if (g_entries_left > 0) --g_entries_left;
+    return next(d);
+}
+#endif
 
 namespace {
 int failures = 0;
@@ -119,6 +139,12 @@ int main() {
     const int64_t now = file_time_now();
     check(find(files, "a.bin") && now - find(files, "a.bin")->mtime >= -2 && now - find(files, "a.bin")->mtime < 600,
           "a write time is on the listing's clock");
+#if defined(__linux__)
+    g_entries_left = 3;   // ".", ".." and one of the two files at most
+    const bool listed = list_files(dir, files);
+    g_entries_left = -1;
+    check(!listed, "a listing cut short by a read error fails");
+#endif
 
     check(rename_replace(b, a), "a rename replaces the file there");
     check(list_files(dir, files) && files.size() == 1 && find(files, "a.bin") && find(files, "a.bin")->bytes == 100,

@@ -460,7 +460,7 @@ bool list_files(const std::string& dir, std::vector<DirFile>& out) {
         f.mtime = (int64_t) std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
         out.push_back(std::move(f));
     }
-    return true;
+    return !ec;   // a failed increment ends the loop with `ec` set
 }
 
 bool rename_replace(const std::string& from, const std::string& to) {
