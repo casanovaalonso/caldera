@@ -6,6 +6,7 @@ gguf-py cannot open these files: its quantization enum has no type 42 (`Q2_0`). 
 from __future__ import annotations
 
 import dataclasses
+import os
 import pathlib
 import struct
 from typing import Any
@@ -86,10 +87,11 @@ class GGUFFile:
 
     # ------------------------------------------------------------------ internals
     def _parse(self, fh) -> None:
-        magic = struct.unpack("<I", fh.read(4))[0]
+        self._size = os.fstat(fh.fileno()).st_size
+        magic = struct.unpack("<I", self._take(fh, 4))[0]
         if magic != GGUF_MAGIC:
             raise ValueError(f"{self.path.name}: not a GGUF file (magic {magic:#x})")
-        self.version, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
+        self.version, n_tensors, n_kv = struct.unpack("<IQQ", self._take(fh, 20))
         if self.version != 3:
             raise ValueError(f"{self.path.name}: GGUF v{self.version}, this reader handles v3")
         for _ in range(n_kv):
@@ -97,42 +99,55 @@ class GGUFFile:
             self.metadata[key], self.meta_types[key] = self._value(fh)
         for _ in range(n_tensors):
             name = self._str(fh)
-            (n_dims,) = struct.unpack("<I", fh.read(4))
-            shape = list(struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims)))
-            type_id, offset = struct.unpack("<IQ", fh.read(12))
+            (n_dims,) = struct.unpack("<I", self._take(fh, 4))
+            if not 1 <= n_dims <= 4:
+                raise ValueError(f"{self.path.name}: {name} has {n_dims} dimensions")
+            shape = list(struct.unpack(f"<{n_dims}Q", self._take(fh, 8 * n_dims)))
+            type_id, offset = struct.unpack("<IQ", self._take(fh, 12))
             self.tensors.append(TensorInfo(name, shape, type_id,
                                            GGML_TYPES.get(type_id, f"type{type_id}"), offset))
         align = self.metadata.get("general.alignment")
         if isinstance(align, int) and align:
+            if align < 0:
+                raise ValueError(f"{self.path.name}: general.alignment is {align}")
             self.alignment = align
         pos = fh.tell()
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
 
+    def _take(self, fh, n: int) -> bytes:
+        """The next `n` bytes. A length past the end of the file is refused before it is allocated."""
+        raw = fh.read(n) if n <= self._size else b""
+        if len(raw) != n:
+            raise ValueError(f"{self.path.name}: truncated, its header runs past the end of the file")
+        return raw
+
     def _str(self, fh) -> str:
-        (n,) = struct.unpack("<Q", fh.read(8))
-        return fh.read(n).decode("utf-8", "replace")
+        (n,) = struct.unpack("<Q", self._take(fh, 8))
+        return self._take(fh, n).decode("utf-8", "replace")
 
     def _value(self, fh):
         """The next metadata value, with the type the file declares it as. A reader that keeps only the value
         loses that: `gguf_writer.GGUFWriter.add` then infers i64 for every int, which Basalt's loader accepts and
         llama.cpp's does not (`key general.file_type has wrong type i64 but expected type u32`)."""
-        (t,) = struct.unpack("<I", fh.read(4))
+        (t,) = struct.unpack("<I", self._take(fh, 4))
+        if t not in GGUF_META:
+            raise ValueError(f"{self.path.name}: unknown metadata value type {t}")
         name, size = GGUF_META[t]
         if name == "string":
             return self._str(fh), name
         if name == "array":
-            (et,) = struct.unpack("<I", fh.read(4))
-            (count,) = struct.unpack("<Q", fh.read(8))
+            et, count = struct.unpack("<IQ", self._take(fh, 12))
+            if GGUF_META.get(et, ("array",))[0] == "array":
+                raise ValueError(f"{self.path.name}: metadata array of value type {et}, which this reader does not take")
             ename, esize = GGUF_META[et]
             if ename == "string":
                 return [self._str(fh) for _ in range(count)], "array:string"
             fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
                    "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[ename]
-            raw = fh.read(esize * count)
-            return list(struct.unpack(f"<{count}{fmt}", raw)), "array:" + ename
+            return list(struct.unpack(f"<{count}{fmt}", self._take(fh, esize * count))), "array:" + ename
         fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
                "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[name]
-        return struct.unpack(f"<{fmt}", fh.read(size))[0], name
+        return struct.unpack(f"<{fmt}", self._take(fh, size))[0], name
 
     # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:

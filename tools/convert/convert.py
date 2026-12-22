@@ -226,7 +226,7 @@ def check_dspark(path: Path) -> None:
         die(f"missing input: {path}")
     try:
         g = GGUFFile(path)
-    except (ValueError, KeyError, struct.error) as e:
+    except ValueError as e:
         die(f"{path}: {e}")
     if g.metadata.get("general.architecture") != "dflash":
         die(f"{path} is not a DSpark (dflash) drafter GGUF")
@@ -861,7 +861,10 @@ def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
 def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
-    return GGUFFile(first_gguf).metadata.get("general.architecture")
+    try:
+        return GGUFFile(first_gguf).metadata.get("general.architecture")
+    except ValueError as e:
+        die(str(e))
 
 
 def source_tensors(model: S.SourceModel, own_sections=()):
