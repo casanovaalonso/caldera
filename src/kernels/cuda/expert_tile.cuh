@@ -353,98 +353,65 @@ __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* r
             const uint32_t* up = reinterpret_cast<const uint32_t*>(blk + 4 + 16 * l_h);
             return {*reinterpret_cast<const uint16_t*>(blk + 2 * l_h), up[0], up[1], up[2], up[3]};
         };
-        auto decode_nvfp4_half = [&](const Nvfp4Half& d, uint32_t (&p0)[8], uint32_t (&p1)[8]) {
-            const uint32_t s0 = s_ue4m3_lut[d.sc & 0x7Fu];
-            const uint32_t s1 = s_ue4m3_lut[(d.sc >> 8) & 0x7Fu];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                p0[j]     = hmul2_u(s_e2m1_lut[(d.u0 >> (8 * j)) & 0xFFu], s0);
-                p0[4 + j] = hmul2_u(s_e2m1_lut[(d.u1 >> (8 * j)) & 0xFFu], s0);
-                p1[j]     = hmul2_u(s_e2m1_lut[(d.u2 >> (8 * j)) & 0xFFu], s1);
-                p1[4 + j] = hmul2_u(s_e2m1_lut[(d.u3 >> (8 * j)) & 0xFFu], s1);
-            }
-        };
         Nvfp4Half cur = load_nvfp4_half(0, 0);
         __syncthreads();
 #pragma unroll 1
         for (int q = 0; q < C::KC; ++q) {
             const int q_nxt = q + C::NS - 1;
             const bool has_nxt = (q_nxt < C::KC);
-            uint4 abuf[AS];
-            if (has_nxt) {
-#pragma unroll
-                for (int k = 0; k < AS; ++k) {
-                    if (aoff[k] != ~0u) {
-                        abuf[k] = *reinterpret_cast<const uint4*>(X + aoff[k] + q_nxt * kChunk);
-                    }
-                }
-            }
+            if (has_nxt) load_a(q_nxt, q_nxt % C::NS);
             const uint8_t* A = smem + (q % C::NS) * C::SLOT + C::W_SLOT;
-#pragma unroll
+#pragma unroll 1
             for (int h = 0; h < 2; ++h) {
                 Nvfp4Half nxt;
                 const bool has_w_nxt = (h == 0) || (q + 1 < C::KC);
                 if (has_w_nxt) nxt = load_nvfp4_half(h == 0 ? q : q + 1, h ^ 1);
-                uint32_t p0[8], p1[8];
-                decode_nvfp4_half(cur, p0, p1);
+                const uint32_t s0 = s_ue4m3_lut[cur.sc & 0x7Fu];
+                const uint32_t s1 = s_ue4m3_lut[(cur.sc >> 8) & 0x7Fu];
 #pragma unroll
-                for (int half_m = 0; half_m < 2; ++half_m) {
-                    uint4 bv[NP][4];
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t w0_m = (m < 2) ? cur.u0 : cur.u1;
+                    const uint32_t w1_m = (m < 2) ? cur.u2 : cur.u3;
+                    const int sh = (m & 1) ? 16 : 0;
+                    const uint32_t e0 = hmul2_u(s_e2m1_lut[(w0_m >> sh) & 0xFFu], s0);
+                    const uint32_t o0 = hmul2_u(s_e2m1_lut[(w0_m >> (sh + 8)) & 0xFFu], s0);
+                    const uint32_t e1 = hmul2_u(s_e2m1_lut[(w1_m >> sh) & 0xFFu], s1);
+                    const uint32_t o1 = hmul2_u(s_e2m1_lut[(w1_m >> (sh + 8)) & 0xFFu], s1);
+                    const uint32_t pe0 = __shfl_xor(e0, 16, 32);
+                    const uint32_t pe1 = __shfl_xor(e1, 16, 32);
+                    const uint32_t po0 = __shfl_xor(o0, 16, 32);
+                    const uint32_t po1 = __shfl_xor(o1, 16, 32);
+                    uint32_t au[8];
+                    au[0] = l_h ? pe0 : e0;
+                    au[1] = l_h ? pe1 : e1;
+                    au[2] = l_h ? e0 : pe0;
+                    au[3] = l_h ? e1 : pe1;
+                    au[4] = l_h ? po0 : o0;
+                    au[5] = l_h ? po1 : o1;
+                    au[6] = l_h ? o0 : po0;
+                    au[7] = l_h ? o1 : po1;
 #pragma unroll
                     for (int np = 0; np < NP; ++np) {
                         const int nb0 = 2 * np;
                         const bool has_pair = (nb0 + 1 < NB);
                         const int t_col = has_pair ? (nb0 * 8 + l_r) : (nb0 * 8 + (l_r & 7));
-                        const uint8_t* ar = A + t_col * C::AST + 128 * h + 16 * half_m;
+                        const uint8_t* ar = A + t_col * C::AST + 128 * h + 8 * m;
+                        uint32_t bu[8];
 #pragma unroll
-                        for (int s = 0; s < 4; ++s) bv[np][s] = *reinterpret_cast<const uint4*>(ar + 32 * s);
-                    }
-#pragma unroll
-                    for (int sub = 0; sub < 2; ++sub) {
-                        const int m = 2 * half_m + sub;
-                        const uint32_t e0 = p0[2 * m], e1 = p1[2 * m];
-                        const uint32_t o0 = p0[2 * m + 1], o1 = p1[2 * m + 1];
-                        const uint32_t pe0 = __shfl_xor(e0, 16, 32);
-                        const uint32_t pe1 = __shfl_xor(e1, 16, 32);
-                        const uint32_t po0 = __shfl_xor(o0, 16, 32);
-                        const uint32_t po1 = __shfl_xor(o1, 16, 32);
-                        uint32_t au[8];
-                        au[0] = l_h ? pe0 : e0;
-                        au[1] = l_h ? pe1 : e1;
-                        au[2] = l_h ? e0 : pe0;
-                        au[3] = l_h ? e1 : pe1;
-                        au[4] = l_h ? po0 : o0;
-                        au[5] = l_h ? po1 : o1;
-                        au[6] = l_h ? o0 : po0;
-                        au[7] = l_h ? o1 : po1;
-#pragma unroll
-                        for (int np = 0; np < NP; ++np) {
-                            uint32_t bu[8];
-#pragma unroll
-                            for (int s = 0; s < 4; ++s) {
-                                bu[s] = sub ? bv[np][s].z : bv[np][s].x;
-                                bu[4 + s] = sub ? bv[np][s].w : bv[np][s].y;
-                            }
-                            basalt::gpu::wmma_v16f16 va, vb;
-                            __builtin_memcpy(&va, au, 32);
-                            __builtin_memcpy(&vb, bu, 32);
-                            wacc[np][m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, wacc[np][m]);
+                        for (int s_i = 0; s_i < 4; ++s_i) {
+                            const uint2 b2 = *reinterpret_cast<const uint2*>(ar + 32 * s_i);
+                            bu[s_i] = b2.x;
+                            bu[4 + s_i] = b2.y;
                         }
+                        basalt::gpu::wmma_v16f16 va, vb;
+                        __builtin_memcpy(&va, au, 32);
+                        __builtin_memcpy(&vb, bu, 32);
+                        wacc[np][m] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, vb, wacc[np][m]);
                     }
                 }
                 if (has_w_nxt) cur = nxt;
             }
-            if (has_nxt) {
-                uint8_t* as = smem + (q_nxt % C::NS) * C::SLOT + C::W_SLOT;
-#pragma unroll
-                for (int k = 0; k < AS; ++k) {
-                    const int id = tid + C::NT * k;
-                    if (aoff[k] != ~0u) {
-                        *reinterpret_cast<uint4*>(as + (id >> 4) * C::AST + 16 * (id & 15)) = abuf[k];
-                    }
-                }
-                __syncthreads();
-            }
+            if (has_nxt) __syncthreads();
         }
     } else {
         __shared__ float s_e4m3_lut[256];
@@ -468,104 +435,73 @@ __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* r
             for (int j = 0; j < 8; ++j) r.u[j] = up[j];
             return r;
         };
-        auto decode_mxfp8_16 = [&](const uint32_t* q, float s, uint32_t (&p)[8]) {
-            const uint32_t w0 = q[0], w1 = q[1], w2 = q[2], w3 = q[3];
-            const uint32_t xs[4] = {__byte_perm(w0, w2, 0x5140), __byte_perm(w0, w2, 0x7362),
-                                    __byte_perm(w1, w3, 0x5140), __byte_perm(w1, w3, 0x7362)};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t v = xs[k];
-                const __nv_bfloat162 b0 =
-                    __floats2bfloat162_rn(s_e4m3_lut[v & 0xFFu] * s, s_e4m3_lut[(v >> 8) & 0xFFu] * s);
-                const __nv_bfloat162 b1 =
-                    __floats2bfloat162_rn(s_e4m3_lut[(v >> 16) & 0xFFu] * s, s_e4m3_lut[v >> 24] * s);
-                p[2 * k]     = *reinterpret_cast<const uint32_t*>(&b0);
-                p[2 * k + 1] = *reinterpret_cast<const uint32_t*>(&b1);
-            }
-        };
         Mxfp8Half cur = load_mxfp8_half(0, 0);
         __syncthreads();
 #pragma unroll 1
         for (int q = 0; q < C::KC; ++q) {
             const int q_nxt = q + C::NS - 1;
             const bool has_nxt = (q_nxt < C::KC);
-            uint4 abuf[AS];
-            if (has_nxt) {
-#pragma unroll
-                for (int k = 0; k < AS; ++k) {
-                    if (aoff[k] != ~0u) {
-                        abuf[k] = *reinterpret_cast<const uint4*>(X + aoff[k] + q_nxt * kChunk);
-                    }
-                }
-            }
+            if (has_nxt) load_a(q_nxt, q_nxt % C::NS);
             const uint8_t* A = smem + (q % C::NS) * C::SLOT + C::W_SLOT;
-#pragma unroll
+#pragma unroll 1
             for (int h = 0; h < 2; ++h) {
                 Mxfp8Half nxt;
                 const bool has_w_nxt = (h == 0) || (q + 1 < C::KC);
                 if (has_w_nxt) nxt = load_mxfp8_half(h == 0 ? q : q + 1, h ^ 1);
                 const float s = ue8m0_f32(cur.sc);
-                uint32_t p0[8], p1[8];
-                decode_mxfp8_16(cur.u, s, p0);
-                decode_mxfp8_16(cur.u + 4, s, p1);
 #pragma unroll
-                for (int half_m = 0; half_m < 2; ++half_m) {
-                    uint4 bv[NP][4];
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t perm = (m & 1) ? 0x7362u : 0x5140u;
+                    const int wi = (m < 2) ? 0 : 1;
+                    const uint32_t v0 = __byte_perm(cur.u[wi], cur.u[wi + 2], perm);
+                    const uint32_t v1 = __byte_perm(cur.u[4 + wi], cur.u[6 + wi], perm);
+                    const __nv_bfloat162 b0e =
+                        __floats2bfloat162_rn(s_e4m3_lut[v0 & 0xFFu] * s, s_e4m3_lut[(v0 >> 8) & 0xFFu] * s);
+                    const __nv_bfloat162 b0o =
+                        __floats2bfloat162_rn(s_e4m3_lut[(v0 >> 16) & 0xFFu] * s, s_e4m3_lut[v0 >> 24] * s);
+                    const __nv_bfloat162 b1e =
+                        __floats2bfloat162_rn(s_e4m3_lut[v1 & 0xFFu] * s, s_e4m3_lut[(v1 >> 8) & 0xFFu] * s);
+                    const __nv_bfloat162 b1o =
+                        __floats2bfloat162_rn(s_e4m3_lut[(v1 >> 16) & 0xFFu] * s, s_e4m3_lut[v1 >> 24] * s);
+                    const uint32_t e0 = *reinterpret_cast<const uint32_t*>(&b0e);
+                    const uint32_t o0 = *reinterpret_cast<const uint32_t*>(&b0o);
+                    const uint32_t e1 = *reinterpret_cast<const uint32_t*>(&b1e);
+                    const uint32_t o1 = *reinterpret_cast<const uint32_t*>(&b1o);
+                    const uint32_t pe0 = __shfl_xor(e0, 16, 32);
+                    const uint32_t pe1 = __shfl_xor(e1, 16, 32);
+                    const uint32_t po0 = __shfl_xor(o0, 16, 32);
+                    const uint32_t po1 = __shfl_xor(o1, 16, 32);
+                    uint32_t au[8];
+                    au[0] = l_h ? pe0 : e0;
+                    au[1] = l_h ? pe1 : e1;
+                    au[2] = l_h ? e0 : pe0;
+                    au[3] = l_h ? e1 : pe1;
+                    au[4] = l_h ? po0 : o0;
+                    au[5] = l_h ? po1 : o1;
+                    au[6] = l_h ? o0 : po0;
+                    au[7] = l_h ? o1 : po1;
 #pragma unroll
                     for (int np = 0; np < NP; ++np) {
                         const int nb0 = 2 * np;
                         const bool has_pair = (nb0 + 1 < NB);
                         const int t_col = has_pair ? (nb0 * 8 + l_r) : (nb0 * 8 + (l_r & 7));
-                        const uint8_t* ar = A + t_col * C::AST + 128 * h + 16 * half_m;
+                        const uint8_t* ar = A + t_col * C::AST + 128 * h + 8 * m;
+                        uint32_t bu[8];
 #pragma unroll
-                        for (int s_i = 0; s_i < 4; ++s_i) bv[np][s_i] = *reinterpret_cast<const uint4*>(ar + 32 * s_i);
-                    }
-#pragma unroll
-                    for (int sub = 0; sub < 2; ++sub) {
-                        const int m = 2 * half_m + sub;
-                        const uint32_t e0 = p0[2 * m], e1 = p1[2 * m];
-                        const uint32_t o0 = p0[2 * m + 1], o1 = p1[2 * m + 1];
-                        const uint32_t pe0 = __shfl_xor(e0, 16, 32);
-                        const uint32_t pe1 = __shfl_xor(e1, 16, 32);
-                        const uint32_t po0 = __shfl_xor(o0, 16, 32);
-                        const uint32_t po1 = __shfl_xor(o1, 16, 32);
-                        uint32_t au[8];
-                        au[0] = l_h ? pe0 : e0;
-                        au[1] = l_h ? pe1 : e1;
-                        au[2] = l_h ? e0 : pe0;
-                        au[3] = l_h ? e1 : pe1;
-                        au[4] = l_h ? po0 : o0;
-                        au[5] = l_h ? po1 : o1;
-                        au[6] = l_h ? o0 : po0;
-                        au[7] = l_h ? o1 : po1;
-#pragma unroll
-                        for (int np = 0; np < NP; ++np) {
-                            uint32_t bu[8];
-#pragma unroll
-                            for (int s_i = 0; s_i < 4; ++s_i) {
-                                bu[s_i] = sub ? bv[np][s_i].z : bv[np][s_i].x;
-                                bu[4 + s_i] = sub ? bv[np][s_i].w : bv[np][s_i].y;
-                            }
-                            basalt::gpu::wmma_v16bf16 va, vb;
-                            __builtin_memcpy(&va, au, 32);
-                            __builtin_memcpy(&vb, bu, 32);
-                            wacc[np][m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, wacc[np][m]);
+                        for (int s_i = 0; s_i < 4; ++s_i) {
+                            const uint2 b2 = *reinterpret_cast<const uint2*>(ar + 32 * s_i);
+                            bu[s_i] = b2.x;
+                            bu[4 + s_i] = b2.y;
                         }
+                        basalt::gpu::wmma_v16bf16 va, vb;
+                        __builtin_memcpy(&va, au, 32);
+                        __builtin_memcpy(&vb, bu, 32);
+                        wacc[np][m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, wacc[np][m]);
                     }
                 }
                 if (has_w_nxt) cur = nxt;
             }
-            if (has_nxt) {
-                uint8_t* as = smem + (q_nxt % C::NS) * C::SLOT + C::W_SLOT;
-#pragma unroll
-                for (int k = 0; k < AS; ++k) {
-                    const int id = tid + C::NT * k;
-                    if (aoff[k] != ~0u) {
-                        *reinterpret_cast<uint4*>(as + (id >> 4) * C::AST + 16 * (id & 15)) = abuf[k];
-                    }
-                }
-                __syncthreads();
-            }
+            if (has_nxt) __syncthreads();
         }
     }
 #else
