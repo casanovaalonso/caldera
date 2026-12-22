@@ -6,8 +6,8 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODELS = ("qwen4exp", "deepseek41", "qwen35", "hy4flash", "inkling2", "ernie55", "glm5next")
-NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+MODELS = ("qwen4exp", "deepseek41", "qwen35", "hy4flash", "inkling2", "ernie55", "glm5next", "gemma4", "mistral5", "museglimmer")
+NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|gemma4|mistral5|museglimmer|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
 
@@ -78,6 +78,7 @@ fail("shared code names a model or its token ids", hits)
 # A model's widths in shared code: what a name check cannot see. Each allowed file says why.
 WIDTHS = re.compile(r"\b(2560|10240|1382400|1,382,400)\b|\bFF = 640\b|\b48 ?[x*] ?512\b")
 WIDTH_OK = {
+    "include/basalt/model/flag_defaults.hpp": "2560 MiB, a RAM floor",
     "include/basalt/program/options.hpp": "2560 MiB, a RAM floor",
     "src/program/cli/help.cpp": "2560 MiB, a RAM floor",
     "src/kernels/cuda/gu2.cuh": "a shared kernel's instance for this width; other widths take the other path",
