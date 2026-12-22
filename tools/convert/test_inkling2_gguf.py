@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -310,6 +311,31 @@ class Inkling2GgufTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("layer 1 gate_up experts are Q2_0", r.stderr)
             self.assertFalse(out.exists())
+
+    @needs_regex
+    def test_a_source_that_disagrees_with_its_header_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src, out = td / "tiny.gguf", td / "tiny.basalt"
+            _write_synthetic_inkling2_gguf(src, "BF16")
+            raw = src.read_bytes()
+            ff = b"inkling2_loop.expert_feed_forward_length" + struct.pack("<I", 4)
+            cases = {
+                "experts of another width": (raw.replace(ff + struct.pack("<I", 64), ff + struct.pack("<I", 32)),
+                                             "layer 0 gate_up experts: 32768 bytes, expected 2 x 8192"),
+                "a tensor past the end": (raw[:-1], "truncated tensor blk.1.loop_q_ctrl_down.weight"),
+                "a missing key": (raw.replace(b"attention.qk_clip", b"attention.qk_none"),
+                                  "missing GGUF metadata key inkling2_loop.attention.qk_clip"),
+            }
+            for label, (data, want) in cases.items():
+                with self.subTest(label):
+                    self.assertNotEqual(data, raw)
+                    src.write_bytes(data)
+                    r = self._run_convert(src, out)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(want, r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                    self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

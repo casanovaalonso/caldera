@@ -277,10 +277,10 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     try:
         paths = source_paths(a.gguf)
-    except S.ConvertError as e:
+        shards = [GGUFFile(p) for p in paths]
+        S.check_split(shards)
+    except (S.ConvertError, ValueError) as e:
         die(str(e))
-
-    shards = [GGUFFile(p) for p in paths]
     src_kv = shards[0].metadata
     src_arch = src_kv.get("general.architecture", "")
     if src_arch not in ("inkling2_loop", "inkling2"):
@@ -303,6 +303,9 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         pstr = str(sh.path)
         for ti in sh.tensors:
             foff = sh.data_start + ti.offset
+            nbytes = ti.expected_bytes()
+            if nbytes is not None and foff + nbytes > sh.path.stat().st_size:
+                die(f"{sh.path.name}: truncated tensor {ti.name}")
             em = EXPERT_RE.match(ti.name)
             if em:
                 layer, kind = int(em.group(1)), em.group(2)
@@ -316,6 +319,8 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                 form = _target_form(dname, ti.type_name)
             except S.ConvertError as e:
                 die(str(e))
+            if nbytes is None:
+                die(f"{sh.path.name}: {ti.name} is {ti.type_name} {ti.shape}, which has no whole size")
             gguf_items.append((dname, pstr, ti, foff, form))
 
     # Validate expert layers & determine target expert type
@@ -335,12 +340,11 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             for kind, t in (("gate_up", gt), ("down", dt)):
                 if t != sample_type:
                     die(f"layer {l} {kind} experts are {t}; a {sample_type} source must be {sample_type} throughout")
-            layer_types.append((gt, dt, 0, 0))
-            continue
-        for kind, t, allowed in (("gate_up", gt, STORED_GATE_UP_TYPES), ("down", dt, STORED_DOWN_TYPES)):
-            if t not in allowed:
-                die(f"layer {l} {kind} experts are {t}; quantized inkling2 {kind} experts must be one of "
-                    f"{', '.join(sorted(allowed))}")
+        else:
+            for kind, t, allowed in (("gate_up", gt, STORED_GATE_UP_TYPES), ("down", dt, STORED_DOWN_TYPES)):
+                if t not in allowed:
+                    die(f"layer {l} {kind} experts are {t}; quantized inkling2 {kind} experts must be one of "
+                        f"{', '.join(sorted(allowed))}")
         try:
             gu_eb, dn_eb = 2 * inter * _row_bytes(gt, hidden), hidden * _row_bytes(dt, inter)
         except S.ConvertError as e:
@@ -358,7 +362,10 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     else:
         expert_type = experts_gu[0][1].type_id
 
-    kv = _map_kv(src_kv, name, expert_type)
+    try:
+        kv = _map_kv(src_kv, name, expert_type)
+    except S.ConvertError as e:
+        die(str(e))
     base = ModelFile(a.sections_from) if a.sections_from else None
     mmproj = pathlib.Path(a.mmproj) if a.mmproj else None
     if mmproj and not mmproj.is_file():
