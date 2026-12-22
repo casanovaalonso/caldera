@@ -7,6 +7,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/weights.hpp"
 #include "basalt/log.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -1051,6 +1052,28 @@ void pinned_fallback(const TestFile& f) {
     std::filesystem::remove(path, ec);
 }
 
+// a dense index row that is copied as it is has one size: with two, the read runs past the row in the arena or leaves
+// its tail unset
+void copied_row_sizes(const TestFile& f) {
+    const std::string index = f.path + ".index";
+    struct Sizes { int src, dst; };
+    for (const Sizes s : {Sizes{64, 64}, Sizes{128, 64}, Sizes{32, 64}}) {
+        std::ofstream(index, std::ios::binary) << "# align 64 pool 64 tensors 1\nw 0 2 0 " << s.src << " 0 " << s.dst
+                                               << " 16 1 0 0 1 0 0 0 0 0 0 0\n";
+        PackFiles pack;
+        pack.index = FileRange(index);
+        pack.files[0] = FileRange(f.path);
+        std::vector<uint8_t> arena(64);
+        LoadPlan plan;
+        WeightTable table;
+        std::string err;
+        const bool ok = table.load(pack, arena.data(), arena.size(), err, nullptr, false, &plan);
+        check(ok == (s.src == s.dst), "copied row: loads only when both sizes agree");
+    }
+    std::error_code ec;
+    std::filesystem::remove(index, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1073,6 +1096,7 @@ int main() {
     device(f);
     pinned_fallback(f);
     cards_first(f);
+    copied_row_sizes(f);
     std::printf("loader_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }
