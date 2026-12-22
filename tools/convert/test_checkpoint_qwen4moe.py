@@ -258,6 +258,14 @@ class Bf16ExpertsTest(unittest.TestCase):
         tail = np.frombuffer(per[ex.blob * 2 - S.NVFP4_TAIL:ex.blob * 2], "<f4")
         self.assertEqual(tail[1], s2)
 
+    def test_an_expert_stats_file_cut_short_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "stats.npz"
+            np.savez(p, x2_0=np.ones((2, 32)))
+            p.write_bytes(p.read_bytes()[:-30])
+            with self.assertRaisesRegex(S.ConvertError, "--expert-stats .*stats.npz"):
+                C.expert_stats(str(p), 1, 2, 32, 32)
+
     def test_expert_stats_weigh_each_column(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
