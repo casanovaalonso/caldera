@@ -90,6 +90,22 @@ class Migrate(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", f.read(12), 8)[0], 1)
         self.assertFalse((self.t / "again.basalt.partial").exists())
 
+    def test_a_changed_section_is_refused(self):
+        out = self.t / "new.basalt"
+        for name in ("mtp/dense", "meta"):
+            with self.subTest(name):
+                self._write_v1(self.v1, self.sections)
+                off, size = ModelFile(str(self.v1), versions=(1, 2)).section(name)
+                with open(self.v1, "r+b") as f:
+                    f.seek(off)
+                    raw = f.read(size)
+                    f.seek(off)
+                    f.write(raw.replace(b"0.95", b"0.15") if name == "meta" else bytes([raw[0] ^ 1]) + raw[1:])
+                with self.assertRaises(SystemExit) as c:
+                    M.migrate(self.v1, out)
+                self.assertIn(f"section {name}: its bytes do not match the SHA-256", str(c.exception))
+                self.assertEqual([p.name for p in self.t.iterdir()], ["old.basalt"])
+
     def _write_v1(self, path: Path, sections: list[tuple[str, bytes]]) -> None:
         saved, model_file.VERSION = model_file.VERSION, 1
         try:

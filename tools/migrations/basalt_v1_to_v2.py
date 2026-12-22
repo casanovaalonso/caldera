@@ -56,6 +56,8 @@ def migrate(src: Path, out: Path) -> None:
         die(str(e))
     if old.version != 1:
         die(f"{src} is .basalt version {old.version}; this script reads version 1")
+    if not old.verify("meta"):
+        die(f"section meta: its bytes do not match the SHA-256 in {src}'s table")
     meta = json.loads(old.read("meta"))
     partial = Path(str(out) + ".partial")
     partial.unlink(missing_ok=True)
