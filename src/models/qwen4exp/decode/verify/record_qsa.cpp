@@ -106,8 +106,16 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
                                  (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, cs);
         stamp(l, 7);
-        dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
-        dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (kernels::dense_tc_pair_supported(wk->native_type, wv->native_type, (int) N) &&
+            ((uintptr_t) wk->native_data & 15) == 0 && ((uintptr_t) wv->native_data & 15) == 0 &&
+            ((int) (NKV * HD) & 7) == 0) {
+            kernels::dense_tc_pair(wk->native_type, wk->native_data, v_.kcur_, (int) (NKV * HD),
+                                   wv->native_type, wv->native_data, v_.vcur_, (int) (NKV * HD),
+                                   v_.xq_, (int) N, n, cs);
+        } else {
+            dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+            dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        }
         kv_post(kv_post_args(), cs);
         stamp(l, 8);
         stamp(l, 9);

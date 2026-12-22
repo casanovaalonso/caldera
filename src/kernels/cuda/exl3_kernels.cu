@@ -1517,9 +1517,26 @@ __device__ __forceinline__ void band_rows_pair_t1_gfx11(const uint32_t* __restri
     }
 }
 
-template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 16 : 4) exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a) {
-    alignas(16) __shared__ float part[NWARP][16];
+constexpr int kExl3MidCntCap = 16 * 32;   // up to 16 entries * 32 Hadamard blocks (nf <= 4096)
+constexpr int kExl3OutCntCap = 16 * 64;   // up to 16 entries * 64 Hadamard blocks (ne <= 8192)
+__device__ unsigned g_exl3_mid_cnt[kExl3MidCntCap];
+__device__ unsigned g_exl3_out_cnt[kExl3OutCntCap];
+
+struct Exl3FusedEpilogue {
+    ActRef ha;
+    float* final_out;
+    float swiglu_limit;
+};
+
+template<int NWARP, int EPILOGUE = 0>
+__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 16 : 4)
+exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a, Exl3FusedEpilogue ep = {}) {
+    alignas(16) __shared__ union {
+        float part[NWARP][16];
+        float sm[kHad];
+    } sh;
+    __shared__ float smax[4];
+    __shared__ int s_last;
     const int bands = a.n_out / 16, m = (int) blockIdx.x / bands, band = (int) blockIdx.x % bands, kt_n = a.n_in / 16;
     const ActRef xm{a.x.hi + (size_t) m * a.cap * a.n_in, a.x.lo + (size_t) m * a.cap * a.n_in,
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
@@ -1545,14 +1562,66 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 16 : 4) exl3_pair_row
         const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[gi] + moff) + bwords;
         const bool more_groups = gi + (int) gridDim.y < ng;
         for (int e = e0; e < e1; ++e) {
-            if (n <= 42) band_rows_pair_t1_gfx11<1>(tiles, n, mult, mask0, mask1, b0, b1, xm, (size_t) e, a.n_in, part[warp], lane);
-            else band_rows_pair_t1_gfx11<2>(tiles, n, mult, mask0, mask1, b0, b1, xm, (size_t) e, a.n_in, part[warp], lane);
+            if (n <= 42) band_rows_pair_t1_gfx11<1>(tiles, n, mult, mask0, mask1, b0, b1, xm, (size_t) e, a.n_in, sh.part[warp], lane);
+            else band_rows_pair_t1_gfx11<2>(tiles, n, mult, mask0, mask1, b0, b1, xm, (size_t) e, a.n_in, sh.part[warp], lane);
             __syncthreads();
             if (warp == 0 && lane < 16) {
                 float s = 0.f;
 #pragma unroll
-                for (int w = 0; w < NWARP; ++w) s += part[w][lane];
+                for (int w = 0; w < NWARP; ++w) s += sh.part[w][lane];
                 om[(size_t) e * a.n_out + (size_t) band * 16 + lane] = s;
+            }
+            if constexpr (EPILOGUE == 1 && NWARP == 4) {
+                const int had_blk = band >> 3;
+                const int n_had = a.n_out / kHad;
+                const int slot = e * n_had + had_blk;
+                if (warp == 0 && lane == 0) {
+                    __threadfence();
+                    const unsigned prev = __hip_atomic_fetch_add(&g_exl3_mid_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    s_last = (prev == 15u) ? 1 : 0;
+                    if (prev == 15u) {
+                        __hip_atomic_store(&g_exl3_mid_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+                __syncthreads();
+                if (s_last) {
+                    const int tx = (int) threadIdx.x;
+                    const int i = had_blk * kHad + tx;
+                    const volatile float* vout = a.out;
+                    const __half* vec = (const __half*) (a.grp_ptr[gi] + (size_t) d.vec_off);
+                    float gv = fwht128(vout[(size_t) e * a.n_out + i], sh.sm, (unsigned) tx) * __half2float(vec[a.n_in + i]);
+                    float uv = fwht128(vout[((size_t) a.cap + e) * a.n_out + i], sh.sm, (unsigned) tx) *
+                               __half2float(vec[2 * a.n_in + a.n_out + i]);
+                    if (ep.swiglu_limit > 0.f) {
+                        gv = fminf(gv, ep.swiglu_limit);
+                        uv = fmaxf(fminf(uv, ep.swiglu_limit), -ep.swiglu_limit);
+                    }
+                    const float h = (gv / (1.f + expf(-gv))) * uv;
+                    split128(fwht128(h * __half2float(vec[2 * (a.n_in + a.n_out) + i]), sh.sm, (unsigned) tx),
+                             smax, ep.ha, (size_t) e, a.n_out, (unsigned) had_blk, (unsigned) tx);
+                }
+            } else if constexpr (EPILOGUE == 2 && NWARP == 4) {
+                const int had_blk = band >> 3;
+                const int n_had = a.n_out / kHad;
+                const int slot = e * n_had + had_blk;
+                if (warp == 0 && lane == 0) {
+                    __threadfence();
+                    const unsigned prev = __hip_atomic_fetch_add(&g_exl3_out_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                    s_last = (prev == 7u) ? 1 : 0;
+                    if (prev == 7u) {
+                        __hip_atomic_store(&g_exl3_out_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+                __syncthreads();
+                if (s_last) {
+                    const int tx = (int) threadIdx.x;
+                    const int i = had_blk * kHad + tx;
+                    const volatile float* vout = a.out;
+                    const __half* svh = (const __half*) (a.grp_ptr[gi] + (size_t) d.vec_off) +
+                                        2 * (a.n_out + a.n_in) + a.n_in;
+                    ep.final_out[(size_t) a.ent_dst[e] * a.n_out + i] =
+                        fwht128(vout[(size_t) e * a.n_out + i], sh.sm, (unsigned) tx) * __half2float(svh[i]);
+                }
             }
             if (e + 1 < e1 || more_groups) __syncthreads();
         }
@@ -2221,6 +2290,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
         (long long) cap_entries);
+    bool fused_mid = false;
     {
         PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
                         (long long) cap_entries, 2, ne, nf, 0};
@@ -2229,9 +2299,17 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #if defined(__HIPCC__)
         const bool use_t1 = (cap_entries <= 16) && exl3_is_gfx11_device();
         if (use_t1) {
-            if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<4>, grid, dim3(32 * 4), 0, s, a);
-            else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<5>, grid, dim3(32 * 5), 0, s, a);
-            else launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+            if (nb % 4 == 0 && (int) cap_entries * (nf / kHad) <= kExl3MidCntCap) {
+                Exl3FusedEpilogue ep{ha, nullptr, swiglu_limit};
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<4, 1>, grid, dim3(32 * 4), 0, s, a, ep);
+                fused_mid = true;
+            } else if (nb % 4 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<4, 0>, grid, dim3(32 * 4), 0, s, a, Exl3FusedEpilogue{});
+            } else if (nb % 5 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<5, 0>, grid, dim3(32 * 5), 0, s, a, Exl3FusedEpilogue{});
+            } else {
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<8, 0>, grid, dim3(32 * 8), 0, s, a, Exl3FusedEpilogue{});
+            }
         } else
 #endif
         {
@@ -2240,9 +2318,12 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
             else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
         }
     }
-    launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf, (long long) cap_entries,
-               swiglu_limit);
+    if (!fused_mid) {
+        launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf, (long long) cap_entries,
+                   swiglu_limit);
+    }
+    bool fused_out = false;
     {
         PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
                         (long long) cap_entries, 1, nf, ne, 1};
@@ -2251,9 +2332,17 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
 #if defined(__HIPCC__)
         const bool use_t1 = (cap_entries <= 16) && exl3_is_gfx11_device();
         if (use_t1) {
-            if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<4>, grid, dim3(32 * 4), 0, s, d);
-            else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<5>, grid, dim3(32 * 5), 0, s, d);
-            else launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+            if (nb % 4 == 0 && (int) cap_entries * (ne / kHad) <= kExl3OutCntCap) {
+                Exl3FusedEpilogue ep{{}, out, 0.f};
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<4, 2>, grid, dim3(32 * 4), 0, s, d, ep);
+                fused_out = true;
+            } else if (nb % 4 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<4, 0>, grid, dim3(32 * 4), 0, s, d, Exl3FusedEpilogue{});
+            } else if (nb % 5 == 0) {
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<5, 0>, grid, dim3(32 * 5), 0, s, d, Exl3FusedEpilogue{});
+            } else {
+                launch_pdl(exl3_pair_rows_v8_dev_t1_kernel<8, 0>, grid, dim3(32 * 8), 0, s, d, Exl3FusedEpilogue{});
+            }
         } else
 #endif
         {
@@ -2262,8 +2351,10 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
             else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
         }
     }
-    launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
+    if (!fused_out) {
+        launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
+    }
     check("exl3_expert_grouped_v8_dev");
 }
 

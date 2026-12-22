@@ -423,6 +423,346 @@ hip_hc_down_inject_fast_kernel(const std::uint16_t* __restrict__ xn,
 }
 
 __device__ unsigned g_hip_q8_cnt[kHipWidth / 32];
+__device__ unsigned g_hip_cn_done = 0u;
+__device__ unsigned g_hip_dn_done = 0u;
+__device__ unsigned g_hip_cn_exit = 0u;
+
+// Fused T == 1 combine_norm + down_inject + up_mix (+ optional q8_1) persistent kernel for gfx11.
+// Requires gridDim.x <= max_resident_blocks (checked on host before launch).
+// Eliminates 2 kernel launches per HC transition (162 launches/token) and all q8_1 atomic fences.
+__global__ void __launch_bounds__(256)
+hip_hc_combine_down_inject_t1_kernel(HipInputs in,
+                                     std::uint16_t* __restrict__ xn,
+                                     const std::uint8_t* __restrict__ down_codes,
+                                     const std::uint16_t* __restrict__ down_scales,
+                                     const std::uint16_t* __restrict__ w_inject,
+                                     const std::uint8_t* __restrict__ up_codes,
+                                     const std::uint16_t* __restrict__ up_scales,
+                                     float* __restrict__ lo_out,
+                                     float* __restrict__ inject_out,
+                                     float* __restrict__ mixed_out,
+                                     HipQ81Block* __restrict__ xq_out,
+                                     int down_blocks) {
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float s_wsum[8];
+#if !BASALT_HIP_HW_FP8 && defined(BASALT_HIP_GFX11)
+    __shared__ float s_e4m3_lut[256];
+    s_e4m3_lut[tid] = hip_e4m3_to_f32_alu((std::uint8_t) tid);
+#endif
+
+    // Phase 0: blocks 0..3 run combine_norm for streams s = 0..3 (T == 1, t == 0).
+    if ((int) blockIdx.x < kHipStreams) {
+        const int s = (int) blockIdx.x;
+        const std::int64_t row = s;
+        const float gate = in.mode != 0 ? 2.0f * hip_sigmoid(in.inj_prev[row] * 0.25f) : 0.0f;
+
+        const float4* Rp = reinterpret_cast<const float4*>(in.R + row * kHipWidth);
+        const int i0 = tid;
+        const int i1 = tid + 256;
+        float4 v0 = Rp[i0];
+        float4 v1 = Rp[i1];
+        if (in.mode == 1) {
+            const float4* Bp = reinterpret_cast<const float4*>(in.bo);
+            const float4 b0 = Bp[i0], b1 = Bp[i1];
+            v0.x = fmaf(b0.x, gate, v0.x); v0.y = fmaf(b0.y, gate, v0.y);
+            v0.z = fmaf(b0.z, gate, v0.z); v0.w = fmaf(b0.w, gate, v0.w);
+            v1.x = fmaf(b1.x, gate, v1.x); v1.y = fmaf(b1.y, gate, v1.y);
+            v1.z = fmaf(b1.z, gate, v1.z); v1.w = fmaf(b1.w, gate, v1.w);
+        } else if (in.mode == 2) {
+            const float* pbase = in.c_parts;
+            const float* w = in.c_w;
+            const float4* p0 = reinterpret_cast<const float4*>(pbase);
+            float4 b0 = p0[i0], b1 = p0[i1];
+            const float w0 = w[0];
+            b0.x *= w0; b0.y *= w0; b0.z *= w0; b0.w *= w0;
+            b1.x *= w0; b1.y *= w0; b1.z *= w0; b1.w *= w0;
+            for (int j = 1; j < in.c_k; ++j) {
+                const float wj = w[j];
+                const float4* pj = reinterpret_cast<const float4*>(pbase + (std::int64_t) j * kHipWidth);
+                const float4 c0 = pj[i0], c1 = pj[i1];
+                b0.x = fmaf(c0.x, wj, b0.x); b0.y = fmaf(c0.y, wj, b0.y);
+                b0.z = fmaf(c0.z, wj, b0.z); b0.w = fmaf(c0.w, wj, b0.w);
+                b1.x = fmaf(c1.x, wj, b1.x); b1.y = fmaf(c1.y, wj, b1.y);
+                b1.z = fmaf(c1.z, wj, b1.z); b1.w = fmaf(c1.w, wj, b1.w);
+            }
+            if (in.c_shared != nullptr) {
+                const float4* sp = reinterpret_cast<const float4*>(in.c_shared);
+                const float4 s0 = sp[i0], s1 = sp[i1];
+                b0.x += s0.x; b0.y += s0.y; b0.z += s0.z; b0.w += s0.w;
+                b1.x += s1.x; b1.y += s1.y; b1.z += s1.z; b1.w += s1.w;
+            }
+            v0.x = fmaf(b0.x, gate, v0.x); v0.y = fmaf(b0.y, gate, v0.y);
+            v0.z = fmaf(b0.z, gate, v0.z); v0.w = fmaf(b0.w, gate, v0.w);
+            v1.x = fmaf(b1.x, gate, v1.x); v1.y = fmaf(b1.y, gate, v1.y);
+            v1.z = fmaf(b1.z, gate, v1.z); v1.w = fmaf(b1.w, gate, v1.w);
+        }
+        if (in.mode != 0 && in.R_out != nullptr) {
+            float4* Rop = reinterpret_cast<float4*>(in.R_out + row * kHipWidth);
+            Rop[i0] = v0;
+            Rop[i1] = v1;
+        }
+
+        float sum = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w
+                  + v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+        sum = hip_warp32_sum(sum);
+        if (lane == 0) s_wsum[warp] = sum;
+        __syncthreads();
+        if (warp == 0) {
+            float tot = lane < 8 ? s_wsum[lane] : 0.0f;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+            if (lane == 0) s_wsum[0] = rsqrtf(tot / (float) kHipWidth + in.eps);
+        }
+        __syncthreads();
+        const float inv = s_wsum[0];
+
+        const float4* Wp = reinterpret_cast<const float4*>(in.w_norm + (std::int64_t) s * kHipWidth);
+        const float4 g0 = Wp[i0], g1 = Wp[i1];
+        uint2* Xp = reinterpret_cast<uint2*>(xn + row * kHipWidth);
+        uint2 o0, o1;
+        o0.x = (std::uint32_t) hip_f32_to_bf16_rn(v0.x * inv * g0.x) | ((std::uint32_t) hip_f32_to_bf16_rn(v0.y * inv * g0.y) << 16);
+        o0.y = (std::uint32_t) hip_f32_to_bf16_rn(v0.z * inv * g0.z) | ((std::uint32_t) hip_f32_to_bf16_rn(v0.w * inv * g0.w) << 16);
+        o1.x = (std::uint32_t) hip_f32_to_bf16_rn(v1.x * inv * g1.x) | ((std::uint32_t) hip_f32_to_bf16_rn(v1.y * inv * g1.y) << 16);
+        o1.y = (std::uint32_t) hip_f32_to_bf16_rn(v1.z * inv * g1.z) | ((std::uint32_t) hip_f32_to_bf16_rn(v1.w * inv * g1.w) << 16);
+        Xp[i0] = o0;
+        Xp[i1] = o1;
+
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            __hip_atomic_fetch_add(&g_hip_cn_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
+    // Wait until all 4 streams have published xn (and LUT init is visible in this block).
+    if (tid == 0) {
+        while (__hip_atomic_load(&g_hip_cn_done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned) kHipStreams) {
+        }
+    }
+    __syncthreads();
+
+    // Hoist all 32 BF16 elements of xn owned by this thread once into registers.
+    const uint4* xp0 = reinterpret_cast<const uint4*>(xn + tid * 16);
+    const uint4* xp1 = reinterpret_cast<const uint4*>(xn + (tid + 256) * 16);
+    const uint4 x0_0 = xp0[0], x1_0 = xp0[1];
+    const uint4 x0_1 = xp1[0], x1_1 = xp1[1];
+
+    // Phase 1: persistent loop over down_codes rows (0..255) and inject rows (256..259).
+    for (int b = (int) blockIdx.x; b < down_blocks; b += (int) gridDim.x) {
+        float acc = 0.0f;
+        if (b < kHipRank) {
+            const int row = b;
+            const uint4* w16 = reinterpret_cast<const uint4*>(down_codes + (std::size_t) row * kHipTotal);
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+            using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+            const v4u32 pv0 = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(w16 + tid));
+            const v4u32 pv1 = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(w16 + tid + 256));
+            const uint4 pks[2] = {make_uint4(pv0[0], pv0[1], pv0[2], pv0[3]),
+                                  make_uint4(pv1[0], pv1[1], pv1[2], pv1[3])};
+#else
+            const uint4 pks[2] = {w16[tid], w16[tid + 256]};
+#endif
+            const uint4 xs0[2] = {x0_0, x0_1};
+            const uint4 xs1[2] = {x1_0, x1_1};
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const std::uint32_t ws[4] = {pks[it].x, pks[it].y, pks[it].z, pks[it].w};
+                float wf[16];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const std::uint32_t p = ws[q];
+#if BASALT_HIP_HW_FP8
+                    hip_e4m3x4_to_f32(p, wf[q * 4 + 0], wf[q * 4 + 1], wf[q * 4 + 2], wf[q * 4 + 3]);
+#elif defined(BASALT_HIP_GFX11)
+                    wf[q * 4 + 0] = s_e4m3_lut[p & 0xffu];
+                    wf[q * 4 + 1] = s_e4m3_lut[(p >> 8) & 0xffu];
+                    wf[q * 4 + 2] = s_e4m3_lut[(p >> 16) & 0xffu];
+                    wf[q * 4 + 3] = s_e4m3_lut[p >> 24];
+#else
+                    wf[q * 4 + 0] = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
+                    wf[q * 4 + 1] = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
+                    wf[q * 4 + 2] = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 16) & 0xffu));
+                    wf[q * 4 + 3] = hip_e4m3_to_f32_alu((std::uint8_t) (p >> 24));
+#endif
+                }
+                const uint4 x0 = xs0[it];
+                const uint4 x1 = xs1[it];
+                acc = fmaf(wf[0], hip_bf16_to_f32((std::uint16_t) (x0.x & 0xffffu)), acc);
+                acc = fmaf(wf[1], hip_bf16_to_f32((std::uint16_t) (x0.x >> 16)), acc);
+                acc = fmaf(wf[2], hip_bf16_to_f32((std::uint16_t) (x0.y & 0xffffu)), acc);
+                acc = fmaf(wf[3], hip_bf16_to_f32((std::uint16_t) (x0.y >> 16)), acc);
+                acc = fmaf(wf[4], hip_bf16_to_f32((std::uint16_t) (x0.z & 0xffffu)), acc);
+                acc = fmaf(wf[5], hip_bf16_to_f32((std::uint16_t) (x0.z >> 16)), acc);
+                acc = fmaf(wf[6], hip_bf16_to_f32((std::uint16_t) (x0.w & 0xffffu)), acc);
+                acc = fmaf(wf[7], hip_bf16_to_f32((std::uint16_t) (x0.w >> 16)), acc);
+                acc = fmaf(wf[8], hip_bf16_to_f32((std::uint16_t) (x1.x & 0xffffu)), acc);
+                acc = fmaf(wf[9], hip_bf16_to_f32((std::uint16_t) (x1.x >> 16)), acc);
+                acc = fmaf(wf[10], hip_bf16_to_f32((std::uint16_t) (x1.y & 0xffffu)), acc);
+                acc = fmaf(wf[11], hip_bf16_to_f32((std::uint16_t) (x1.y >> 16)), acc);
+                acc = fmaf(wf[12], hip_bf16_to_f32((std::uint16_t) (x1.z & 0xffffu)), acc);
+                acc = fmaf(wf[13], hip_bf16_to_f32((std::uint16_t) (x1.z >> 16)), acc);
+                acc = fmaf(wf[14], hip_bf16_to_f32((std::uint16_t) (x1.w & 0xffffu)), acc);
+                acc = fmaf(wf[15], hip_bf16_to_f32((std::uint16_t) (x1.w >> 16)), acc);
+            }
+            const float ws = hip_warp32_sum(acc);
+            if (lane == 0) s_wsum[warp] = ws;
+            __syncthreads();
+            if (tid == 0) {
+                const float s = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]
+                              + s_wsum[4] + s_wsum[5] + s_wsum[6] + s_wsum[7];
+                const float z = s * (hip_bf16_to_f32(down_scales[row]) * 0.25f);
+                lo_out[row] = z * hip_sigmoid(z);
+            }
+            __syncthreads();
+        } else {
+            const int row = b - kHipRank;
+            if (w_inject != nullptr && row < kHipStreams) {
+                const uint4* w8 = reinterpret_cast<const uint4*>(w_inject + (std::size_t) row * kHipTotal);
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int j = tid + it * 256;
+                    const uint4 wp = w8[j];
+                    const uint4 xp = *reinterpret_cast<const uint4*>(xn + j * 8);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.x & 0xffffu)), hip_bf16_to_f32((std::uint16_t) (xp.x & 0xffffu)), acc);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.x >> 16)),     hip_bf16_to_f32((std::uint16_t) (xp.x >> 16)),     acc);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.y & 0xffffu)), hip_bf16_to_f32((std::uint16_t) (xp.y & 0xffffu)), acc);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.y >> 16)),     hip_bf16_to_f32((std::uint16_t) (xp.y >> 16)),     acc);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.z & 0xffffu)), hip_bf16_to_f32((std::uint16_t) (xp.z & 0xffffu)), acc);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.z >> 16)),     hip_bf16_to_f32((std::uint16_t) (xp.z >> 16)),     acc);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.w & 0xffffu)), hip_bf16_to_f32((std::uint16_t) (xp.w & 0xffffu)), acc);
+                    acc = fmaf(hip_bf16_to_f32((std::uint16_t) (wp.w >> 16)),     hip_bf16_to_f32((std::uint16_t) (xp.w >> 16)),     acc);
+                }
+                const float ws = hip_warp32_sum(acc);
+                if (lane == 0) s_wsum[warp] = ws;
+                __syncthreads();
+                if (tid == 0) {
+                    const float s = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3]
+                                  + s_wsum[4] + s_wsum[5] + s_wsum[6] + s_wsum[7];
+                    inject_out[row] = s;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Wait until all blocks finish Phase 1 (lo_out is complete in global memory).
+    if (tid == 0) {
+        __threadfence();
+        __hip_atomic_fetch_add(&g_hip_dn_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        while (__hip_atomic_load(&g_hip_dn_done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < gridDim.x) {
+        }
+    }
+    __syncthreads();
+
+    // Phase 2: up_mix (+ optional q8_1) reusing s_e4m3_lut already in LDS.
+    // Each block owns whole 32-column q8_1 blocks (2 iterations x 16 half-warps), avoiding global q8_1 atomics.
+    if ((int) blockIdx.x < (kHipWidth / 32)) {
+        const int hw = tid >> 4;   // 0..15 = column within 16-col half
+        const int hl = tid & 15;   // 0..15 = 16-byte chunk along kHipRank (256)
+        const int k = hl * 16;
+        const float4* lp = reinterpret_cast<const float4*>(lo_out + k);
+        const float4 ls[4] = {lp[0], lp[1], lp[2], lp[3]};
+        __shared__ float s_mix[32];
+
+        auto hw16_sum = [](float v) -> float {
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            return v;
+        };
+
+        for (int ib = (int) blockIdx.x; ib < (kHipWidth / 32); ib += (int) gridDim.x) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int col = ib * 32 + half * 16 + hw;
+                uint4 pks[kHipStreams];
+#pragma unroll
+                for (int s = 0; s < kHipStreams; ++s) {
+                    const int n = s * kHipWidth + col;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+                    using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+                    const v4u32 pv = __builtin_nontemporal_load(
+                        reinterpret_cast<const v4u32*>(up_codes + (std::size_t) n * kHipRank) + hl);
+                    pks[s] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#else
+                    pks[s] = reinterpret_cast<const uint4*>(up_codes + (std::size_t) n * kHipRank)[hl];
+#endif
+                }
+                float g[kHipStreams];
+#pragma unroll
+                for (int s = 0; s < kHipStreams; ++s) {
+                    const int n = s * kHipWidth + col;
+                    const std::uint32_t ws[4] = {pks[s].x, pks[s].y, pks[s].z, pks[s].w};
+                    float a = 0.0f;
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const std::uint32_t p = ws[q];
+                        float wf0, wf1, wf2, wf3;
+#if BASALT_HIP_HW_FP8
+                        hip_e4m3x4_to_f32(p, wf0, wf1, wf2, wf3);
+#elif defined(BASALT_HIP_GFX11)
+                        wf0 = s_e4m3_lut[p & 0xffu];
+                        wf1 = s_e4m3_lut[(p >> 8) & 0xffu];
+                        wf2 = s_e4m3_lut[(p >> 16) & 0xffu];
+                        wf3 = s_e4m3_lut[p >> 24];
+#else
+                        wf0 = hip_e4m3_to_f32_alu((std::uint8_t) (p & 0xffu));
+                        wf1 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 8) & 0xffu));
+                        wf2 = hip_e4m3_to_f32_alu((std::uint8_t) ((p >> 16) & 0xffu));
+                        wf3 = hip_e4m3_to_f32_alu((std::uint8_t) (p >> 24));
+#endif
+                        a = (q == 0) ? (wf0 * ls[0].x) : fmaf(wf0, ls[q].x, a);
+                        a = fmaf(wf1, ls[q].y, a);
+                        a = fmaf(wf2, ls[q].z, a);
+                        a = fmaf(wf3, ls[q].w, a);
+                    }
+                    const float sum = hw16_sum(a);
+                    if (hl == 0) {
+                        const float scale = hip_bf16_to_f32(up_scales[n]);
+                        const float x = hip_bf16_to_f32(xn[n]);
+                        g[s] = __fmul_rn(x, hip_sigmoid(sum * scale));
+                    }
+                }
+                if (hl == 0) {
+                    const float mv = 0.25f * (((g[0] + g[1]) + g[2]) + g[3]);
+                    mixed_out[col] = mv;
+                    s_mix[half * 16 + hw] = mv;
+                }
+            }
+            if (xq_out != nullptr) {
+                __syncthreads();
+                if (tid < 32) {
+                    const float xi = s_mix[tid];
+                    float amax = fabsf(xi);
+                    float sum = xi;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                    }
+                    const float d = q8_1_finite(amax / 127.0f);
+                    const std::int8_t q = q8_1_quant(xi, d, amax);
+                    xq_out[ib].qs[tid] = q;
+                    if (tid == 0) xq_out[ib].ds = q8_1_ds(d, sum);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Last block to exit resets all counters before the next launch begins.
+    if (tid == 0) {
+        if (__hip_atomic_fetch_add(&g_hip_cn_exit, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+            __hip_atomic_store(&g_hip_cn_done, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&g_hip_dn_done, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&g_hip_cn_exit, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
 
 __global__ void __launch_bounds__(128)
 hip_hc_up_mix_t1_q8_kernel(const std::uint16_t* __restrict__ xn,
@@ -1250,6 +1590,32 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
 
     (void) cudaGetLastError();
     const int n_tiles = (a.T + kHipTileT - 1) / kHipTileT;
+    if (a.T == 1 && sc.is_gfx11) {
+        static int fused_grid[64] = {};
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && fused_grid[dev] == 0) {
+            cudaDeviceProp prop{};
+            int max_active = 0;
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_active, hip_hc_combine_down_inject_t1_kernel, 256, 0) == cudaSuccess &&
+                max_active >= 1 && prop.multiProcessorCount >= kHipStreams) {
+                const int cap = prop.multiProcessorCount * (max_active > 2 ? 2 : max_active);
+                fused_grid[dev] = cap < (kHipRank + kHipStreams) ? cap : (kHipRank + kHipStreams);
+            } else {
+                fused_grid[dev] = -1;
+            }
+        }
+        if (dev >= 0 && dev < 64 && fused_grid[dev] >= kHipStreams) {
+            const int down_blocks = kHipRank + (a.w_inject != nullptr ? kHipStreams : 0);
+            const unsigned g = (unsigned) (fused_grid[dev] < down_blocks ? fused_grid[dev] : down_blocks);
+            hip_hc_combine_down_inject_t1_kernel<<<dim3(g, 1u, 1u), dim3(256u), 0, stream>>>(
+                in, sc.xn, down.codes, down.scales, a.w_inject, up.codes, up.scales, sc.lo,
+                a.w_inject != nullptr ? a.inject_out : nullptr, a.mixed,
+                reinterpret_cast<HipQ81Block*>(a.xq), down_blocks);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
     hip_hc_combine_norm_kernel<<<dim3(kHipStreams, (unsigned) a.T, 1u), dim3(256u), 0, stream>>>(in, sc.xn);
     switch (a.T) {
         case 1: launch_hip_down_up<1>(sc, down, up, a, n_tiles, stream); break;

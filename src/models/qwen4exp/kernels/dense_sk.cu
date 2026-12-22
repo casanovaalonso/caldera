@@ -748,16 +748,17 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
 }
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-// Persistent T == 1 direct-x kernel for CH == 8: hoists Q8_1 codes and scales into registers once per warp
-// with no codes/dsc LDS staging and no workgroup barrier, preserving exact Chain<8> reduction order.
+// Persistent T == 1 direct-x kernel for CH == 4 and CH == 8: hoists Q8_1 codes and scales into registers once per warp
+// with no codes/dsc LDS staging and no workgroup barrier, preserving exact Chain<CH> reduction order.
 template <int CH, int R = 2>
 __global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                                     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                                                                     const uint8_t* __restrict__ x) {
-    static_assert(CH == 8, "direct T==1 persistent kernel is specialized for CH=8");
+    static_assert(CH == 4 || CH == 8, "direct T==1 persistent kernel is specialized for CH=4 and CH=8");
     using C = Chain<CH>;
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
-    __shared__ int smem_dot[R][NB + (NB >> 5) + 1];
+    constexpr int kSmemCols = (CH == 4) ? 1 : (NB + (NB >> 5) + 1);
+    __shared__ int smem_dot[R][kSmemCols];
     __shared__ float part[R][32];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     x += (size_t) blockIdx.y * NB * kQ81B;
@@ -796,19 +797,35 @@ __global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_
         }
 #pragma unroll
         for (int c = 0; c < CH; ++c) sv[c] += __shfl_xor_sync(0xffffffffu, sv[c], 1);
-        if ((lane & 1) == 0) {
-#pragma unroll
-            for (int c = 0; c < CH; ++c) {
-                const int idx = c * 16 + (lane >> 1);
-                smem_dot[warp][idx + (idx >> 5)] = sv[c];
-            }
-        }
-        __syncwarp();
         int dot[NBL];
+        if constexpr (CH == 4) {
+            const int grp = lane >> 3;
+            const int src0 = (lane & 7) * 4;
+            const int src1 = src0 + 2;
+            const int s0_0 = __shfl_sync(0xffffffffu, sv[0], src0);
+            const int s1_0 = __shfl_sync(0xffffffffu, sv[1], src0);
+            const int s2_0 = __shfl_sync(0xffffffffu, sv[2], src0);
+            const int s3_0 = __shfl_sync(0xffffffffu, sv[3], src0);
+            const int s0_1 = __shfl_sync(0xffffffffu, sv[0], src1);
+            const int s1_1 = __shfl_sync(0xffffffffu, sv[1], src1);
+            const int s2_1 = __shfl_sync(0xffffffffu, sv[2], src1);
+            const int s3_1 = __shfl_sync(0xffffffffu, sv[3], src1);
+            dot[0] = (grp == 0) ? s0_0 : (grp == 1) ? s1_0 : (grp == 2) ? s2_0 : s3_0;
+            dot[1] = (grp == 0) ? s0_1 : (grp == 1) ? s1_1 : (grp == 2) ? s2_1 : s3_1;
+        } else {
+            if ((lane & 1) == 0) {
 #pragma unroll
-        for (int k = 0; k < NBL; ++k) {
-            const int idx = lane * NBL + k;
-            dot[k] = smem_dot[warp][idx + (idx >> 5)];
+                for (int c = 0; c < CH; ++c) {
+                    const int idx = c * 16 + (lane >> 1);
+                    smem_dot[warp][idx + (idx >> 5)] = sv[c];
+                }
+            }
+            __syncwarp();
+#pragma unroll
+            for (int k = 0; k < NBL; ++k) {
+                const int idx = lane * NBL + k;
+                dot[k] = smem_dot[warp][idx + (idx >> 5)];
+            }
         }
         float acc = 0.0f;
 #pragma unroll
@@ -842,7 +859,7 @@ __global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_
 template <int T, int CH>
 void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
 #if defined(BASALT_BACKEND_HIP)
-    if constexpr (T == 1 && CH == 8) {
+    if constexpr (T == 1 && (CH == 4 || CH == 8)) {
         static int arch_major[64] = {};
         static int sm_count[64] = {};
         int dev = 0;
@@ -855,9 +872,10 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
             }
         }
         if (dev >= 0 && dev < 64 && arch_major[dev] == 11) {
-            constexpr int R = 2;
+            constexpr int R = (CH == 4) ? 4 : 2;
             const int max_blocks = (n0 + n1) / R;
-            const int pers_blocks = sm_count[dev] > 0 ? sm_count[dev] * 4 : max_blocks;
+            const int mult = (CH == 4) ? 8 : 8;
+            const int pers_blocks = sm_count[dev] > 0 ? sm_count[dev] * mult : max_blocks;
             const int grid = max_blocks < pers_blocks ? max_blocks : pers_blocks;
             launch_pdl(dense_sk_t1_direct_kernel<CH, R>, dim3((unsigned) grid, (unsigned) tiles),
                        dim3(R * 32), (size_t) 0, s,

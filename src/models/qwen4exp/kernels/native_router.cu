@@ -52,8 +52,8 @@ __device__ __forceinline__ uint32_t ordered_bits(float v) {
 __device__ __forceinline__ float ordered_float(uint32_t k) { return __uint_as_float((k & 0x80000000u) != 0 ? k ^ 0x80000000u : ~k); }
 // REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
 // one token's selection by one warp (`lane` its lane)
-template <int REG, int KT, bool NORM>
-__device__ __forceinline__ int route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
+template <int REG, int KT, bool NORM, typename LogitPtr = const float* __restrict__>
+__device__ __forceinline__ int route_row(LogitPtr logits, int32_t* __restrict__ ids,
                                          float* __restrict__ weights, int lane) {
     float values[REG];
 #pragma unroll
@@ -651,6 +651,201 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+#if defined(BASALT_BACKEND_HIP)
+namespace {
+__device__ unsigned int g_hip_route_pair_done = 0u;
+
+__device__ __forceinline__ float router_f32_from_bf16(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__device__ __forceinline__ float router_mmvf_warp_scatter4(float (&a)[4]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int off = 16; off >= 4; off >>= 1) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
+    }
+#pragma unroll
+    for (int half = 2; half >= 1; half >>= 1) {
+        const bool up = (lane & half) != 0;
+#pragma unroll
+        for (int i = 0; i < half; ++i) {
+            const float mine = up ? a[i + half] : a[i];
+            const float other = up ? a[i] : a[i + half];
+            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
+        }
+    }
+    return a[0];
+}
+
+template <int REG, int KT, bool NORM>
+__launch_bounds__(256, 2)
+__global__ void hip_router_bf16_pair_plan_t1_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w0,
+                                                    float* __restrict__ y0, int n0, const uint16_t* __restrict__ w1,
+                                                    float* __restrict__ y1, int n_in, int32_t* __restrict__ ids,
+                                                    float* __restrict__ weights, ResidentPlanArgs p) {
+    constexpr int R = 4;
+    const int t = (int) threadIdx.x;
+    const int r0 = (int) blockIdx.x * R;
+    const int n_out = n0 + 1;
+    const uint32_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = min(r0 + r, n_out - 1);
+        wr[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * n_in : w1);
+    }
+    __shared__ float partials[R][32];
+    if (t < 32) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) partials[r][t] = 0.0f;
+    }
+    __syncthreads();
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const int npairs = n_in / 2;
+    if (npairs == 1024) {
+        uint32_t wv[R][4];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r0 + r < n_out) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+#if defined(BASALT_HIP_GFX11)
+                    wv[r][s] = __builtin_nontemporal_load(&wr[r][t + s * 256]);
+#else
+                    wv[r][s] = wr[r][t + s * 256];
+#endif
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) wv[r][s] = 0u;
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float2 in = reinterpret_cast<const float2*>(x)[t + s * 256];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (r0 + r >= n_out) break;
+                const uint32_t weight = wv[r][s];
+                acc[r] = __fmaf_rn(router_f32_from_bf16((uint16_t) weight), in.x, acc[r]);
+                acc[r] = __fmaf_rn(router_f32_from_bf16((uint16_t) (weight >> 16)), in.y, acc[r]);
+            }
+        }
+    } else {
+        for (int pair = t; pair < npairs; pair += 256) {
+            const float2 in = reinterpret_cast<const float2*>(x)[pair];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (r0 + r >= n_out) break;
+#if defined(BASALT_HIP_GFX11)
+                const uint32_t weight = __builtin_nontemporal_load(&wr[r][pair]);
+#else
+                const uint32_t weight = wr[r][pair];
+#endif
+                acc[r] = __fmaf_rn(router_f32_from_bf16((uint16_t) weight), in.x, acc[r]);
+                acc[r] = __fmaf_rn(router_f32_from_bf16((uint16_t) (weight >> 16)), in.y, acc[r]);
+            }
+        }
+    }
+    float sum = router_mmvf_warp_scatter4(acc);
+    if ((t & 31) < R) partials[t & 31][t >> 5] = sum;
+    __syncthreads();
+    if (t < 32) {
+        float pv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) pv[r] = partials[r][t];
+        sum = router_mmvf_warp_scatter4(pv);
+    }
+    if (t < R) {
+        const int g = r0 + t;
+        if (g < n_out) {
+            if (g < n0) y0[g] = sum;
+            else y1[0] = sum;
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    __shared__ int is_last;
+    if (t == 0) {
+        const unsigned int done =
+            __hip_atomic_fetch_add(&g_hip_route_pair_done, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (done + 1u == gridDim.x) {
+            __hip_atomic_store(&g_hip_route_pair_done, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            is_last = 1;
+        } else {
+            is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!is_last) return;
+
+    const int warp_id = t >> 5;
+    const int lane = t & 31;
+    if (warp_id == 0) {
+        const int expert = route_row<REG, KT, NORM>(static_cast<const volatile float*>(y0), ids, weights, lane);
+        const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
+        if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[expert], 1u);
+        if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {
+            if (lane == 0) {
+                p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+                if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+            }
+        } else {
+            const long long capx = p.capx;
+            int32_t* counts = p.plan;
+            int32_t* start = p.plan + 4;
+            int32_t* dst = start + capx + 1;
+            int32_t* tok = dst + capx;
+            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+            int32_t* start2 = p.plan + ptr_off + 4 * capx;
+            if (lane < KT) {
+                ptr[lane] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+                start[lane] = lane;
+                dst[lane] = lane;
+                tok[lane] = 0;
+            }
+            if (lane == 0) {
+                start[KT] = KT;
+                start2[0] = KT;
+                counts[0] = KT;
+                counts[1] = KT;
+                counts[2] = 0;
+            }
+        }
+    } else if (p.q8_x != nullptr && p.q8_out != nullptr && p.q8_n_embd > 0) {
+        quantize_q8_1_warps(p.q8_x, p.q8_out, p.q8_n_embd / 32, warp_id - 1, 7, lane);
+    }
+}
+}   // namespace
+
+void native_router_bf16_pair_plan_t1(const float* x, const uint16_t* w_router, float* logits, int n_expert,
+                                     const uint16_t* w_gate, float* gate_out, int n_in, int32_t* ids, float* weights,
+                                     int k, bool norm, const ResidentPlanArgs& plan, void* stream) {
+    if (!stream || !x || !w_router || !w_gate || !gate_out || (n_in & 1) != 0 || n_in <= 0 ||
+        !valid(logits, (size_t) n_expert * 4) || !valid(ids, (size_t) k * 4) || !valid(weights, (size_t) k * 4) ||
+        plan.plan == nullptr || plan.res == nullptr)
+        throw std::invalid_argument("native router (bf16 pair plan t1): invalid arguments");
+    const dim3 grid((unsigned) ((n_expert + 1 + 3) / 4));
+    const dim3 block(256);
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (n_expert == 256 && k == 8) {
+        if (norm) hip_router_bf16_pair_plan_t1_kernel<8, 8, true><<<grid, block, 0, cs>>>(x, w_router, logits, n_expert, w_gate, gate_out, n_in, ids, weights, plan);
+        else      hip_router_bf16_pair_plan_t1_kernel<8, 8, false><<<grid, block, 0, cs>>>(x, w_router, logits, n_expert, w_gate, gate_out, n_in, ids, weights, plan);
+    } else if (n_expert == 512 && k == 10) {
+        if (norm) hip_router_bf16_pair_plan_t1_kernel<16, 10, true><<<grid, block, 0, cs>>>(x, w_router, logits, n_expert, w_gate, gate_out, n_in, ids, weights, plan);
+        else      hip_router_bf16_pair_plan_t1_kernel<16, 10, false><<<grid, block, 0, cs>>>(x, w_router, logits, n_expert, w_gate, gate_out, n_in, ids, weights, plan);
+    } else {
+        throw std::invalid_argument("native router (bf16 pair plan t1): unsupported experts/picks");
+    }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
+
 void route_prior_top10(const float* logits, const ResidentTabs& held, float lambda, int32_t* ids, float* weights, int n_tok,
                        unsigned long long* counts, void* stream) {
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
