@@ -391,9 +391,9 @@ __global__ void __launch_bounds__(128) hip_i8row_shexp_t1_kernel(
         }
     }
 
+    __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence();
         __hip_atomic_fetch_add(&g_hip_shexp_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         while (__hip_atomic_load(&g_hip_shexp_done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < gridDim.x) {
         }

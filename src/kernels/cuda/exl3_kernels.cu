@@ -1575,12 +1575,14 @@ exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a, Exl3FusedEpilogue ep = {}) {
                 const int had_blk = band >> 3;
                 const int n_had = a.n_out / kHad;
                 const int slot = e * n_had + had_blk;
-                if (warp == 0 && lane == 0) {
+                if (warp == 0) {
                     __threadfence();
-                    const unsigned prev = __hip_atomic_fetch_add(&g_exl3_mid_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-                    s_last = (prev == 15u) ? 1 : 0;
-                    if (prev == 15u) {
-                        __hip_atomic_store(&g_exl3_mid_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    if (lane == 0) {
+                        const unsigned prev = __hip_atomic_fetch_add(&g_exl3_mid_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                        s_last = (prev == 15u) ? 1 : 0;
+                        if (prev == 15u) {
+                            __hip_atomic_store(&g_exl3_mid_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        }
                     }
                 }
                 __syncthreads();
@@ -1604,12 +1606,14 @@ exl3_pair_rows_v8_dev_t1_kernel(PairV8DevArgs a, Exl3FusedEpilogue ep = {}) {
                 const int had_blk = band >> 3;
                 const int n_had = a.n_out / kHad;
                 const int slot = e * n_had + had_blk;
-                if (warp == 0 && lane == 0) {
+                if (warp == 0) {
                     __threadfence();
-                    const unsigned prev = __hip_atomic_fetch_add(&g_exl3_out_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-                    s_last = (prev == 7u) ? 1 : 0;
-                    if (prev == 7u) {
-                        __hip_atomic_store(&g_exl3_out_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    if (lane == 0) {
+                        const unsigned prev = __hip_atomic_fetch_add(&g_exl3_out_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                        s_last = (prev == 7u) ? 1 : 0;
+                        if (prev == 7u) {
+                            __hip_atomic_store(&g_exl3_out_cnt[slot], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        }
                     }
                 }
                 __syncthreads();
@@ -1710,13 +1714,13 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         }
 #if defined(__HIPCC__)
         if constexpr (EPILOGUE == 1 && NWARP == 4) {
-            // band_entries_pair_dyn writes om from threads < 16*nc across warps; sync before releasing the atomic.
+            // band_entries_pair_dyn writes om from threads < 16*nc across warps; fence and sync before releasing.
+            __threadfence();
             __syncthreads();
             const int had_blk = band >> 3;
             const int n_had = a.n_out / kHad;
             const int slot = e0 * n_had + had_blk;
             if (threadIdx.x == 0) {
-                __threadfence();
                 const unsigned prev =
                     __hip_atomic_fetch_add(&g_exl3_mid_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
                 s_last = (prev == 15u) ? 1 : 0;
@@ -1748,12 +1752,12 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
             }
             if (more_groups) __syncthreads();
         } else if constexpr (EPILOGUE == 2 && NWARP == 4) {
+            __threadfence();
             __syncthreads();
             const int had_blk = band >> 3;
             const int n_had = a.n_out / kHad;
             const int slot = e0 * n_had + had_blk;
             if (threadIdx.x == 0) {
-                __threadfence();
                 const unsigned prev =
                     __hip_atomic_fetch_add(&g_exl3_out_cnt[slot], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
                 s_last = (prev == 7u) ? 1 : 0;

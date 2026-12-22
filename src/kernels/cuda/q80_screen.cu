@@ -238,6 +238,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     // the block walks tiles blockIdx.x, + gridDim.x, ...: the columns' staging below is done once for all of them, and the next
     // tile's weights are read while this one is scored
     int tile = (int) blockIdx.x;
+#if !defined(__HIPCC__)
     uint4 w[NW];
     uint32_t s[NW];
     if (tile < n_tiles) {
@@ -248,6 +249,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
             s[j] = __ldcs(sc + base + (size_t) j * 32);
         }
     }
+#endif
     pdl_wait();
     for (int i = tid; i < nc * NB; i += 128) {
         const int c = i / NB, b = i % NB;
@@ -267,6 +269,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
     __syncthreads();
     const int r = lane >> 2, t = lane & 3;
     for (; tile < n_tiles; tile += (int) gridDim.x) {
+#if !defined(__HIPCC__)
         uint4 wn[NW];
         uint32_t sn[NW];
         const bool more = tile + (int) gridDim.x < n_tiles;
@@ -278,19 +281,33 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
                 sn[j] = __ldcs(sc + base + (size_t) j * 32);
             }
         }
+#else
+        const size_t tile_base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+#endif
             float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
     #pragma unroll
         for (int cg = 0; cg < kTopGroups; ++cg)
     #pragma unroll
             for (int a4 = 0; a4 < 4; ++a4)
                 for (int i = 0; i < 2; ++i) acc[cg][a4][i][0] = acc[cg][a4][i][1] = 0.0f;
+#if defined(__HIPCC__)
+    #pragma unroll 1
+#else
     #pragma unroll
+#endif
         for (int j = 0; j < NW; ++j) {
+#if defined(__HIPCC__)
+            const uint4 wj = __ldcs(wq + tile_base + (size_t) j * 32);
+            const uint32_t sj = __ldcs(sc + tile_base + (size_t) j * 32);
+#else
+            const uint4 wj = w[j];
+            const uint32_t sj = s[j];
+#endif
             const int w4 = warp * NW + j;
     #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int g = 2 * w4 + h;
-                const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
+                const uint32_t wa = h ? wj.z : wj.x, wb = h ? wj.w : wj.y;
                 uint32_t a[2][4];
                 float sg[2][2];
     #pragma unroll
@@ -301,7 +318,7 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
                         const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
                         a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
                         a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
-                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
+                        const uint32_t sw = __shfl_sync(0xffffffffu, sj, src);
                         sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
                     }
     #pragma unroll
@@ -363,8 +380,10 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
             if (lane < kTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
         }
         __syncthreads();   // the next tile's red[] writes follow this tile's reads
+#if !defined(__HIPCC__)
 #pragma unroll
         for (int j = 0; j < NW; ++j) { w[j] = more ? wn[j] : w[j]; s[j] = more ? sn[j] : s[j]; }
+#endif
     }
 }
 

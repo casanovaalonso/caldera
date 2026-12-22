@@ -47,10 +47,15 @@ constexpr int kLatent = 512;    ///< the value width and the keys' first dims
 struct NoScales {};
 
 constexpr int kScoreRows = kChunk / (kThreads / 32);   // rows per warp
+#if defined(__HIPCC__)
+constexpr int kScoreKeys = 1;                          // keys scored per read of the query (keeps HB=16 in VGPRs)
+constexpr int kPvBatch = 8;
+#else
 constexpr int kScoreKeys = 4;                          // keys scored per read of the query
 // Rows whose loads are in flight together. The batch also sets the size of the unrolled weighted sum, which keeps the
 // kernel's code within what the instruction cache holds at launch.
 constexpr int kPvBatch = 16;
+#endif
 
 // R::RawR where the keys have rope dims (a placeholder where they have none)
 template <class R, bool HasRope> struct RawROf { using T = uint32_t; };

@@ -530,9 +530,9 @@ hip_hc_combine_down_inject_t1_kernel(HipInputs in,
         Xp[i0] = o0;
         Xp[i1] = o1;
 
+        __threadfence();
         __syncthreads();
         if (tid == 0) {
-            __threadfence();
             __hip_atomic_fetch_add(&g_hip_cn_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
@@ -730,10 +730,10 @@ hip_hc_combine_down_inject_t1_kernel(HipInputs in,
                 mixed_out[col] = 0.25f * (((g[0] + g[1]) + g[2]) + g[3]);
             }
             if (xq_out != nullptr) {
+                __threadfence();
                 __syncthreads();
                 const int qb = ib >> 1;
                 if (tid == 0) {
-                    __threadfence();
                     const unsigned prev =
                         __hip_atomic_fetch_add(&g_hip_q8_cnt[qb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
                     s_do_q8 = (prev == 1u) ? 1 : 0;
@@ -861,9 +861,9 @@ hip_hc_up_mix_t1_q8_kernel(const std::uint16_t* __restrict__ xn,
     }
     if (xq_out != nullptr) {
         __shared__ int s_last;
+        __threadfence();
         __syncthreads();
         if (tid == 0) {
-            __threadfence();
             const int ib = d0 >> 5;
             s_last = (atomicInc(&g_hip_q8_cnt[ib], 3u) == 3u) ? 1 : 0;
         }
@@ -1057,10 +1057,10 @@ hip_hc_up_mix_fast_kernel(const std::uint16_t* __restrict__ xn,
     if constexpr (NT >= 2 && NT <= 8) {
         if (xq_out != nullptr) {
             __shared__ int s_q8_last;
+            __threadfence();
             __syncthreads();
             const int qb = (int) blockIdx.x >> 2;
             if (tid == 0) {
-                __threadfence();
                 const unsigned prev =
                     __hip_atomic_fetch_add(&g_hip_q8_cnt[qb], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
                 s_q8_last = (prev == 3u) ? 1 : 0;
