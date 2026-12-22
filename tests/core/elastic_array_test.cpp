@@ -1,6 +1,9 @@
 // core::ElasticArray: growing by steps keeps every byte already backed at its address, zeroes the new bytes, and `growth`
-// names exactly what a grow maps; a trim followed by a grow zeroes again. Needs a CUDA device; skips (77) without one.
+// names exactly what a grow maps; a trim followed by a grow zeroes again. core::PooledKv: a back that fails part of the
+// way maps nothing. Needs a CUDA device; skips (77) without one.
+#include "basalt/core/device.hpp"
 #include "basalt/core/elastic_array.hpp"
+#include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include "basalt/gpu/runtime.hpp"
@@ -78,6 +81,21 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    {   // two caches, room for the first one's growth only: neither keeps memory and the pool has it all back
+        basalt::core::PooledKv kv;
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(step * 64);
+        check(kv.add(gran, 16, err) && kv.add(gran * 2, 16, err), "two caches of a pool");
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        check(basalt::core::device_memory(-1, free_b, total_b, why) && free_b > step * 8, "the free device memory");
+        bool refused = false;
+        check(!kv.back(16, shared, nullptr, refused, err, free_b - step * 6) && !refused, "the second cache's map fails");
+        check(kv.backing() == 0 && kv.backed() == 0 && shared.pool.taken() == 0, "a failed back keeps nothing");
+        check(kv.back(16, shared, nullptr, refused, err) && kv.backing() == shared.pool.taken(), "a later back works");
+        kv.trim(0, shared);
+        check(kv.backing() == 0 && shared.pool.taken() == 0, "trim gives everything back");
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

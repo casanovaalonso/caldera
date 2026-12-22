@@ -118,7 +118,6 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t grow = backed_ == 0 ? unmapped_ : 0;
-    const uint64_t extra = grow;
     for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     if (!shared.pool.take(grow)) {
         refused = true;
@@ -126,16 +125,18 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
               std::to_string(shared.pool.free() >> 20) + " MiB free, " + std::to_string(grow >> 20) + " MiB needed)";
         return false;
     }
-    uint64_t got = 0;
     bool ok = true;
-    for (size_t i = 0; i < arrays_.size() && ok; ++i) {
-        const uint64_t before = arrays_[i]->backed();
+    std::vector<uint64_t> before;
+    for (const auto& a : arrays_) before.push_back(a->backed());
+    for (size_t i = 0; i < arrays_.size() && ok; ++i)
         ok = arrays_[i]->ensure(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()), keep_free, err, stream);
-        got += arrays_[i]->backed() - before;
-    }
-    if (got + extra < grow) shared.pool.give(grow - got - extra);
-    if (!ok) {
-        if (backed_ == 0) shared.pool.give(extra);
+    if (!ok) {   // the arrays that did map go back: trim() releases nothing past `backed_`, which stays
+        uint64_t kept = 0;
+        for (size_t i = 0; i < arrays_.size(); ++i) {
+            if (arrays_[i]->backed() > before[i]) arrays_[i]->trim(before[i]);
+            kept += arrays_[i]->backed() - before[i];
+        }
+        shared.pool.give(grow - kept);
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
         return false;
