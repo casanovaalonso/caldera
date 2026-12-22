@@ -44,6 +44,10 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     if (!choice.error.empty()) { basalt::log::error("basalt", "%s", choice.error.c_str()); return 2; }
     for (const std::string& s : choice.notes) basalt::log::info("basalt", "%s", s.c_str());
     if (!choice.warning.empty()) basalt::log::warn("basalt", "%s", choice.warning.c_str());
+    if (const std::string fixed = bp::check_fixed_view(visible, choice.cards); !fixed.empty()) {
+        basalt::log::error("basalt", "%s", fixed.c_str());
+        return 2;
+    }
     bp::apply_gpus(visible, choice.cards);
     int seen = 0;
     if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {

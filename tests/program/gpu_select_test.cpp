@@ -296,6 +296,7 @@ int main() {
         CHECK(!pick("all", none, "", "", false).error.empty());
         CHECK_STR(pick("", none, "", "", true).error, "gpu: no GPU is visible");
     }
+#if !defined(BASALT_BACKEND_HIP)
     // Under CUDA_VISIBLE_DEVICES the numbers count within its list, and the narrowed list keeps its tokens.
     {
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "1,0");
@@ -313,7 +314,22 @@ int main() {
         }
         basalt::platform::set_env("CUDA_VISIBLE_DEVICES", "-1");
         CHECK(visible_gpus(known).empty() && known);
+        CHECK(check_fixed_view({}, {1, 0}).empty());
     }
+#else
+    // The runtime's list is fixed by then: other cards than the first are refused with the list that selects them.
+    {
+        std::vector<GpuCard> v{card(0, "RX 9070 XT", 12, 0, 640, 16), card(1, "RX 7900 XTX", 11, 0, 960, 24)};
+        v[0].token = "3";
+        CHECK(check_fixed_view(v, {0}).empty() && check_fixed_view(v, {0, 1}).empty());
+        basalt::platform::set_env("HIP_VISIBLE_DEVICES", "3,1");
+        CHECK_STR(check_fixed_view(v, {1, 0}), "gpu 1,0: this process runs the first visible cards in order; start it with "
+                                               "HIP_VISIBLE_DEVICES=1,3 and gpu 0,1");
+        apply_gpus(v, {1});
+        const char* now = std::getenv("HIP_VISIBLE_DEVICES");
+        CHECK_STR(now ? now : "", "1");
+    }
+#endif
     CHECK_STR(gpu_identity(3), "0,1,2");
     if (g_fail) { std::printf("gpu_select_test: %d failures\n", g_fail); return 1; }
     std::printf("gpu_select_test: ok\n");

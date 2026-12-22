@@ -14,6 +14,9 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
+- On AMD cards (HIP), `basalt` itself runs the first visible cards in order: `gpu 1` or `gpu 1,0` is refused with the
+  `CUDA_VISIBLE_DEVICES` (or `HIP_VISIBLE_DEVICES`) value to start it with instead. The server and `basalt-bench` set it
+  for the engine they start.
 - The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
   `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
 - A number past the visible cards or a card listed twice stops the start with an error.

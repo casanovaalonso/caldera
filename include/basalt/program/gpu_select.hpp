@@ -8,7 +8,9 @@
 // Nothing is picked for the user: a setting the run cannot honour is refused with the reason (architecture/multi-gpu.md).
 // Cards are numbered as nvidia-smi numbers them; under CUDA_VISIBLE_DEVICES the numbers count within that list. The
 // choice is made before any CUDA call and narrows CUDA_VISIBLE_DEVICES to the chosen cards, main first, so the engine
-// always runs on device 0 with the rest after it. The decisions are pure functions over a card table.
+// always runs on device 0 with the rest after it. HIP lists the cards through its runtime, which reads its visible list
+// (HIP_VISIBLE_DEVICES, else CUDA_VISIBLE_DEVICES) then and never again: the narrowed list reaches child processes only.
+// The decisions are pure functions over a card table.
 #pragma once
 
 #include <cstdint>
@@ -82,11 +84,16 @@ std::string check_gpu_modes(const GpuChoice& choice, const std::string& model, c
                             const std::vector<GpuCard>& visible = {});
 
 /// The visible cards: CUDA_VISIBLE_DEVICES when set (integers read as nvidia-smi numbers), else every card the NVIDIA
-/// management library lists, with what that library says about each. `known` false: neither was available.
+/// management library lists, with what that library says about each. HIP: the cards its runtime lists. `known` false:
+/// none of these was available.
 std::vector<GpuCard> visible_gpus(bool& known);
 
 /// Narrows this process's CUDA view to `cards` of `visible`, main first; children inherit it. Call before any CUDA call.
 void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& cards);
+
+/// HIP: the refusal of `cards` that are not the first visible ones in order, which this process cannot run on once they
+/// were listed, naming the setting that selects them. Empty otherwise, and always on CUDA.
+std::string check_fixed_view(const std::vector<GpuCard>& visible, const std::vector<int>& cards);
 
 /// The `gpu` value that means "every visible card, in order": what a launcher passes the engine once it narrowed the view.
 std::string gpu_identity(size_t n);
