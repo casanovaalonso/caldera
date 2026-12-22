@@ -41,6 +41,11 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
                     err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
                     return false;
                 }
+                const uint64_t payload = f.file_size() - f.data_start(), bytes = (uint64_t) N * sizeof(float);
+                if (t.offset > payload || bytes > payload - t.offset) {
+                    err = path + ": " + t.name + " lies outside the file";
+                    return false;
+                }
                 const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
                 for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
                 have[(size_t) l] = true;

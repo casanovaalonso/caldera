@@ -427,6 +427,13 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_kv_batch_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_batch_test COMMAND qwen4exp_kv_batch_test)
+  # a control vector whose tensor runs past its file is refused (host only; the upload is replaced)
+  add_executable(qwen4exp_control_vectors_test tests/models/qwen4exp/cli/control_vectors_test.cpp
+                 src/models/qwen4exp/cli/control_vectors.cpp)
+  target_include_directories(qwen4exp_control_vectors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                             ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_control_vectors_test PRIVATE artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_control_vectors_test COMMAND qwen4exp_control_vectors_test)
   # auto-sized batch window row bounds (full-resident vs partial-resident cards, host only)
   add_executable(qwen4exp_window_rows_test tests/models/qwen4exp/load/window_rows_test.cpp)
   target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
