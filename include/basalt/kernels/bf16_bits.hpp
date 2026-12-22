@@ -34,8 +34,7 @@ namespace basalt::kernels {
 /// sign and the top mantissa bits and sets the quiet bit (64 = bit 6 of the bf16).  Every non-NaN input,
 /// infinities included, rounds exactly as before.
 BF16_HD inline uint16_t bf16_from_f32(float f) {
-    uint32_t i;
-    __builtin_memcpy(&i, &f, 4);
+    uint32_t i = __builtin_bit_cast(uint32_t, f);
     if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((i >> 16) | 64u);
     i = (i + ((i >> 16) & 1u) + 0x7FFFu) & 0xFFFF0000u;
     return (uint16_t) (i >> 16);
@@ -43,10 +42,7 @@ BF16_HD inline uint16_t bf16_from_f32(float f) {
 
 /// bf16 bits -> f32.  Exact, and no rounding: the low 16 bits of an f32 are simply zero.
 BF16_HD inline float f32_from_bf16(uint16_t h) {
-    const uint32_t i = (uint32_t) h << 16;
-    float f;
-    __builtin_memcpy(&f, &i, 4);
-    return f;
+    return __builtin_bit_cast(float, (uint32_t) h << 16);
 }
 
 }  // namespace basalt::kernels

@@ -206,7 +206,7 @@ cudaError_t PromptPath::alloc_all() {
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
-        return status == cudaSuccess ? hipErrorUnknown : status;
+        return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     plan_rows_ = 0;
     return staging_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;
@@ -269,11 +269,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
-    const auto savings = [&] {
-        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
-        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
-        return budget > used ? budget - used : 0;
-    };
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
