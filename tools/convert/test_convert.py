@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import re
 import struct
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -242,6 +244,34 @@ class ConvertTest(unittest.TestCase):
             S.publish_pack(second, out, force=False)
         self.assertEqual(ModelFile(str(out)).read("data"), b"first")
         self.assertFalse(first.exists() or second.exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows publishes with a rename")
+    def test_a_pack_is_published_on_a_file_system_without_hard_links(self):
+        out = self.t / "shared.basalt"
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "Operation not permitted")):
+            for data, refused in ((b"first", False), (b"second", True)):
+                partial, w = S.stage_pack(out)
+                w.add_bytes("data", data)
+                w.close()
+                if refused:
+                    with self.assertRaisesRegex(SystemExit, "exists"):
+                        S.publish_pack(partial, out, force=False)
+                else:
+                    S.publish_pack(partial, out, force=False)
+                self.assertFalse(partial.exists())
+                self.assertEqual(ModelFile(str(out)).read("data"), b"first")
+
+    def test_a_finished_pack_outlives_a_failed_publish(self):
+        out = self.t / "shared.basalt"
+        out.write_bytes(b"open in another process")
+        partial, w = S.stage_pack(out)
+        w.add_bytes("data", b"finished")
+        w.close()
+        with mock.patch.object(os, "replace", side_effect=PermissionError(13, "Access is denied")):
+            with self.assertRaisesRegex(SystemExit, re.escape(partial.name)):
+                S.publish_pack(partial, out, force=True)
+        self.assertEqual(out.read_bytes(), b"open in another process")
+        self.assertEqual(ModelFile(str(partial)).read("data"), b"finished")
 
     # ---------------------------------------------------------------- refusals and options
     def test_no_vision_and_overwrite(self):

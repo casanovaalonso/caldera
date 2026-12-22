@@ -47,18 +47,27 @@ def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
 
 
 def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
-    """Publish a complete pack atomically and respect --force even when another writer finished first."""
+    """Publish a complete pack atomically and respect --force even when another writer finished first. A pack that
+    cannot take its name stays under the partial one: it may be hours of work."""
     try:
         if force:
             os.replace(partial, out)
         elif os.name == "nt":
             os.rename(partial, out)             # Windows refuses to replace an existing destination
         else:
-            os.link(partial, out)               # create the destination name only if it is still absent
+            try:
+                os.link(partial, out)           # create the destination name only if it is still absent
+            except FileExistsError:
+                raise
+            except OSError:                     # no hard links here (exFAT, FAT, some network mounts): claim the name first
+                os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                os.replace(partial, out)
     except FileExistsError:
-        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
-    finally:
         partial.unlink(missing_ok=True)
+        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+    except OSError as e:
+        raise SystemExit(f"convert: cannot write {out} ({e.strerror}); the finished pack is {partial}") from None
+    partial.unlink(missing_ok=True)
 
 
 FLOAT = {"BF16", "F32", "F16"}
