@@ -97,6 +97,11 @@ class Native(unittest.TestCase):
                     self.assertFalse([e for e in evs if e.kind in ("tool_start", "tool_args")], reply)
                     self.assertFalse([e for e in evs if e.kind == "content" and TOOL_JSON in e.text], reply)
 
+    def test_arguments_that_are_no_object_stream_as_the_empty_object_the_call_reports(self):
+        for args in ('"a path"', "[1]", "null", '"cut'):
+            self.agree(HEADER + "edit_file" + TOOL_JSON + '{"name":"edit_file","args":' + args + "}" + END,
+                       [("args", "{}"), ("call", "edit_file", {})])
+
     def test_name_state_handles_end_and_header_before_later_tool_json(self):
         call_block = HEADER + "edit_file" + ENVELOPE + END
         for reply in (HEADER + "Plain text." + END + call_block, HEADER + "Plain text." + call_block):

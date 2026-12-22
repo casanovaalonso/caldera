@@ -68,6 +68,12 @@ WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly 
 QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
+# why the engine ended a reply itself (its DONE line's finish), as the client is told: an error, not a short reply
+ENGINE_ENDED = {
+    "error": "the grammar allowed no token to continue the reply; the engine log has the state",
+    "room": "the KV pool had no room for this conversation to grow while every running request waited for room; "
+            "the conversation is kept, so asking again continues it",
+}
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
 RATE_WINDOW_S = 2.0
 RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the window at up to ~500 tok/s, one per token
@@ -131,18 +137,6 @@ class Service:
         if n_ctx:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row
-
-    def think_close_id(self) -> int:
-        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
-        ids = self.tok.encode("</think>", parse_special=True)
-        if not ids:
-            raise ValueError("thinking_temperature: </think> does not encode to any token")
-        return int(ids[-1])
-
-    def think_close_seq(self) -> list[int]:
-        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
-        model that writes the tag with its own pieces rather than one added special token."""
-        return list(self.tok.encode("</think>", parse_special=False))
 
     @property
     def tok(self):
@@ -1708,15 +1702,7 @@ class Service:
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py).
-        # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
-        # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it.
-        if sampling is not None and sampling.get("thinking_temperature") is not None:
-            sampling = dict(sampling)
-            sampling.setdefault("think_close", self.think_close_id())
-            seq = self.think_close_seq()
-            if 1 < len(seq) <= 4:
-                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))"""
+        (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
@@ -1919,9 +1905,8 @@ class Service:
                             more = {**more, "pin_session": True}
                         # Per-phase sampling: a request may run its thinking block at `thinking_temperature` and its
                         # answer at `temperature`.  A pass that starts inside the block samples at the thinking
-                        # temperature and keeps the closing tag with it (an engine that reads the reply's picks
-                        # switches inside the window); the tag also ends the pass, so the next one starts in the
-                        # answer phase and takes the answer temperature even on a model that cannot switch.
+                        # temperature, closing tag included; the tag stops the pass softly, so the tokens the engine
+                        # still writes keep that temperature, and the next pass takes the answer's.
                         pass_sampling = sampling
                         think_t = sampling.get("thinking_temperature") if sampling else None
                         in_thinking = parser.state == "reasoning" or (
@@ -1931,9 +1916,8 @@ class Service:
                         phase_stopped = False
                         if phase_thinking:
                             pass_sampling = {**(sampling or {}), "temperature": float(think_t)}
-                        elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
-                            pass_sampling = {k: v for k, v in sampling.items()
-                                             if k not in ("thinking_temperature", "think_close", "think_close_seq")}
+                        elif sampling and "thinking_temperature" in sampling:
+                            pass_sampling = {k: v for k, v in sampling.items() if k != "thinking_temperature"}
                         gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
 
                                                    session=session, **more) if emb \
@@ -2164,12 +2148,10 @@ class Service:
                                 st["decoded"] = (st.get("decoded") or 0) + int(run_last.get("generated") or 0)
                                 st["passes"] = (st.get("passes") or 0) + 1
                                 timed_last = run_last
-                        if isinstance(run_last, dict) and run_last is not engine_last0 and run_last.get("finish") in ("error", "room"):
-                            finish = "error"          # the engine ended the request itself
-                            err = ("the KV pool had no room for this conversation to grow while every running request "
-                                   "waited for room; the conversation is kept, so asking again continues it"
-                                   if run_last.get("finish") == "room" else
-                                   "the grammar allowed no token to continue the reply; the engine log has the state")
+                        if isinstance(run_last, dict) and run_last is not engine_last0 \
+                                and run_last.get("finish") in ENGINE_ENDED:
+                            finish = "error"
+                            err = ENGINE_ENDED[run_last["finish"]]
                             print(f"[server] error: engine reported {err}", flush=True)
                             raise EngineError(err)
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
@@ -2583,9 +2565,11 @@ class Service:
                                 st["window_tokens"] = (st.get("window_tokens") or 0) + n
                                 counted_last = run_last
                         if isinstance(run_last, dict) and run_last is not engine_last0 \
-                                and run_last.get("finish") == "error":
+                                and run_last.get("finish") in ENGINE_ENDED:
                             finish = "error"
-                            raise EngineError("the engine ended the request itself (the grammar allowed no token?)")
+                            err = ENGINE_ENDED[run_last["finish"]]
+                            print(f"[server] error: engine reported {err}", flush=True)
+                            raise EngineError(err)
                         if reused0 is None and isinstance(run_last, dict) and run_last is not engine_last0 \
                                 and run_last.get("reused") is not None:
                             reused0 = min(int(run_last["reused"]), len(ids))

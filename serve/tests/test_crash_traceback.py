@@ -6,6 +6,7 @@ with no traceback to attach to it.
 """
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
 import sys
@@ -26,6 +27,7 @@ os.kill(os.getpid(), signal.SIGSEGV)
 
 
 class CrashTraceback(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "os.kill ends a Windows process without raising the signal in it")
     def test_a_segfault_after_the_server_is_imported_dumps_a_python_traceback(self):
         proc = subprocess.run([sys.executable, "-c", CRASH], cwd=ROOT, capture_output=True, text=True,
                               timeout=120)

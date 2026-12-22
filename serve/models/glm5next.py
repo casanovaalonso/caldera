@@ -48,6 +48,7 @@ class GlmParser:
         self.key, self.schema, self.raw = "", None, ""
         self.first = True                  # no argument written yet
         self.lead = True                   # nothing of the answer written yet: its leading newlines are format
+        self.opened = not thinking         # past the start of the thinking, where the model may write its opener again
         self.calls_seen = False
 
     # ------------------------------------------------------------------ helpers
@@ -99,7 +100,10 @@ class GlmParser:
 
     # ------------------------------------------------------------------ outside a call
     def _drop_open(self) -> None:
-        """A model that writes the `` the prompt already opened itself: not reasoning text."""
+        """A model that starts with the `<think>` the prompt already opened: not reasoning text. A later one is."""
+        if self.opened or (len(self.buf) < len(THINK) and THINK.startswith(self.buf)):
+            return                         # past the start, or the start is still arriving
+        self.opened = True
         if self.buf.startswith(THINK):
             self.buf = self.buf[len(THINK):]
 

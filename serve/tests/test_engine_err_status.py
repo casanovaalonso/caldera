@@ -83,7 +83,8 @@ class EngineErrStatus(unittest.TestCase):
         for path, code, text in self.statuses(FAILED):
             self.assertEqual(code, 500, (path, text))
             self.assertIn("device wait timed out", text, path)
-            self.assertIn("server_error", text, path)
+            self.assertEqual(json.loads(text)["error"]["type"],
+                             "api_error" if path == "/v1/messages" else "server_error", path)
 
     def test_a_reply_the_engine_ends_as_an_error_is_a_500(self):
         tok = ByteTokenizer()

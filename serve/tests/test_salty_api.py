@@ -84,7 +84,10 @@ class Index(unittest.TestCase):
         (self.base / "sub" / "b.md").write_text("# Other\n\nzebra zebra\n")
         (self.base / "community" / "c.md").write_text("# Hidden\nzebra\n")
         (Path(self.tmp.name) / "secret.md").write_text("# Secret\n")
-        (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
+        try:
+            (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
+        except OSError:                                 # Windows without the right to make links
+            pass
         self.idx = DocsIndex(self.base)
 
     def test_search_ranks_by_words_matched_and_heading_weight(self):
@@ -221,7 +224,7 @@ class RealDocs(unittest.TestCase):
         self.assertIn("configuration/gpus.md", [p for p, _ in top("gpu-mode peer")[:3]])
         self.assertEqual(top("kv cache fp8")[0], ("configuration/index.md", "Context and KV cache"))
         self.assertEqual(top("max-running")[0], ("configuration/index.md", "Slots"))
-        for q in ("what is Basalt", "whats basalt", "who founded basalt"):
+        for q in ("what is Caldera", "whats caldera", "who founded caldera"):
             self.assertEqual(top(q)[0][0], "about.md", q)
         self.assertTrue(all(len(x["snippet"]) <= 310 for x in INDEX.search("kv")))
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))

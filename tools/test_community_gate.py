@@ -391,7 +391,7 @@ class Workflows(unittest.TestCase):
 
     def test_review_trigger_is_owner_only(self):
         t = self.text("review.yml")
-        for needle in ("github.event.comment.user.login == 'jesdga95'", "author_association == 'OWNER'",
+        for needle in ("github.event.comment.user.login == github.repository_owner", "author_association == 'OWNER'",
                        "startsWith(github.event.comment.body, '/review')", "startsWith(github.event.comment.body, '/ask')",
                        "github.event.issue.pull_request"):
             self.assertIn(needle, t)

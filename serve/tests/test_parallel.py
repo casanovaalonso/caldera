@@ -656,6 +656,28 @@ class ParallelService(unittest.TestCase):
         with self.engine.slot_cv:
             self.engine.slot_busy[0] = False
 
+    def test_a_request_waiting_for_a_slot_keeps_its_stream_alive(self):
+        """Every slot is taken: the waiting request gives a heartbeat, then its reply once a slot frees."""
+        self.start(2)
+        self.engine.BEAT_S = 0.2
+        with self.engine.slot_cv:
+            self.engine.slot_busy[:] = [True, True]
+
+        def free():
+            with self.engine.slot_cv:
+                self.engine.slot_busy[:] = [False, False]
+                self.engine.slot_cv.notify_all()
+
+        timer = threading.Timer(4.0, free)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        got = self.engine.generate_batched(ByteTokenizer().encode("waits for a slot"), 64, {}, threading.Event())
+        self.assertIsNone(next(got))
+        self.assertEqual(len(self.engine.admission), 1)
+        free()
+        self.assertTrue([t for t in got if t is not None])
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_reads_that_gave_way_in_every_slot_do_not_stall(self):
         """Two long reads, then short requests: no read gives way to a request that finds no free slot, and
         nothing stalls with every slot holding a read that gave way (issue #2)."""

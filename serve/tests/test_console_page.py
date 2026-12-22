@@ -154,22 +154,21 @@ class MissingFieldsHide(unittest.TestCase):
         for gone in ("Expert lookups", "Elapsed", "Endpoint", "Read time", "Drafting", 'class="pos"'):
             self.assertNotIn(gone, out["slot"])                         # no per-slot split, start, path, read time or drafts
         self.assertIn("PCIe link", out["gpu"])
-        self.assertIn("Traffic in", out["gpu"])
-        for gone in ("SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
+        for gone in ("Traffic in", "SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
             self.assertNotIn(gone, out["gpu"])
 
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],
                 "drafts_offered": 40, "drafts_accepted": 30, "draft_len": 2.0,
                 "hit": {"vram": 0.9, "peer": None, "cpu": 0.1, "lookups_s": 1, "peer_s": 0, "ram_s": 1}}
-        out = self.draw(slot, {**self.gpu, "sm_clock": 2680, "throttle": "", "expert_slots": 9})
+        out = self.draw(slot, {**self.gpu, "pcie_rx_mb": 1.5, "sm_clock": 2680, "throttle": "", "expert_slots": 9})
         for shown in ("Expert lookups", "Elapsed", "Read time", "Drafting", 'class="pos"'):
             self.assertIn(shown, out["slot"])
         self.assertIn("messages", out["card"].split("</header>")[0])          # the endpoint, in the card's header
         # the panel never scrolls: at most four rows under each section's figure
         for sec in out["card"].split("<section>")[1:]:
             self.assertLessEqual(sec.count("<dt>"), 4)
-        for shown in ("SM clock", "Experts held", "Throttling"):
+        for shown in ("Traffic in", "SM clock", "Experts held", "Throttling"):
             self.assertIn(shown, out["gpu"])
 
     def test_the_expert_map_without_a_per_expert_map_is_the_tier_split(self):

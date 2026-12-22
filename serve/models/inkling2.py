@@ -166,9 +166,10 @@ class _Blocks:
 
     def _stream_args(self, out: list) -> None:
         """Streams the arguments up to where they can be closed into valid JSON (the call object's own closing brace
-        and the whitespace around the arguments stay out)."""
+        and the whitespace around the arguments stay out). Arguments that are no object are not streamed: the call's
+        end reports them as {}."""
         args = self._args_text()
-        if args is None:
+        if args is None or not args.lstrip().startswith("{"):
             return
         self.json.feed(args[self.fed:])
         self.fed = len(args)

@@ -110,6 +110,12 @@ class Parser(unittest.TestCase):
         reasoning, answer, _, _ = parse(THINK + "thought" + THINK_END + "answer")
         self.assertEqual((reasoning, answer), ("thought", "answer"))
 
+    def test_a_think_tag_named_inside_the_thinking_is_its_text(self):
+        text = "The " + THINK + " tag opens it." + THINK_END + "answer"
+        for cuts in ((), (4, 4 + len(THINK)), range(1, len(text))):
+            reasoning, answer, _, _ = parse(text, cuts=cuts)
+            self.assertEqual((reasoning, answer), ("The " + THINK + " tag opens it.", "answer"), cuts)
+
     def test_a_think_block_the_model_opens_late_is_still_reading(self):
         # with thinking off the server closed the prompt's block, so an answer that opens one anyway is answered first
         reasoning, answer, _, _ = parse("Straight answer." + THINK + "afterthought" + THINK_END, thinking=False)

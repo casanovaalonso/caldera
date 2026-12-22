@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
-import select
+import selectors
 import socket
 import sys
 import threading
@@ -20,7 +19,7 @@ from serve.api import responses as responses_api
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
-from serve.api.anthropic import anthropic_collect, anthropic_events
+from serve.api.anthropic import anthropic_collect, anthropic_error, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
@@ -52,6 +51,11 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+})
+# The tokenizer, template and raw-text routes outside /v1: a request to one may name no model
+RAW_PATHS = frozenset({
+    "/tokenize", "/detokenize", "/apply-template", "/api/v1/generate", "/api/extra/generate/stream",
+    "/api/extra/tokencount",
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
 # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
@@ -95,6 +99,10 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
 # expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
 HTTP_BODY_S = 60.0
+# A refusal that goes out before its body was read (a wrong key, another site's page, a body over the limit): closing
+# at once would reset the connection and the client, still sending, would never see the answer. The rest is read and
+# dropped instead, until the client closes, goes silent for the first time or has had the second (seconds).
+DRAIN_IDLE_S, DRAIN_S = 5.0, 30.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -112,6 +120,12 @@ def request_path(target: str) -> str:
     """The route of a request target: no query, no trailing slash, and a doubled /v1 of the two Anthropic paths undone."""
     path = target.split("?")[0].rstrip("/")
     return V1_V1_ALIASES.get(path, path)
+
+
+def _wire(obj) -> bytes:
+    """`obj` as the JSON a client is sent. Half of a surrogate pair, which a model's tool arguments can hold as an
+    escape ("\\ud83d"), is no UTF-8 character and goes out as "?"."""
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")
 
 
 def _size_text(n: int) -> str:
@@ -132,6 +146,20 @@ def _checked_max_tokens(req: dict, *keys: str) -> int:
         if not picked and v:
             picked = v
     return picked
+
+
+def _readable(socks, timeout: float | None = None) -> list:
+    """The sockets of `socks` with something to read. Not select.select: it refuses a descriptor of 1024 or more."""
+    with selectors.DefaultSelector() as sel:
+        for s in socks:
+            sel.register(s, selectors.EVENT_READ)
+        return [key.fileobj for key, _ in sel.select(timeout)]
+
+
+def _hung_up(sock) -> bool:
+    """Whether a readable socket whose request is fully read is at its end. Anything the client sent after the request
+    is read and dropped: left there, it would keep the socket readable and hide the end behind it."""
+    return sock.recv(1 << 16) == b""
 
 
 def _clean_log_token(text: str, limit: int = 64) -> str:
@@ -189,6 +217,7 @@ def make_handler(target: Service | Router):
         sse_open = False                                    # the stream's headers went out
         _sse_raw_wfile = None                               # underlying wfile while chunked SSE is active
         live = None                                         # this request's entry in router.live (answer now)
+        unread_body = False                                 # the request has a body nothing read to its end
 
         def finish(self):
             if isinstance(self.wfile, _ChunkedWriter):
@@ -199,6 +228,18 @@ def make_handler(target: Service | Router):
                 self.wfile = self._sse_raw_wfile
                 self._sse_raw_wfile = None
             super().finish()
+            if self.unread_body:
+                self._drop_body()
+
+        def _drop_body(self) -> None:
+            end = time.monotonic() + DRAIN_S
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(DRAIN_IDLE_S)
+                while time.monotonic() < end and self.connection.recv(1 << 16):
+                    pass
+            except OSError:
+                pass
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -240,6 +281,7 @@ def make_handler(target: Service | Router):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
             if not super().parse_request():
                 return False
+            self.unread_body = self._chunked() or self.headers.get("Content-Length", "0") != "0"
             host = self.headers.get("Host")
             if shared.api_key or host_allowed(host, shared.host_names, "*" in shared.allowed_hosts):
                 return True
@@ -315,7 +357,9 @@ def make_handler(target: Service | Router):
             """The request body, chunked or by Content-Length, at most `limit` (default shared.max_payload) bytes."""
             limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
             if self._chunked():
-                return self._read_chunked(limit)
+                body = self._read_chunked(limit)
+                self.unread_body = False
+                return body
             try:
                 length = int(self.headers.get("Content-Length", 0))
             except ValueError:
@@ -328,13 +372,14 @@ def make_handler(target: Service | Router):
             body = self._read(length)
             if len(body) != length:
                 raise BadBody(400, "the request body ended before Content-Length bytes arrived")
+            self.unread_body = False
             return body
 
         def _is_json_content_type(self) -> bool:
             return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
 
         def _foreign_page(self) -> bool:
-            """Without an API key, refuse a /v1 or tokenizer POST from another site's page: its Origin must be
+            """Without an API key, refuse a /v1 or RAW_PATHS POST from another site's page: its Origin must be
             allowed (no Origin is fine) and, with one, the body must be JSON."""
             origin = self.headers.get("Origin")
             if shared.api_key or not origin:
@@ -401,8 +446,7 @@ def make_handler(target: Service | Router):
             self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
-            request is fully read, so data is not a hang-up). Uses a socketpair to wake on done/cancel without polling."""
+            """Cancel the request when its client hangs up. Uses a socketpair to wake on done/cancel without polling."""
             done = self.watch_done = WakeEvent()
             sock = self.connection
 
@@ -422,10 +466,10 @@ def make_handler(target: Service | Router):
                         cancel.add_callback(wake)
                         detach_cancel = lambda: cancel.remove_callback(wake)
                     while not done.is_set() and not cancel.is_set():
-                        readable, _, _ = select.select([sock, wake_r], [], [])
+                        readable = _readable([sock, wake_r])
                         if wake_r in readable:
                             return
-                        if sock in readable and sock.recv(1, socket.MSG_PEEK) == b"":
+                        if sock in readable and _hung_up(sock):
                             cancel.set()
                             return
                 except (ConnectionError, TimeoutError):
@@ -447,8 +491,7 @@ def make_handler(target: Service | Router):
                 # Fallback if socketpair/select is unavailable (e.g. a mock connection without a socket fd)
                 while not done.wait(0.5) and not cancel.is_set():
                     try:
-                        readable, _, _ = select.select([sock], [], [], 0)
-                        gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                        gone = sock in _readable([sock], 0) and _hung_up(sock)
                     except (ConnectionError, TimeoutError):
                         gone = True
                     except (OSError, ValueError):
@@ -493,23 +536,25 @@ def make_handler(target: Service | Router):
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
             if path == "/v1/messages":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
+                data = b"event: error\ndata: " + _wire(obj) + b"\n\n"
             elif path == "/v1/responses":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
-                                                            ensure_ascii=False).encode() + b"\n\n"
+                data = b"event: error\ndata: " + _wire({"type": "error", "code": err.get("code"),
+                                                        "message": err.get("message")}) + b"\n\n"
             else:
-                data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
+                data = b"data: " + _wire({"error": err}) + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
 
         def _starting(self, e) -> None:
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
 
         def _json(self, code, obj, headers=None):
+            if code >= 400 and request_path(self.path).startswith("/v1/messages"):
+                obj = anthropic_error(code, obj["error"]["message"])
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = _wire(obj)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
@@ -709,7 +754,7 @@ def make_handler(target: Service | Router):
             if not self._authorized():
                 return
             path = request_path(self.path)   # clients post /v1/messages?beta=true
-            if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
+            if (path.startswith("/v1/") or path in RAW_PATHS) and self._foreign_page():
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
@@ -801,7 +846,7 @@ def make_handler(target: Service | Router):
                             if v is not None:
                                 if isinstance(v, bool) or not isinstance(v, (int, float)):
                                     raise ValueError(f"{field}: a number or null")
-                                if not math.isfinite(v):
+                                if not _num(v):
                                     raise ValueError(f"{field}: a finite number or null")
                                 if v < 0:
                                     raise ValueError(f"{field}: a non-negative number or null")
@@ -862,9 +907,7 @@ def make_handler(target: Service | Router):
                     return
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
-                raw_model_optional = requested is None and path in (
-                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
-                    "/api/extra/generate/stream", "/api/extra/tokencount")
+                raw_model_optional = requested is None and (path in RAW_PATHS or path == "/v1/completions")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
@@ -924,11 +967,12 @@ def make_handler(target: Service | Router):
                     self._json(e.status, responses_error_body(str(e)))
                 else:
                     self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
-            except ValueError as e:
+            except (ValueError, RecursionError) as e:
+                text = "the request is nested too deeply" if isinstance(e, RecursionError) else str(e)
                 if path == "/v1/responses":
-                    self._json(400, responses_error_body(str(e)))
+                    self._json(400, responses_error_body(text))
                 else:
-                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": text}})
             except ModelBusy as e:
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except ServerStarting as e:
@@ -1022,6 +1066,7 @@ def make_handler(target: Service | Router):
             if not complete:
                 self.close_connection = True
                 self._json(400, {"error": {"message": "incomplete control request body"}})
+            self.unread_body = not complete
             return complete
 
         def _own_page(self, what) -> bool:
@@ -1086,7 +1131,7 @@ def make_handler(target: Service | Router):
             else:
                 text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
             if anthropic:
-                self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
+                self._json(404, {"error": {"message": text}})
             else:
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
 
@@ -1166,7 +1211,7 @@ def make_handler(target: Service | Router):
                     if c is None:
                         self.wfile.write(b": keep-alive\n\n")      # SSE comment
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(b"data: " + _wire(c) + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError:
@@ -1244,8 +1289,7 @@ def make_handler(target: Service | Router):
             last = time.monotonic()
 
             def send(e):
-                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " + _wire(e) + b"\n\n")
 
             try:
                 self._sse()
@@ -1409,8 +1453,8 @@ def make_handler(target: Service | Router):
                     # koboldcpp reads a range of 0 as the whole context; the engine's cap is the window max
                     s["penalty_last_n"] = PENALTY_WINDOW_MAX
                 dr = g("dynatemp_range")
-                if dr is not None and _num(dr) and float(dr) > 0 and "dynatemp_min" not in s:
-                    temp = float(g("temperature") or 1.0)
+                temp = g("temperature") or 1.0
+                if _num(dr) and dr > 0 and _num(temp) and "dynatemp_min" not in s:
                     s["dynatemp_min"] = max(0.0, temp - float(dr))
                     s["dynatemp_max"] = max(0.0, temp + float(dr))
             lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
@@ -1538,7 +1582,10 @@ def make_handler(target: Service | Router):
             prompt = req.get("prompt")
             if not isinstance(prompt, str):
                 raise ValueError("prompt: a string")
-            max_new = int(req.get("max_length") or 0)
+            try:
+                max_new = int(req.get("max_length") or 0)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"max_length: expected an integer, not {req['max_length']!r}") from None
             sampling = self._sampling_from_raw(req, kobold=True)
             spec = self._request_grammar(req)
             if spec is not None:
@@ -1672,8 +1719,7 @@ def make_handler(target: Service | Router):
                         self.wfile.write(b": keep-alive\n\n")
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(f"event: {name}\n".encode() + b"data: " + _wire(e) + b"\n\n")
                     self.wfile.flush()
             except OSError:
                 cancel.set()

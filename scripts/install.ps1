@@ -34,7 +34,10 @@ $HipPath = $env:HIP_PATH
 if ([string]::IsNullOrWhiteSpace($HipPath)) {
     $DefaultRoot = "C:\Program Files\AMD\ROCm"
     if (Test-Path $DefaultRoot) {
-        $Latest = Get-ChildItem -Path $DefaultRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+        # by version, not by text: 10.0 is newer than 7.1
+        $Latest = Get-ChildItem -Path $DefaultRoot -Directory |
+            Sort-Object { if ($_.Name -match '^\d+(\.\d+){1,3}') { [version]$Matches[0] } else { [version]"0.0" } } -Descending |
+            Select-Object -First 1
         if ($Latest) {
             $HipPath = $Latest.FullName
             $env:HIP_PATH = $HipPath

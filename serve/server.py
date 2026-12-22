@@ -12,6 +12,7 @@ context are rejected with a 400, never truncated.
 from __future__ import annotations
 
 import copy
+import errno
 import faulthandler
 import json
 import os
@@ -606,10 +607,11 @@ def main() -> int:
         shared.allowed_hosts = allowed_hosts_of(a.allowed_host)
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
-    try:                                                # fail fast if the port is taken
+    try:                                                # fail fast if the address cannot be listened on
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
-    except OSError:
-        fail(f"port {a.port} is in use (--port N)")
+    except OSError as e:
+        fail(f"port {a.port} is in use (--port N)" if e.errno == errno.EADDRINUSE
+             else f"can't listen on {a.host} port {a.port}: {e.strerror or e} (--host, --port)")
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)

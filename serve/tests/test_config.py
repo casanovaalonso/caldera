@@ -31,6 +31,7 @@ from serve.config import (  # noqa: E402
     model_settings,
     running_count,
     parse_settings,
+    port_number,
     sampling_defaults_from_config,
     sampling_items,
     start_items,
@@ -585,7 +586,7 @@ class EveryOption(unittest.TestCase):
             return True
         if act.choices:
             return [c for c in act.choices][-1]
-        if act.type is int or act.type is running_count or act.type is budget_count:
+        if act.type in (int, running_count, budget_count, port_number):
             return 7
         if act.dest == "answer_room":
             return 7
@@ -727,6 +728,27 @@ class Startup(unittest.TestCase):
         self.assertIn("not a server option", err)
         code, err = self.run_server({"models": [entry], "server": {"port": "abc"}})
         self.assertEqual(code, 2)
+
+    def test_an_address_that_cannot_be_listened_on_says_why(self):
+        cfg = {"models": [{"model": "m.basalt"}], "server": {"mock-engine": True}}
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            port = busy.getsockname()[1]
+            code, err = self.run_server(cfg, "--port", str(port))
+        self.assertEqual(code, 2)
+        self.assertIn(f"port {port} is in use", err)
+        code, err = self.run_server(cfg, "--host", "192.0.2.1")     # a documentation address: never this machine's
+        self.assertEqual(code, 2)
+        self.assertIn("can't listen on 192.0.2.1 port ", err)
+        self.assertNotIn("in use", err)
+        for port in ("70000", "-1"):
+            code, err = self.run_server(cfg, "--port", port)
+            self.assertEqual(code, 2)
+            self.assertIn(f"expected a port 0..65535, not {port}", err)
+        code, err = self.run_server({**cfg, "server": {"mock-engine": True, "port": 70000}})
+        self.assertEqual(code, 2)
+        self.assertIn("expected a port 0..65535, not 70000", err)
 
     def test_model_files_are_checked_before_anything_loads(self):
         d = Path(TMP.name)

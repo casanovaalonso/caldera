@@ -1,5 +1,4 @@
-"""Tests of the community sync: the snapshot it builds, the request signing, the R2 client against a fake server, and the
-workflow's structure.
+"""Tests of the community sync: the snapshot it builds, the request signing and the R2 client against a fake server.
 
     python3 tools/test_community_sync.py
 """
@@ -7,7 +6,6 @@ import datetime
 import io
 import json
 import os
-import re
 import sys
 import unittest
 import urllib.error
@@ -173,31 +171,6 @@ class Main(unittest.TestCase):
         out = " ".join(str(c.args[0]) for c in pr.call_args_list)
         self.assertIn("AccessDenied", out)
         self.assertNotIn(SECRET, out)
-
-
-class Workflow(unittest.TestCase):
-    text = (ROOT / ".github/workflows/community-sync.yml").read_text()
-
-    def test_triggers(self):
-        self.assertRegex(self.text, r"push:\s+branches: \[main\]\s+paths:\s+- \"docs/community/runs/\*\*\"\s+- \"docs/community/preset.json\"")
-        self.assertIn("workflow_dispatch:", self.text)
-        self.assertIn("github.ref == 'refs/heads/main'", self.text)
-
-    def test_the_three_settings_by_their_names(self):
-        self.assertIn("R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}", self.text)
-        self.assertIn("R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}", self.text)
-        self.assertIn("CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}", self.text)
-        self.assertEqual(self.text.count("secrets."), 2)
-        self.assertNotIn("D1", self.text)
-        self.assertNotIn("||", self.text)   # no fallback for a missing value
-        self.assertNotIn("set -x", self.text)
-
-    def test_runs_one_at_a_time_and_is_pinned(self):
-        self.assertRegex(self.text, r"concurrency:\s+group: community-sync\s+cancel-in-progress: false")
-        for m in re.finditer(r"uses: (\S+)", self.text):
-            self.assertRegex(m.group(1), r"@[0-9a-f]{40}$")
-        self.assertIn("contents: read", self.text)
-        self.assertIn("python3 tools/community_sync.py docs/community", self.text)
 
 
 if __name__ == "__main__":

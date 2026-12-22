@@ -41,6 +41,7 @@ MAX_PART_BYTES = 64 << 20           # one XML part of an Office file, unpacked
 MAX_OFFICE_BYTES = 64 << 20         # all XML parts read from one Office file together, unpacked
 MAX_OFFICE_ENTRIES = 10000          # archive entries allowed in one Office zip file
 MAX_OFFICE_PARTS = 1000             # XML parts read from one Office file (guards repeated refs)
+MAX_CELL_GAP = 64                   # empty cells written out between two cells of a sheet's row; a wider gap is closed
 _TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml", "application/csv",
                "application/javascript", "application/x-sh")
 
@@ -491,11 +492,22 @@ def _docx(root) -> str:
     return _clean("\n".join(lines))
 
 
+def _column(ref: str) -> int:
+    """The 0-based column of a cell reference ("C7" is 2), -1 without one."""
+    n = 0
+    for ch in ref.rstrip("0123456789"):
+        n = n * 26 + ord(ch) - ord("A") + 1
+    return n - 1
+
+
 def _sheet(root, shared: list[str]) -> str:
     rows = []
     for row in root.iter(f"{_S}row"):
         cells = []
         for c in row.iter(f"{_S}c"):
+            gap = _column(c.get("r") or "") - len(cells)   # Excel leaves empty cells out of the file
+            if 0 < gap <= MAX_CELL_GAP:
+                cells += [""] * gap
             kind, v = c.get("t"), c.find(f"{_S}v")
             if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
                 cells.append(shared[int(v.text)])

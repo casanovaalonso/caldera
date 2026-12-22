@@ -132,7 +132,7 @@ def budget_effort(tokens) -> dict:
     low, up to 8192 medium, else high."""
     try:
         n = int(tokens)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {}
     return {"reasoning_effort": "low" if n <= 2048 else "medium" if n <= 8192 else "high"}
 

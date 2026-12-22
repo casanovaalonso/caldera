@@ -277,9 +277,13 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(self.req("POST", "/load", {}, {"Content-Type": "application/json",
                                                         "Origin": f"http://127.0.0.1:{self.port}"})[0], 200)
 
-    def test_tokenize_and_detokenize_refuse_foreign_pages_and_non_json(self):
+    def test_the_routes_outside_v1_refuse_foreign_pages_and_non_json(self):
         self.start()
-        for path, body in (("/tokenize", {"content": "hi"}), ("/detokenize", {"tokens": [65]})):
+        for path, body in (("/tokenize", {"content": "hi"}), ("/detokenize", {"tokens": [65]}),
+                           ("/apply-template", {"messages": [{"role": "user", "content": "hi"}]}),
+                           ("/api/extra/tokencount", {"prompt": "hi"}),
+                           ("/api/v1/generate", {"prompt": "hi", "max_length": 2}),
+                           ("/api/extra/generate/stream", {"prompt": "hi", "max_length": 2})):
             self.assertEqual(self.req("POST", path, body,
                                       {"Content-Type": "application/json", "Origin": "http://evil.example.com"})[0], 403, path)
             self.assertEqual(self.req("POST", path, body,

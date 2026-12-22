@@ -314,6 +314,21 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(XLSX, media, "q3.xlsx"), '<document name="q3.xlsx" sheets="1">\n[sheet Sales]\n'
                          'Region | Units\nSouth | 52 | TRUE | top\n</document>')
 
+    def test_excel_keeps_a_value_under_its_column(self):
+        def sheet(rows: str) -> str:
+            with zipfile.ZipFile(io.BytesIO(XLSX)) as z:
+                parts = {n: z.read(n).decode() for n in z.namelist()}
+            parts["xl/worksheets/sheet1.xml"] = f"<worksheet {S}><sheetData>{rows}</sheetData></worksheet>"
+            return self.read(office(parts)).split("[sheet Sales]\n")[1].removesuffix("\n</document>")
+
+        # Excel leaves empty cells out: the second row has no B2
+        self.assertEqual(sheet('<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c></row>'
+                               '<row r="2"><c r="A2"><v>4</v></c><c r="C2"><v>6</v></c></row>'
+                               '<row r="3"><c r="AA3"><v>7</v></c></row>'),
+                         "1 | 2 | 3\n4 |  | 6\n" + " | " * 26 + "7")
+        # a cell at the last column does not write out the 16382 before it
+        self.assertEqual(sheet('<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>2</v></c></row>'), "1 | 2")
+
     def test_every_api_reads_them(self):
         data_url = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + b64(DOCX)
         responses = input_messages({"input": [{"role": "user", "content": [
