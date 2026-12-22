@@ -11,7 +11,9 @@
 #
 # The host needs a supported RDNA GPU and the ROCm kernel driver (/dev/kfd,
 # /dev/dri). Building needs no GPU: the engine is compiled offline for the
-# configured BASALT_HIP_ARCHES.
+# configured BASALT_HIP_ARCHES. On SELinux-enforcing hosts (Fedora, Bazzite)
+# running rootless Podman, pass `--security-opt label=disable` so the container
+# can mmap the /dev/kfd doorbell during HSA queue creation.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
