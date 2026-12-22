@@ -62,6 +62,47 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
 #pragma unroll
     for (int t = 0; t < TCap; ++t) acc[t] = 0.0f;
     for (int kt = 0; kt < k; kt += 256) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+        using v2u32 = unsigned int __attribute__((ext_vector_type(2)));
+        using v2bf16 = __bf16 __attribute__((ext_vector_type(2)));
+        const v2u32 cv = __builtin_nontemporal_load(reinterpret_cast<const v2u32*>(codes_row + kt + col_off));
+        const uint16_t s16 = scales_row[(kt >> 5) + grp_in_256];
+        const float sc = __half2float(*reinterpret_cast<const __half*>(&s16));
+        const int32_t w0 = static_cast<int32_t>(cv[0]);
+        const int32_t w1 = static_cast<int32_t>(cv[1]);
+        // Every int8 value in [-128, 127] is exact in BF16 (top 16 bits of its IEEE-754 float).
+        auto i8_pair_to_v2bf16 = [](int32_t a, int32_t b) -> v2bf16 {
+            const float fa = static_cast<float>(a);
+            const float fb = static_cast<float>(b);
+            uint32_t ua, ub;
+            __builtin_memcpy(&ua, &fa, 4);
+            __builtin_memcpy(&ub, &fb, 4);
+            const uint32_t pk = (ua >> 16) | (ub & 0xffff0000u);
+            v2bf16 r;
+            __builtin_memcpy(&r, &pk, 4);
+            return r;
+        };
+        const v2bf16 wp0 = i8_pair_to_v2bf16((w0 << 24) >> 24, (w0 << 16) >> 24);
+        const v2bf16 wp1 = i8_pair_to_v2bf16((w0 << 8)  >> 24,  w0        >> 24);
+        const v2bf16 wp2 = i8_pair_to_v2bf16((w1 << 24) >> 24, (w1 << 16) >> 24);
+        const v2bf16 wp3 = i8_pair_to_v2bf16((w1 << 8)  >> 24,  w1        >> 24);
+#pragma unroll
+        for (int t = 0; t < TCap; ++t) {
+            const int tr = (t < t_cnt) ? t : 0;
+            const uint4 xv = *reinterpret_cast<const uint4*>(x + (int64_t)tr * k + kt + col_off);
+            v2bf16 x0, x1, x2, x3;
+            __builtin_memcpy(&x0, &xv.x, 4);
+            __builtin_memcpy(&x1, &xv.y, 4);
+            __builtin_memcpy(&x2, &xv.z, 4);
+            __builtin_memcpy(&x3, &xv.w, 4);
+            float dot = 0.0f;
+            dot = __builtin_amdgcn_fdot2_f32_bf16(wp0, x0, dot, false);
+            dot = __builtin_amdgcn_fdot2_f32_bf16(wp1, x1, dot, false);
+            dot = __builtin_amdgcn_fdot2_f32_bf16(wp2, x2, dot, false);
+            dot = __builtin_amdgcn_fdot2_f32_bf16(wp3, x3, dot, false);
+            acc[t] = fmaf(dot, sc, acc[t]);
+        }
+#else
         const uint2 c8 = *reinterpret_cast<const uint2*>(codes_row + kt + col_off);
         const uint16_t s16 = scales_row[(kt >> 5) + grp_in_256];
         const float sc = __half2float(*reinterpret_cast<const __half*>(&s16));
@@ -89,6 +130,7 @@ q8_gemv_gfx12_kernel(const uint16_t* __restrict__ x, Segs segs, int k, int t_cnt
                                    fw7 * bf16_hi_f32(xv.w))))))));
             acc[t] = fmaf(dot, sc, acc[t]);
         }
+#endif
     }
 #pragma unroll
     for (int t = 0; t < TCap; ++t) {

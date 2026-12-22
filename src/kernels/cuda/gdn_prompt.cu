@@ -1527,6 +1527,17 @@ struct StripeCost {
 };
 constexpr StripeCost kStripes[] = {{8, 2, 463, 621}, {16, 2, 486, 812}, {32, 2, 530, 912}, {64, 1, 884, 884}};
 int pick_stripe(int v_heads, int sms) {
+#if defined(__HIPCC__)
+    // On RDNA 3 (gfx11), a DV=64 block has 4 warps (1 wave per SIMD) and halves redundant
+    // QkTile+ControlTile global loads vs DV=32. When DV=64 fits in 1 block/CU while DV=32 spills
+    // into a 2-block tail on a subset of CUs, DV=64 avoids the tail imbalance.
+    {
+        int dev = 0, maj = 0;
+        (void) cudaGetDevice(&dev);
+        (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        if (maj == 11 && v_heads * (S / 64) <= sms * 2 && v_heads * (S / 32) > sms * 2) return 64;
+    }
+#endif
     int best = 64;
     double lowest = 1e300;
     for (const StripeCost& c : kStripes) {
