@@ -58,7 +58,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA
-        key: cuda-win-${{ inputs.cuda-version }}-v1
+        key: cuda-win-${{ inputs.cuda-version }}-v2
 
     - name: CUDA toolkit (Windows)
       if: runner.os == 'Windows' && runner.arch != 'ARM64' && steps.cuda-win-cache.outputs.cache-hit != 'true'
@@ -66,7 +66,7 @@ runs:
       with:
         cuda: ${{ inputs.cuda-version }}
         method: network
-        sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev"]'
+        sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas", "cublas_dev", "nvrtc_dev"]'
         use-github-cache: true
 
     - name: Configure cached CUDA environment (Windows)
@@ -79,6 +79,11 @@ runs:
         echo "CUDA_PATH=${cuda_dir}" >> "$GITHUB_ENV"
         echo "CUDA_PATH_V${maj_min/./_}=${cuda_dir}" >> "$GITHUB_ENV"
         echo "${cuda_dir}\\bin" >> "$GITHUB_PATH"
+
+    - name: CUDA runtime DLLs on the path (Windows)
+      if: runner.os == 'Windows' && runner.arch != 'ARM64'
+      shell: bash
+      run: echo "${CUDA_PATH}\\bin\\x64" >> "$GITHUB_PATH"
 
     - name: Cache CUDA toolkit (Windows, Arm64)
       id: cuda-arm64-cache
