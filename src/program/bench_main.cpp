@@ -168,9 +168,10 @@ public:
             } else {
                 e.snap.vram_gib = 0;
             }
-#ifdef __linux__
-            if (!e.bus_norm.empty()) read_sysfs(e.bus_norm, prop.integrated != 0, e.snap);
-#endif
+            if (const std::string drm_root = basalt::platform::drm_sysfs_root();
+                !drm_root.empty() && !e.bus_norm.empty()) {
+                read_sysfs(drm_root, e.bus_norm, prop.integrated != 0, e.snap);
+            }
             devs_.push_back(std::move(e));
         }
         ok_ = !devs_.empty();
@@ -181,10 +182,10 @@ public:
     size_t count() const { return devs_.size(); }
     std::string driver() const {
         if (!ok_) return "unknown";
-#ifdef __linux__
-        std::string v;
-        if (read_line("/sys/module/amdgpu/version", v) && !v.empty()) return v;
-#endif
+        if (const std::string ver_path = basalt::platform::amdgpu_version_path(); !ver_path.empty()) {
+            std::string v;
+            if (read_line(ver_path, v) && !v.empty()) return v;
+        }
         int ver = 0;
         if (hipDriverGetVersion(&ver) == hipSuccess && ver > 0) return format_hip_ver(ver);
         return "unknown";
@@ -259,9 +260,9 @@ private:
         }
         return -1;
     }
-    static void read_sysfs(const std::string& bus_norm, bool integrated, Snap& s) {
+    static void read_sysfs(const std::string& drm_root, const std::string& bus_norm, bool integrated, Snap& s) {
         std::error_code ec;
-        for (const auto& ent : fs::directory_iterator("/sys/class/drm", ec)) {
+        for (const auto& ent : fs::directory_iterator(drm_root, ec)) {
             const std::string name = ent.path().filename().string();
             if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
             const fs::path dev = ent.path() / "device";

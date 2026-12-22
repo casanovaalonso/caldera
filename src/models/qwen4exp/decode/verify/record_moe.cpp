@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -176,12 +177,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         }
         moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
-#if !(defined(BASALT_BACKEND_HIP) && defined(_WIN32))
-    if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
+#if defined(BASALT_BACKEND_HIP)
+    const bool wait_fork_events = !basalt::platform::is_windows();
+#else
+    constexpr bool wait_fork_events = true;
+#endif
+    if (wait_fork_events && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
-#endif
     if (dm) {
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits; forked after the routed experts and side

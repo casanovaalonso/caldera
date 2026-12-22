@@ -154,6 +154,8 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
 
 int64_t process_id() { return (int64_t) GetCurrentProcessId(); }
 
+bool is_windows() { return true; }
+
 std::string host_os_name() { return "Windows"; }
 
 std::string python_interpreter(const std::string& root) {
@@ -190,6 +192,8 @@ void set_stdio_binary() {
 std::string meminfo_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
+std::string amdgpu_version_path() { return std::string(); }
+std::string drm_sysfs_root() { return std::string(); }
 
 ProcessMemory process_memory() {
     ProcessMemory m;
@@ -218,6 +222,8 @@ ThreadWaits threads_in_disk_wait() {
 // --------------------------------------------------------------------------------------------- Linux
 
 int64_t process_id() { return (int64_t) getpid(); }
+
+bool is_windows() { return false; }
 
 std::string host_os_name() {
     std::ifstream in("/proc/sys/kernel/osrelease");
@@ -248,6 +254,8 @@ void set_stdio_binary() {}
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
+std::string amdgpu_version_path() { return "/sys/module/amdgpu/version"; }
+std::string drm_sysfs_root() { return "/sys/class/drm"; }
 
 ProcessMemory process_memory() {
     ProcessMemory m;

@@ -15,6 +15,9 @@ namespace basalt::platform {
 /// This process's id.
 int64_t process_id();
 
+/// Whether the host OS is Windows.
+bool is_windows();
+
 /// The kind of system the program runs on, for a benchmark row: "Linux", "Windows", or "WSL2" for Linux inside the
 /// Windows subsystem.
 std::string host_os_name();
@@ -52,6 +55,11 @@ bool stderr_is_terminal();
 std::string meminfo_path();
 std::string self_cgroup_path();
 std::string cgroup_root();
+
+/// Where the OS exposes the amdgpu kernel driver version file and the DRM sysfs class directory. Empty where
+/// there is no such sysfs interface.
+std::string amdgpu_version_path();
+std::string drm_sysfs_root();
 
 /// This process's own memory use, for the stall report. Every field is 0 where the OS gives no reading.
 struct ProcessMemory {
