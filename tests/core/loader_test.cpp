@@ -1056,10 +1056,11 @@ void pinned_fallback(const TestFile& f) {
 // in the arena or leaves its tail unset; with too few bytes for the shape, a kernel reads into the next tensor
 void copied_row_sizes(const TestFile& f) {
     const std::string index = f.path + ".index";
-    struct Row { int kind, src, dst, ne0; bool ok; };   // kind 2 is F32, 4 and 5 are 16-bit floats
+    struct Row { int kind, src, dst, ne0; bool ok; };   // kind 2 is F32, 0, 4 and 5 are 16-bit floats
     for (const Row r : {Row{2, 64, 64, 16, true}, Row{2, 128, 64, 16, false}, Row{2, 32, 64, 16, false},
                         Row{2, 64, 64, 4096, false}, Row{4, 64, 64, 32, true}, Row{4, 64, 64, 4096, false},
-                        Row{5, 64, 64, 32, true}, Row{5, 64, 64, 4096, false}}) {
+                        Row{5, 64, 64, 32, true}, Row{5, 64, 64, 4096, false}, Row{0, 64, 64, 32, true},
+                        Row{0, 64, 64, 4096, false}}) {
         std::ofstream(index, std::ios::binary) << "# align 64 pool 64 tensors 1\nw 0 " << r.kind << " 0 " << r.src << " 0 "
                                                << r.dst << ' ' << r.ne0 << " 1 0 0 1 0 0 0 0 0 0 0\n";
         PackFiles pack;
