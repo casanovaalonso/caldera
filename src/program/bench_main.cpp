@@ -40,6 +40,10 @@
 
 #include <errno.h>
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(BASALT_HIP) || defined(BASALT_BACKEND_HIP)
+#include <hip/hip_runtime.h>
+#endif
+
 #ifndef BASALT_BENCH_ENGINE
 #define BASALT_BENCH_ENGINE ""
 #endif
@@ -124,21 +128,188 @@ private:
     bool key_ = false;
 };
 
-// ---------------------------------------------------------------------------------------------- NVML (dlopen)
+// ---------------------------------------------------------------------------------------------- GPU telemetry (NVML / HIP + sysfs)
 
 class Nvml {
 public:
     struct Snap {
         std::string name;
+        std::string arch;
         double power_limit_w = -1, power_max_w = -1;
         double power_enforced_w = -1;   // the limit the driver applies now (the management limit when it cannot say)
         double effective_power_limit_w() const { return power_limit_w > 0 ? power_limit_w : power_enforced_w; }
         double vram_gib = -1;
+        double temp_c = -1;
         int sm_mhz = -1, mem_mhz = -1;
         int pcie_gen = -1, pcie_width = -1;   // the link's maximum generation and its current width: the generation drops at idle, the width does not, and the
                                           // maximum width is the card's, not the slot's
     };
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(BASALT_HIP) || defined(BASALT_BACKEND_HIP)
+    bool open() {
+        int n = 0;
+        if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return false;
+        devs_.clear();
+        for (int i = 0; i < n; ++i) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, i) != hipSuccess) continue;
+            Entry e;
+            char bus_buf[64] = {0};
+            if (hipDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), i) == hipSuccess)
+                e.bus_norm = basalt::program::normalize_bus_id(bus_buf);
+            e.snap.name = prop.name[0] ? prop.name : prop.gcnArchName;
+            e.snap.arch = prop.gcnArchName;
+            if (!prop.integrated) {
+                size_t free_b = 0, total_b = 0;
+                if (hipSetDevice(i) == hipSuccess && hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0)
+                    e.snap.vram_gib = (double) total_b / (double) (1ull << 30);
+                else if (prop.totalGlobalMem > 0)
+                    e.snap.vram_gib = (double) prop.totalGlobalMem / (double) (1ull << 30);
+            } else {
+                e.snap.vram_gib = 0;
+            }
+#ifdef __linux__
+            if (!e.bus_norm.empty()) read_sysfs(e.bus_norm, prop.integrated != 0, e.snap);
+#endif
+            devs_.push_back(std::move(e));
+        }
+        ok_ = !devs_.empty();
+        return ok_;
+    }
+    ~Nvml() = default;
+    bool ok() const { return ok_; }
+    size_t count() const { return devs_.size(); }
+    std::string driver() const {
+        if (!ok_) return "unknown";
+#ifdef __linux__
+        std::string v;
+        if (read_line("/sys/module/amdgpu/version", v) && !v.empty()) return v;
+#endif
+        int ver = 0;
+        if (hipDriverGetVersion(&ver) == hipSuccess && ver > 0) return format_hip_ver(ver);
+        return "unknown";
+    }
+    std::string cuda_driver() const {
+        if (!ok_) return "unknown";
+        int ver = 0;
+        if (hipRuntimeGetVersion(&ver) == hipSuccess && ver > 0) return format_hip_ver(ver);
+        return "unknown";
+    }
+    Snap snap(size_t i) const { return i < devs_.size() ? devs_[i].snap : Snap{}; }
+    bool snap_bus(const std::string& id, Snap& out) const {
+        if (!ok_) return false;
+        const std::string k = basalt::program::normalize_bus_id(id);
+        for (const auto& e : devs_) {
+            if (!e.bus_norm.empty() && e.bus_norm == k) {
+                out = e.snap;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    struct Entry {
+        std::string bus_norm;
+        Snap snap;
+    };
+    bool ok_ = false;
+    std::vector<Entry> devs_;
+
+    static std::string format_hip_ver(int v) {
+        if (v >= 10000000) return fmt("%d.%d.%d", v / 10000000, (v / 100000) % 100, v % 100000);
+        if (v >= 1000) return fmt("%d.%d", v / 1000, (v % 1000) / 10);
+        return std::to_string(v);
+    }
+    static bool read_line(const fs::path& p, std::string& out) {
+        std::ifstream f(p);
+        if (!f || !std::getline(f, out)) return false;
+        while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) out.pop_back();
+        return !out.empty();
+    }
+    static bool read_ll(const fs::path& p, long long& out) {
+        std::string s;
+        if (!read_line(p, s)) return false;
+        char* end = nullptr;
+        const long long v = std::strtoll(s.c_str(), &end, 10);
+        if (end == s.c_str()) return false;
+        out = v;
+        return true;
+    }
+    static int parse_pcie_gen(const std::string& s) {
+        if (s.find("64.0") != std::string::npos) return 6;
+        if (s.find("32.0") != std::string::npos) return 5;
+        if (s.find("16.0") != std::string::npos) return 4;
+        if (s.find("8.0") != std::string::npos) return 3;
+        if (s.find("5.0") != std::string::npos) return 2;
+        if (s.find("2.5") != std::string::npos) return 1;
+        return -1;
+    }
+    static int parse_dpm_active_mhz(const fs::path& p) {
+        std::ifstream f(p);
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.find('*') == std::string::npos) continue;
+            const size_t mhz_pos = line.find("Mhz");
+            const size_t pos = mhz_pos != std::string::npos ? mhz_pos : line.find("MHz");
+            if (pos == std::string::npos) continue;
+            size_t start = pos;
+            while (start > 0 && std::isdigit(static_cast<unsigned char>(line[start - 1]))) --start;
+            if (start < pos) return std::atoi(line.substr(start, pos - start).c_str());
+        }
+        return -1;
+    }
+    static void read_sysfs(const std::string& bus_norm, bool integrated, Snap& s) {
+        std::error_code ec;
+        for (const auto& ent : fs::directory_iterator("/sys/class/drm", ec)) {
+            const std::string name = ent.path().filename().string();
+            if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
+            const fs::path dev = ent.path() / "device";
+            std::ifstream ue(dev / "uevent");
+            if (!ue) continue;
+            std::string line, slot;
+            while (std::getline(ue, line)) {
+                if (line.rfind("PCI_SLOT_NAME=", 0) == 0) {
+                    slot = basalt::program::normalize_bus_id(line.substr(14));
+                    break;
+                }
+            }
+            if (slot != bus_norm) continue;
+
+            if (!integrated) {
+                long long vram_b = 0;
+                if (read_ll(dev / "mem_info_vram_total", vram_b) && vram_b > 0)
+                    s.vram_gib = (double) vram_b / (double) (1ull << 30);
+                std::string spd;
+                if (read_line(dev / "max_link_speed", spd) || read_line(dev / "current_link_speed", spd)) {
+                    const int gen = parse_pcie_gen(spd);
+                    if (gen > 0) s.pcie_gen = gen;
+                }
+                long long wid = 0;
+                if ((read_ll(dev / "current_link_width", wid) || read_ll(dev / "max_link_width", wid)) && wid > 0)
+                    s.pcie_width = (int) wid;
+            }
+            if (const int sm = parse_dpm_active_mhz(dev / "pp_dpm_sclk"); sm > 0) s.sm_mhz = sm;
+            if (const int mem = parse_dpm_active_mhz(dev / "pp_dpm_mclk"); mem > 0) s.mem_mhz = mem;
+
+            for (const auto& hw : fs::directory_iterator(dev / "hwmon", ec)) {
+                long long uw = 0;
+                if (read_ll(hw.path() / "power1_cap", uw) && uw > 0) {
+                    s.power_limit_w = (double) uw / 1e6;
+                    s.power_enforced_w = s.power_limit_w;
+                } else if (read_ll(hw.path() / "power1_average", uw) && uw > 0 && s.power_limit_w <= 0) {
+                    s.power_limit_w = (double) uw / 1e6;
+                    s.power_enforced_w = s.power_limit_w;
+                }
+                if (read_ll(hw.path() / "power1_cap_max", uw) && uw > 0) s.power_max_w = (double) uw / 1e6;
+                long long mc = 0;
+                if (read_ll(hw.path() / "temp1_input", mc) && mc > 0) s.temp_c = (double) mc / 1000.0;
+                break;
+            }
+            break;
+        }
+    }
+#else
     bool open() {
         lib_ = basalt::platform::DynLib::open_nvml();
         if (!lib_) return false;
@@ -232,6 +403,7 @@ private:
     int (*plim_)(void*, unsigned*) = nullptr;
     int (*pcon_)(void*, unsigned*, unsigned*) = nullptr;
     int (*clk_)(void*, int, unsigned*) = nullptr;
+#endif
 };
 
 // ---------------------------------------------------------------------------------------------- options
@@ -792,7 +964,11 @@ int main(int argc, char** argv) {
 
     if (o.hardware) {
         Nvml nvml;
+#if defined(__HIP_PLATFORM_AMD__) || defined(BASALT_HIP) || defined(BASALT_BACKEND_HIP)
+        if (!nvml.open()) basalt::log::warn("basalt-bench", "HIP/sysfs is unavailable: PCIe links are NOT recorded");
+#else
         if (!nvml.open()) basalt::log::warn("basalt-bench", "NVML is unavailable: PCIe links are NOT recorded");
+#endif
         const Hardware hw = measure_hardware();
         std::vector<std::pair<std::string, Nvml::Snap>> cards;
         for (const auto& x : hw.h2d) {
@@ -1013,12 +1189,21 @@ int main(int argc, char** argv) {
 
     Nvml nvml;
     const bool have_nvml = nvml.open();
+#if defined(__HIP_PLATFORM_AMD__) || defined(BASALT_HIP) || defined(BASALT_BACKEND_HIP)
+    if (!have_nvml) basalt::log::warn("basalt-bench", "HIP/sysfs is unavailable: power limits and clocks are NOT recorded");
+    if (o.community && (!have_nvml || nvml.count() == 0)) {
+        basalt::log::error("basalt-bench", "--community needs HIP/sysfs to read the GPU names, "
+                             "VRAM and power limits for the row; no GPU was found");
+        return 1;
+    }
+#else
     if (!have_nvml) basalt::log::warn("basalt-bench", "NVML is unavailable: power limits and clocks are NOT recorded");
     if (o.community && (!have_nvml || nvml.count() == 0)) {
         basalt::log::error("basalt-bench", "--community needs NVML (the NVIDIA driver's management library) to read the GPU names, "
                              "VRAM and enforced power limits for the row; it could not be loaded");
         return 1;
     }
+#endif
     if (o.community && std::string(BASALT_BENCH_GIT).find_first_not_of("0123456789abcdef") != std::string::npos) {
         basalt::log::error("basalt-bench", "--community needs a build from a git checkout: the row records the commit");
         return 1;
@@ -1437,11 +1622,13 @@ int main(int argc, char** argv) {
         power = fmt("%.0f W", primary.effective_power_limit_w());
     } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].effective_power_limit_w() > 0) {
         power = fmt("%.0f W", gpus_start[0].effective_power_limit_w());
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(BASALT_HIP) && !defined(BASALT_BACKEND_HIP)
     } else if (const auto smi = basalt::platform::capture_output(
                    {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus,
                     "--query-gpu=power.limit,enforced.power.limit", "--format=csv,noheader,nounits"}, false);
                smi) {
         if (const double w = first_positive_csv(*smi); w > 0) power = fmt("%.0f W", w);
+#endif
     }
     // an integrated GPU has no power limit NVML reads (the system's is not the GPU's): no warning, the table says unknown.
     // Under --community a discrete GPU cannot use --power-label; the community-row check below reports any unread limit.
@@ -1554,7 +1741,7 @@ int main(int argc, char** argv) {
         for (const std::string& id : basalt::program::split_gpu_ids(info.count("gpus") ? info["gpus"] : "")) {
             Nvml::Snap g;
             if (!nvml.snap_bus(id, g) || g.name.empty()) {
-                gpu_err = "NVML could not read the GPU at " + id;
+                gpu_err = "could not read GPU info at " + id;
                 break;
             }
             // NVML gives an integrated GPU no memory size and no power limit: its memory is the machine's, and
@@ -1575,7 +1762,7 @@ int main(int argc, char** argv) {
                 break;
             }
             if (g.vram_gib <= 0 || g.power_enforced_w <= 0) {
-                gpu_err = "NVML could not read the GPU at " + id;
+                gpu_err = "could not read GPU VRAM or power limit at " + id;
                 break;
             }
             g.name = short_card(g.name);
@@ -1685,8 +1872,10 @@ int main(int argc, char** argv) {
         for (const auto& g : gpus_start) {
             j.begin_obj();
             j.key("name"); j.str(g.name);
+            if (!g.arch.empty()) { j.key("arch"); j.str(g.arch); }
             j.key("power_limit_w"); j.num(g.effective_power_limit_w());
             j.key("power_max_w"); j.num(g.power_max_w);
+            if (g.temp_c > 0) { j.key("temp_c"); j.num(g.temp_c); }
             j.key("sm_mhz"); j.integer(g.sm_mhz);
             j.key("mem_mhz"); j.integer(g.mem_mhz);
             j.end_obj();

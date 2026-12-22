@@ -1587,6 +1587,9 @@ add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
+if(BASALT_BACKEND STREQUAL "HIP")
+  target_link_libraries(basalt_bench_objects PUBLIC ${_gpu_runtime_target})
+endif()
 basalt_embed_manifest(basalt-bench)
 target_compile_definitions(basalt_bench_objects PRIVATE
   BASALT_BENCH_ENGINE="$<TARGET_FILE:basalt>"
