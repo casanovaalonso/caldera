@@ -163,7 +163,7 @@ class Service:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
         return self._marks
 
@@ -2247,7 +2247,7 @@ class Service:
                         else:
                             # the thinking closed itself: the call opens after the blank line the template puts
                             # before a call (or after closing an open block on a block-structured dialect)
-                            if self.dialect.thinks_in_blocks and parser.state == "content":
+                            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and parser.state == "content":
                                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                                 close_n = len(close_ids)
                                 extra = close_ids + self.tok.encode(force, parse_special=True)
