@@ -1,5 +1,7 @@
 # Caldera
 
+[![Hugging Face Collection](https://img.shields.io/badge/Hugging%20Face-Caldera%20Models-FFD21E?style=for-the-badge&logo=huggingface&logoColor=000)](https://huggingface.co/collections/yassinsolim/caldera-models) [![Hugging Face Profile](https://img.shields.io/badge/Hugging%20Face-yassinsolim-FFD21E?style=for-the-badge&logo=huggingface&logoColor=000)](https://huggingface.co/yassinsolim)
+
 A single-binary, zero-dependency AMD ROCm/HIP inference engine and OpenAI-compatible server for large language models, built for AMD Radeon GPUs (RDNA 4, RDNA 3.5, RDNA 3, and RDNA 2) on Linux and Windows.
 
 Forked from [Basalt](https://github.com/jesdga95/basalt), with custom HIP/WMMA kernels, RDNA 2/3/3.5/4 multi-architecture support, calibrated NVFP4 and sub-4-bit STQ packs, and an embedded web chat UI.
@@ -93,7 +95,7 @@ See [docs/building.md](docs/building.md) and [docs/running.md](docs/running.md) 
 
 ## Models
 
-Pre-packed `.basalt` models download directly from Hugging Face (`basalt-engine` / upstream packs). See [docs/model-file.md](docs/model-file.md) for how packs are built and verified.
+Pre-packed `.basalt` models are available in the **[Caldera Models Hugging Face Collection](https://huggingface.co/collections/yassinsolim/caldera-models)** (and on [@yassinsolim](https://huggingface.co/yassinsolim) / upstream `basalt-engine` packs). See [docs/model-file.md](docs/model-file.md) for how packs are built and verified.
 
 | Model | Params (Active) | Recommended Pack | Min VRAM | Docs | Precision |
 | --- | --- | --- | ---: | --- | --- |
