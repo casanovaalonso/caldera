@@ -314,8 +314,8 @@ template <int HD, bool I8, bool F4, int NTL, class SegView = DecSegs>
 // (launched through launch_pdl: q and the cache come from the kernels before, read after pdl_wait, so not __restrict__;
 // three blocks an SM at head width 128, two blocks an SM at head width 256 with NTL=2 swizzled dynamic shared memory)
 // F4 (with I8): the quantized cache is NVFP4 (KvInt8::fp4), each 8 values from 4 code bytes and their group's scale byte
-#if defined(BASALT_HIP_GFX12)
-// RDNA4 has 64 KiB LDS/CU; HD==256 NTL==2 uses 48 KiB LDS (1 block/CU max), so minBlocks=2 only forced 1,238 VGPR spills.
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
+// RDNA3/4 have 64 KiB LDS/CU; HD==256 NTL==2 uses 48 KiB LDS (1 block/CU max), so minBlocks=2 only forced VGPR spills.
 __global__ void __launch_bounds__(128, HD == 128 ? 2 : 1)
 #else
 __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
@@ -609,7 +609,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                 float s[CHUNK / 8][4];
 #pragma unroll
                 for (int nc = 0; nc < CHUNK / 8; ++nc) s[nc][0] = s[nc][1] = s[nc][2] = s[nc][3] = 0.0f;
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
 #pragma unroll 1
                 for (int k = 0; k < HD; k += 16) {
                     unsigned a0, a1, a2, a3;
@@ -702,7 +702,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
                     const __half2 h = __floats2half2_rn(lo, hi);
                     return *reinterpret_cast<const unsigned*>(&h);
                 };
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
 #pragma unroll 1
                 for (int kk = 0; kk < CHUNK / 16; ++kk) {
                     const unsigned a0 = h2(s[2 * kk][0], s[2 * kk][1]), a1 = h2(s[2 * kk][2], s[2 * kk][3]);

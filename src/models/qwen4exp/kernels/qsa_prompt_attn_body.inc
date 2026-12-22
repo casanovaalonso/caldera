@@ -1021,7 +1021,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         for (int nt = 0; nt < 2; ++nt) score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
         if constexpr (KIND == KV3_FP16) {   // K rows as stored: the B fragments of both 8-cell halves from one ldmatrix
             const int k_row = (lane & 7) + ((lane >> 4) << 3), k_half = (lane >> 3) & 1;
-#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
 #pragma unroll 1
 #else
 #pragma unroll
@@ -1033,7 +1033,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 mma161616(score[0], score[1], a, b, b + 2);
             }
         } else if constexpr (KIND == KV3_INT8) {
-#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
 #pragma unroll 1
 #else
 #pragma unroll
@@ -1077,7 +1077,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             float score_odd[2][4];
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) score_odd[nt][0] = score_odd[nt][1] = score_odd[nt][2] = score_odd[nt][3] = 0.0f;
-#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX103)
 #pragma unroll 1
 #else
 #pragma unroll

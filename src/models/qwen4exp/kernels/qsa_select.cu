@@ -2027,7 +2027,7 @@ __device__ __forceinline__ void tp_rescore_stage(int64_t qi, const float* __rest
         float acc[IDX_HEADS][4];
 #pragma unroll
         for (int h = 0; h < IDX_HEADS; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
 #pragma unroll 1
 #else
 #pragma unroll 4
@@ -2039,7 +2039,7 @@ __device__ __forceinline__ void tp_rescore_stage(int64_t qi, const float* __rest
             bh[1] = tf32_hi(kx1);
             bl[0] = tf32_hi(kx0 - __uint_as_float(bh[0]));
             bl[1] = tf32_hi(kx1 - __uint_as_float(bh[1]));
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12)
 #pragma unroll 1
 #else
 #pragma unroll
