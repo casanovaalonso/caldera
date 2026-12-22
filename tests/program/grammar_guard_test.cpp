@@ -833,6 +833,34 @@ int run_grammar_guard_test() {
         CHECK(scan_text(name, other) == (int) char_ids(other).size() - 1);
         set_tool_form(saved_tf);
     }
+    {   // sorted, separated parameters (Gemma 4's calls), none required, others allowed: the separator goes before those too
+        const ToolForm saved_tf = tool_form();
+        ToolForm tf;
+        tf.call_open = "<tool_call>";
+        tf.call_close = "</tool_call>";
+        tf.fn_open = "call:";
+        tf.fn_mid = "{";
+        tf.fn_close = "}";
+        tf.param_mid_value = ":";
+        tf.param_sep = ",";
+        tf.sorted_args = true;
+        tf.trigger = "<tool_call>";
+        set_tool_form(tf);
+        const PackVocab cv = load_chars();
+        std::string err;
+        const std::string tools =
+            R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
+            R"("properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"additionalProperties":{"type":"integer"}}}}],)"
+            R"("tool_choice":"auto"})";
+        const auto accepts = [&](const char* args) {
+            Guard g(cv);
+            CHECK(g.begin(tools, nullptr, 0, err));
+            return scan_text(g, std::string("<tool_call>call:f{") + args + "}</tool_call>") == -1;
+        };
+        for (const char* args : {"", "a:1", "a:1,b:2", "x:3", "a:1,x:3", "a:1,b:2,x:3,y:4"}) CHECK(accepts(args));
+        for (const char* args : {"a:1x:3", "x:3y:4", ",x:3", "a:1,"}) CHECK(!accepts(args));
+        set_tool_form(saved_tf);
+    }
 
     {   // Guard::propose_drafts & Guard::refine_drafts: pruning, forced completion, lazy triggers, thinking, blocks, and verify-loop parity
         const ToolForm saved_tf = tool_form();

@@ -720,18 +720,17 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     if (all_items[i].req) body += sep + all_items[i].rule + " ";
                     else body += "(" + sep + all_items[i].rule + ")? ";
                 }
-            } else if (!form.param_sep.empty()) {
+            } else if (!form.param_sep.empty()) {   // any of them may be left out, so the separator goes between two
                 std::vector<std::string> opts;
                 for (const auto& it : all_items) opts.push_back(it.rule);
+                if (extra) opts.push_back(make_extra_param());
                 const std::string opt_r = c.add_rule(fn_id + "-opt", join(opts, " | "));
                 body = "(" + opt_r + " (" + sep + opt_r + ")*)? ";
             } else {
                 for (const auto& it : all_items) body += "(" + it.rule + ")? ";
             }
-            if (extra) {
-                const std::string ep = make_extra_param();
-                body += "(" + (first_req < all_items.size() ? sep : "") + ep + ")* ";
-            }
+            if (extra && (first_req < all_items.size() || form.param_sep.empty()))
+                body += "(" + sep + make_extra_param() + ")* ";
         } else {
         const size_t n = req_items.size();
         if (n == 1 || n > opt.max_permute) {
