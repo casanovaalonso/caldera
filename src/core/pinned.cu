@@ -61,7 +61,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         const RamPin p = pin_ram(base, bytes, bytes, bounds, /*mapped=*/true);
         registered_bytes = p.registered_bytes;
         locked_bytes = p.locked_bytes;
-        if (p.sliced) {   // `refused` is empty when every slice registered
+        if (p.sliced) {   // every slice may have registered (`refused` is empty): each still unregisters by its own start
             slice_bytes = 1;   // sliced; the uniform constructor records the size
             slice_starts = p.slice_starts;
             registered_slices = p.slices;
