@@ -219,6 +219,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         !std::isfinite(hp_.eps) || hp_.eps < 0.f || !std::isfinite(hp_.rope_theta) || hp_.rope_theta < 0.f) {
         return fail("invalid projector hyper-parameters");
     }
+    // every block has tensors of its own, and the encoders size their layer tables by this count
+    if ((uint64_t) hp_.layers > n_tensors) return fail("invalid projector hyper-parameters");
     for (const char* k : {"clip.vision.image_mean", "clip.vision.image_std"}) {
         auto it = kv.find(k);
         if (it == kv.end() || it->second.arr.size() != 3) return fail(std::string("missing metadata ") + k);

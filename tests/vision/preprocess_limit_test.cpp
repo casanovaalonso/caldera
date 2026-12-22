@@ -142,7 +142,7 @@ int main() {
         append_u64(b, (uint64_t) s.size());
         b.insert(b.end(), s.begin(), s.end());
     };
-    auto make_base_gguf = [&](uint64_t n_tensors, uint64_t extra_kv, float std0 = 0.5f) {
+    auto make_base_gguf = [&](uint64_t n_tensors, uint64_t extra_kv, float std0 = 0.5f, uint32_t blocks = 1) {
         std::vector<uint8_t> b;
         append_u32(b, 0x46554747u);
         append_u32(b, 3u);
@@ -160,7 +160,7 @@ int main() {
         kv_u32("clip.vision.patch_size", 16);
         kv_u32("clip.vision.embedding_length", 1152);
         kv_u32("clip.vision.feed_forward_length", 4304);
-        kv_u32("clip.vision.block_count", 1);
+        kv_u32("clip.vision.block_count", blocks);
         kv_u32("clip.vision.attention.head_count", 16);
         kv_u32("clip.vision.projection_dim", 2560);
         kv_f32_3("clip.vision.image_mean", 0.5f, 0.5f, 0.5f);
@@ -208,6 +208,16 @@ int main() {
         Mmproj mp;
         err.clear();
         check(!mp.open(basalt::core::FileRange(tmp), err) && !err.empty(), "mmproj refuses zero image_std");
+    }
+    {
+        // Case 5: more blocks than the file has tensors (the encoders size their layer tables by the count)
+        auto b = make_base_gguf(1, 0, 0.5f, 0x7fffffffu);
+        append_str(b, "t0"); append_u32(b, 1u); append_u64(b, 1u); append_u32(b, 0u); append_u64(b, 0u);
+        b.resize(b.size() + 64, 0);
+        check(write_gguf(tmp, b), "wrote block count fixture");
+        Mmproj mp;
+        err.clear();
+        check(!mp.open(basalt::core::FileRange(tmp), err) && !err.empty(), "mmproj refuses more blocks than tensors");
     }
     std::remove(tmp.c_str());
 
