@@ -13,6 +13,10 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(BASALT_BACKEND_HIP)
+#include <hip/hip_runtime.h>
+#endif
+
 namespace basalt::program {
 
 namespace {
@@ -66,6 +70,38 @@ struct NvmlCards {
     bool ok = false;
 };
 
+#if defined(BASALT_BACKEND_HIP)
+NvmlCards read_hip() {
+    NvmlCards out;
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess) return out;
+    for (int i = 0; i < n; ++i) {
+        GpuCard c;
+        c.token = std::to_string(i);
+        c.smi = i;
+        std::string id;
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) == hipSuccess) {
+            const char* raw_name = prop.name[0] ? prop.name : prop.gcnArchName;
+            c.name = short_name(raw_name);
+            c.cc_major = prop.major;
+            c.cc_minor = prop.minor;
+            c.vram = static_cast<uint64_t>(prop.totalGlobalMem);
+            if (prop.memoryClockRate > 0 && prop.memoryBusWidth > 0)
+                c.mem_gbps = static_cast<double>(prop.memoryClockRate) * static_cast<double>(prop.memoryBusWidth) / 4000000.0;
+        }
+        char bus_id[64] = {0};
+        if (hipDeviceGetPCIBusId(bus_id, sizeof bus_id, i) == hipSuccess && bus_id[0] != '\0')
+            id = bus_id;
+        else
+            id = "hip-" + std::to_string(i);
+        out.cards.push_back(c);
+        out.uuids.push_back(id);
+    }
+    out.ok = true;
+    return out;
+}
+#else
 NvmlCards read_nvml() {
     NvmlCards out;
     const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
@@ -114,6 +150,7 @@ NvmlCards read_nvml() {
     if (shut) shut();
     return out;
 }
+#endif
 
 }  // namespace
 
@@ -167,7 +204,12 @@ bool parse_shares(const std::string& text, size_t n, std::vector<double>& out) {
     return out.size() == n;
 }
 
-std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_major) + std::to_string(c.cc_minor); }
+std::string arch_name(const GpuCard& c) {
+#if defined(BASALT_BACKEND_HIP)
+    if (c.cc_major >= 10) return "gfx" + std::to_string(c.cc_major) + std::to_string(c.cc_minor);
+#endif
+    return "sm_" + std::to_string(c.cc_major) + std::to_string(c.cc_minor);
+}
 
 }  // namespace
 
@@ -315,7 +357,11 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
 }
 
 std::vector<GpuCard> visible_gpus(bool& known) {
+#if defined(BASALT_BACKEND_HIP)
+    const NvmlCards nv = read_hip();
+#else
     const NvmlCards nv = read_nvml();
+#endif
     const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
     if (env == nullptr) {
         known = nv.ok;

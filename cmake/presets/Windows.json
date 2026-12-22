@@ -21,12 +21,39 @@
         "BASALT_HIP_ARCHES": "gfx1201;gfx1100;gfx1101",
         "CMAKE_HIP_ARCHITECTURES": "gfx1201;gfx1100;gfx1101"
       }
+    },
+    {
+      "name": "hip-windows-ninja",
+      "displayName": "HIP Release (Windows, Ninja + clang)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-hip-ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BASALT_BACKEND": "HIP",
+        "BASALT_MODELS": "all",
+        "BASALT_HIP_ARCHES": "gfx1201;gfx1100;gfx1101",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1201;gfx1100;gfx1101",
+        "CMAKE_C_COMPILER": "$env{HIP_PATH}/bin/clang.exe",
+        "CMAKE_CXX_COMPILER": "$env{HIP_PATH}/bin/clang++.exe",
+        "CMAKE_HIP_COMPILER": "$env{HIP_PATH}/bin/clang++.exe",
+        "CMAKE_PREFIX_PATH": "$env{HIP_PATH};$env{HIP_PATH}/lib/cmake"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "hip-windows-vs2022",
       "configurePreset": "hip-windows-vs2022",
+      "configuration": "Release"
+    },
+    {
+      "name": "hip-windows-ninja",
+      "configurePreset": "hip-windows-ninja",
       "configuration": "Release"
     }
   ]
