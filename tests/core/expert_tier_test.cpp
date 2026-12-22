@@ -356,6 +356,59 @@ int main() {
         }
         cudaFreeHost(h_rows);
     }
+    // a model that keeps host_blob addresses (ExpertTierSpec::keeps_host_blobs), with experts left in the file: lookups of
+    // those leave every address on the expert it was given for
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kSlots;
+        spec.diag_tier_vram = kSlots;
+        spec.diag_tier_frozen = true;   // no promotion moves an expert either
+        spec.keeps_host_blobs = true;
+        core::ExpertTier tier(spec);
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve reserve;
+        bool ok = tier.open(reserve, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        if (!ok) std::fprintf(stderr, "kept host blobs: %s\n", err.c_str());
+        CHECK(ok);
+        if (ok) {
+            std::vector<const uint8_t*> at((size_t) kLayers * kExperts);
+            int in_file = 0;
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const core::ExpertTier::Source src = tier.locate(l, e);
+                    if (!src.dev) at[(size_t) l * kExperts + e] = tier.host_blob(l, e);
+                    in_file += !src.dev && !src.pinned;
+                }
+            CHECK(in_file > 0);
+            for (int l = 0; l < kLayers; ++l)
+                for (int32_t e = 0; e < kExperts; ++e) {
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(l, &e, 1, lk, err));
+                }
+            tier.settle();
+            for (size_t i = 0; i < at.size(); ++i)
+                if (at[i]) CHECK(std::memcmp(at[i], data.data() + i * blob, blob) == 0);
+        }
+        cudaFreeHost(h_rows);
+    }
     // a second card holding homes of its own: a lookup of one of them is a second card hit, and its slots hold the pack's bytes
     if (n_dev >= 2) {
         core::ExpertTierSpec spec;

@@ -199,6 +199,11 @@ int main() {
         CHECK(place_of_rank(h, 59, 33) == Place::Main && place_of_rank(h, 59, 34) == Place::Peer && place_of_rank(h, 59, 80) == Place::Ram);
     }
 
+    // a miss reads the file's expert into a RAM place only where both exist and the model does not keep places' addresses
+    CHECK(reads_into_ram(45, 305, false));
+    CHECK(!reads_into_ram(45, 305, true));
+    CHECK(!reads_into_ram(0, 384, false) && !reads_into_ram(45, 0, false));
+
     // the machine's capacity decides homes against copies-only: the same live free RAM, different results
     {
         Homes h = plan_homes(384, 22, 46, 338, 345);   // fits, but not twice over: homes, the live room fills the rest

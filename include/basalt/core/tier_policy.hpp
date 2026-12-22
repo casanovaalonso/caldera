@@ -80,6 +80,12 @@ inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_sl
     return h;
 }
 
+/// Whether the file's experts are read into the RAM tier's places as lookups miss them: not for a model that keeps the
+/// places' addresses across lookups (ExpertTierSpec::keeps_host_blobs), which such a read would fill with another expert.
+inline bool reads_into_ram(int file_homes, int ram_places, bool keeps_host_blobs) {
+    return file_homes > 0 && ram_places > 0 && !keeps_host_blobs;
+}
+
 /// Host RAM room a tier covering `n_layers` of the model's `total_layers` MoE layers counts toward `plan_homes`'s
 /// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
 /// layer (`total_layers <= n_layers`, including `total_layers == 0`), returns `whole_room` unchanged.
