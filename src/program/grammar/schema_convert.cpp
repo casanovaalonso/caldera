@@ -329,7 +329,7 @@ bool is_reserved_name(const std::string& name) {
 const int kMaxPatternDepth = 100;
 const size_t kMaxExcludedName = 1000;   // not_strings nests one group per character, within the parser's group limit
 const size_t kMaxAllOfDepth = 256;
-const int kMaxVisitDepth = 200;         // the JSON reader's nesting limit; $ref targets below it are visited later
+const int kMaxVisitDepth = 200;         // the JSON reader's nesting limit; $ref and allOf nodes below it are visited later
 
 bool non_literal(char c) {
     switch (c) {
@@ -494,8 +494,9 @@ struct SchemaConverter::Impl {
     bool dotall;
     std::map<std::string, std::string> rules;
     std::unordered_map<const SchemaNode*, std::string> ref_rule_names;
+    std::unordered_map<const SchemaNode*, std::string> all_of_rule_names;   // empty until a second visit reserves a name
     std::unordered_set<std::string> reserved_ref_names;
-    std::vector<std::pair<const SchemaNode*, std::string>> deferred_refs;   // $ref targets and their reserved rule names
+    std::vector<std::pair<const SchemaNode*, std::string>> deferred;   // nodes to visit later and their reserved rule names
     int visit_depth = 0;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
@@ -1003,6 +1004,15 @@ struct SchemaConverter::Impl {
         return out.str();
     }
 
+    std::string reserve_rule_name(const std::string& base) {
+        std::string chosen = base;
+        for (int suffix = 0; rules.find(chosen) != rules.end() || reserved_ref_names.count(chosen); ++suffix) {
+            chosen = base + std::to_string(suffix);
+        }
+        reserved_ref_names.insert(chosen);
+        return chosen;
+    }
+
     std::string resolve_ref(const SchemaNode& schema) {
         if (!schema.target) {
             errors.push_back("Unresolved $ref " + schema.ref);
@@ -1013,20 +1023,10 @@ struct SchemaConverter::Impl {
 
         auto it = schema.ref.find('#');
         std::string ref_fragment = it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref;
-        std::string base = "ref" + sanitize(ref_fragment);
-        std::string chosen = base;
-        if (rules.find(chosen) != rules.end() || reserved_ref_names.count(chosen)) {
-            int suffix = 0;
-            while (rules.find(base + std::to_string(suffix)) != rules.end() ||
-                   reserved_ref_names.count(base + std::to_string(suffix))) {
-                ++suffix;
-            }
-            chosen = base + std::to_string(suffix);
-        }
+        const std::string chosen = reserve_rule_name("ref" + sanitize(ref_fragment));
         ref_rule_names[schema.target] = chosen;
-        reserved_ref_names.insert(chosen);
         if (visit_depth > kMaxVisitDepth) {
-            deferred_refs.emplace_back(schema.target, chosen);
+            deferred.emplace_back(schema.target, chosen);
             return chosen;
         }
         std::string actual = visit(*schema.target, chosen);
@@ -1227,6 +1227,24 @@ struct SchemaConverter::Impl {
             return visit(*schema.children[0], name);
         }
 
+        // Flattening copies the properties of a $ref branch, so a recursive type leads back to this node. The second
+        // visit reserves a rule name, the ones inside and after it refer to that rule.
+        const auto shared = all_of_rule_names.find(&schema);
+        if (shared != all_of_rule_names.end() && !shared->second.empty()) return shared->second;
+        if (visit_depth > kMaxVisitDepth) {
+            deferred.emplace_back(&schema, reserve_rule_name("all-of"));
+            return deferred.back().second;
+        }
+        const auto [entry, first_visit] = all_of_rule_names.try_emplace(&schema);
+        if (first_visit) return flatten_all_of(schema, name, rule_name);
+        const std::string reserved = entry->second = reserve_rule_name(sanitize(rule_name));
+        const std::string actual = flatten_all_of(schema, reserved, reserved);
+        if (actual != reserved) add_rule(reserved, actual);
+        return reserved;
+    }
+
+    // The rule for the intersection of two or more allOf branches.
+    std::string flatten_all_of(const SchemaNode& schema, const std::string& name, const std::string& rule_name) {
         std::unordered_set<const SchemaNode*> active{&schema};
         std::unordered_set<std::string> required;
         std::vector<std::pair<std::string, const SchemaNode*>> properties;
@@ -1568,17 +1586,19 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
         Impl& impl;
         ScopeClear(Impl& i) : impl(i) {
             impl.ref_rule_names.clear();
+            impl.all_of_rule_names.clear();
             impl.reserved_ref_names.clear();
         }
         ~ScopeClear() {
             impl.ref_rule_names.clear();
+            impl.all_of_rule_names.clear();
             impl.reserved_ref_names.clear();
         }
     } scope(*impl_);
     const std::string rule = impl_->visit(schema, name == "root" ? "" : name);
-    while (!impl_->deferred_refs.empty()) {
-        const auto [target, reserved] = std::move(impl_->deferred_refs.back());
-        impl_->deferred_refs.pop_back();
+    while (!impl_->deferred.empty()) {
+        const auto [target, reserved] = std::move(impl_->deferred.back());
+        impl_->deferred.pop_back();
         const std::string actual = impl_->visit(*target, reserved);
         if (actual != reserved) impl_->add_rule(reserved, actual);
     }
