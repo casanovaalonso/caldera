@@ -50,7 +50,15 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint32_t b = (codes >> (8 * e)) & 0xffu;
-        h[e] = __floats2half2_rn(kv4_value(b & 15u) * s, kv4_value(b >> 4) * s);
+        __half2 p = __floats2half2_rn(kv4_value(b & 15u) * s, kv4_value(b >> 4) * s);
+#ifdef BASALT_BACKEND_HIP
+        // Preserve the E2M1 sign bit on -0.0 (code 8) so decoded fp16 bits match host dequantization.
+        uint32_t u;
+        __builtin_memcpy(&u, &p, 4);
+        u |= ((b & 8u) << 12) | ((b & 0x80u) << 24);
+        __builtin_memcpy(&p, &u, 4);
+#endif
+        h[e] = p;
     }
     return *reinterpret_cast<uint4*>(h);
 }

@@ -67,6 +67,7 @@ __device__ __forceinline__ void pdl_launch_dependents() {}
 #endif
 
 inline bool pdl_launch_wanted() { return false; }
+inline bool pdl_consume_plain() { return false; }
 
 #if defined(__HIPCC__)
 template <typename... KArgs, typename... Args>
@@ -136,6 +137,17 @@ inline bool pdl_kernel_ok(const void* func) {
 
 /// For a launch made by hand (cudaLaunchKernelEx): true when the scope asks for the programmatic attribute here
 /// (consumes the scope's plain count as launch_pdl does).
+inline bool pdl_consume_plain() {
+#if defined(PDL_LAUNCH)
+    PdlState& ps = pdl_state();
+    if (ps.on && ps.plain > 0) {
+        --ps.plain;
+        return true;
+    }
+#endif
+    return false;
+}
+
 inline bool pdl_launch_wanted() {
 #if defined(PDL_LAUNCH)
     PdlState& ps = pdl_state();

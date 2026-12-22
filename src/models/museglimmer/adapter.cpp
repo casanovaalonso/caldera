@@ -1,8 +1,11 @@
 // Muse Glimmer adapter: registers the architecture, validates and describes the file from its `museglimmer.*` metadata, and
 // loads the pack into a MuseGlimmerModel.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+
+#include <cstdlib>
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
@@ -57,6 +60,19 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        if (a == "--kv") {
+            o.kv = args.next("--kv");
+        } else if (a == "--spec") {
+            o.spec = std::atoi(args.next("--spec"));
+            o.spec_given = true;
+        } else if (a == "--draft-log") {
+            core::diagnostics().draft_log = args.next("--draft-log");
+        } else {
+            return false;
+        }
+        return true;
+    }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
