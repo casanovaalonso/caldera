@@ -261,6 +261,20 @@ class ConvertTest(unittest.TestCase):
                 self.assertFalse(partial.exists())
                 self.assertEqual(ModelFile(str(out)).read("data"), b"first")
 
+    @unittest.skipIf(os.name == "nt", "Windows publishes with a rename")
+    def test_a_failed_publish_without_hard_links_leaves_the_name_free(self):
+        out = self.t / "shared.basalt"
+        partial, w = S.stage_pack(out)
+        w.add_bytes("data", b"finished")
+        w.close()
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "Operation not permitted")):
+            with mock.patch.object(os, "replace", side_effect=OSError(5, "Input/output error")):
+                with self.assertRaisesRegex(SystemExit, re.escape(partial.name)):
+                    S.publish_pack(partial, out, force=False)
+            self.assertFalse(out.exists())
+            S.publish_pack(partial, out, force=False)
+        self.assertEqual(ModelFile(str(out)).read("data"), b"finished")
+
     def test_a_finished_pack_outlives_a_failed_publish(self):
         out = self.t / "shared.basalt"
         out.write_bytes(b"open in another process")

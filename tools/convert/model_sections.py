@@ -61,7 +61,11 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
                 raise
             except OSError:                     # no hard links here (exFAT, FAT, some network mounts): claim the name first
                 os.close(os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                os.replace(partial, out)
+                try:
+                    os.replace(partial, out)
+                except OSError:                 # the empty claim would make the next run refuse the name
+                    out.unlink(missing_ok=True)
+                    raise
     except FileExistsError:
         partial.unlink(missing_ok=True)
         raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
