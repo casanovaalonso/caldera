@@ -49,6 +49,9 @@ __device__ __forceinline__ void dense_lds_barrier() {
     asm volatile("s_wait_dscnt 0" ::: "memory");
     __builtin_amdgcn_s_barrier_signal(-1);
     __builtin_amdgcn_s_barrier_wait(-1);
+#elif defined(BASALT_HIP_GFX11)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_s_barrier();
 #else
     __syncthreads();
 #endif
@@ -180,7 +183,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
                     }
 #pragma unroll
                     for (int c = 0; c < CH; ++c) sv[c] += __shfl_xor_sync(0xffffffffu, sv[c], 1);
-#if defined(BASALT_HIP_GFX12)
+#if defined(BASALT_HIP_GFX12) || defined(BASALT_HIP_GFX11)
                     if constexpr (CH == 4) {
                         const int grp = lane >> 3;
                         const int src0 = (lane & 7) * 4;

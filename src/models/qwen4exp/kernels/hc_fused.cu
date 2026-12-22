@@ -236,7 +236,7 @@ bool hc_fused_supported_a3b();
 void hc_fused_set_debug_a3b(unsigned long long*);
 void hc_fused_read_a3b(const HcFusedArgs&, void*);
 bool hc_fused_supported() { return true; }
-bool hc_fused_q8_rows_ok() { return false; }
+bool hc_fused_q8_rows_ok() { return true; }
 unsigned hc_fused_pub_arrivals() { return 1u; }
 void hc_fused_init() {}
 void hc_fused_set_debug(unsigned long long*) {}

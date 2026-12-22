@@ -136,7 +136,14 @@ __global__ void __launch_bounds__(128) hip_i8row_swiglu_down_scale_kernel(
 #pragma unroll
         for (int i = 0; i < B; ++i) {
             if (s0 + i < steps && (s0 + i) * 16 + b < nb) {
+#if defined(BASALT_HIP_GFX11)
+                using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+                const v4u32 pv = __builtin_nontemporal_load(
+                    reinterpret_cast<const v4u32*>(wr + (size_t) (s0 + i) * 512));
+                wq[i] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+#else
                 wq[i] = *reinterpret_cast<const uint4*>(wr + (size_t) (s0 + i) * 512);
+#endif
             }
         }
         if (s0 == 0) {
