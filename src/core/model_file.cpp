@@ -446,6 +446,11 @@ bool ModelFile::register_gguf_view(std::string& err) const {
                 return false;
             }
         }
+        // the readers take the size from the shape, not from `bytes` (0: a type whose size the shape does not give)
+        if (tensor_payload_bytes(ti) > sec->bytes - off->u64()) {
+            err = path_ + ": tensor " + name + " runs past the end of its section";
+            return false;
+        }
         ti.offset = sec->offset + off->u64();
         view->tensors.push_back(std::move(ti));
     }

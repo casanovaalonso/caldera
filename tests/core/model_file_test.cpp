@@ -206,6 +206,9 @@ int main() {
             R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[4],"offset":-1}}})",
             R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[4],"offset":999999}}})",
             R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[4],"offset":0,"bytes":-8}}})",
+            // the shape needs 4 bytes more than the section holds, with and without a `bytes` that fits
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[2049],"offset":0}}})",
+            R"({"format":"basalt","gguf_kv":{},"tensors":{"w":{"type_id":0,"shape":[2049],"offset":0,"bytes":8192}}})",
         };
         for (size_t idx = 0; idx < bad_metas.size(); ++idx) {
             const std::string bp = write_model(d.path / ("bad_meta_" + std::to_string(idx) + ".basalt"),
