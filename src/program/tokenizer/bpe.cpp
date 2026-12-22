@@ -95,6 +95,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                 if (!sc.integer(t)) { err = "token_type.json: bad entry"; return false; }
                 types.push_back((int8_t) t);
             } while (sc.eat(','));
+            if (!sc.eat(']')) { err = "token_type.json: unterminated"; return false; }
         }
     }
 
