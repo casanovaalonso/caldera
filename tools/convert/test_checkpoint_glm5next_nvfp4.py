@@ -212,6 +212,11 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
         with self.assertRaises(ConvertError) as got:
             G._index_safetensors(self.ck.parent / "not-here", {"model00001-of-00001.safetensors"})
         self.assertIn("missing checkpoint shard", str(got.exception))
+        shard = self.ck / "model00001-of-00001.safetensors"
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / shard.name).write_bytes(shard.read_bytes()[:-1])
+            with self.assertRaisesRegex(ConvertError, "truncated"):
+                G._index_safetensors(Path(tmp), {shard.name})
         for cols in (self.n_embd + 1, self.n_embd + 32):
             with self.subTest(cols):
                 with self.assertRaises(ConvertError) as got:

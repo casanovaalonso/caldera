@@ -1023,7 +1023,7 @@ class Fp8PleTableRecordTest(unittest.TestCase):
         scale = np.array([0.5], np.float32)
         tens = {stem + "shard_0.weight": ("F8_E4M3", (rows, dim), np.full((rows, dim), 0x38, np.uint8).tobytes()),
                 stem + "weight_scale": (scale_dtype, (1,),
-                                        bf16(scale).tobytes() if scale_dtype == "BF16" else scale.tobytes())}
+                                        {"BF16": bf16(scale), "F16": scale.astype(np.float16), "F32": scale}[scale_dtype].tobytes())}
         write_safetensors(d / "model-00001-of-00001.safetensors", tens)
         return S.PleFp8([d / "model-00001-of-00001.safetensors"], quant=quant, dim=dim)
 

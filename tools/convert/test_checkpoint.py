@@ -515,6 +515,19 @@ class TruncationTest(unittest.TestCase):
             p.write_bytes(full[:5])
             with self.assertRaises(S.ConvertError):
                 S.read_safetensors_header(p)
+            p.write_bytes(struct.pack("<Q", 5) + b"{nope")
+            with self.assertRaisesRegex(S.ConvertError, "not a safetensors file"):
+                S.read_safetensors_header(p)
+
+    def test_a_byte_range_that_is_not_its_shapes_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "x.safetensors"
+            for shape, raw in (((4, 2), b"\1" * 8), ((2,), b"\1" * 8)):   # short: read on into b; long: a tail nobody reads
+                write_safetensors(p, {"a": ("BF16", shape, raw), "b": ("BF16", (4,), b"\2" * 8)})
+                with self.assertRaisesRegex(S.ConvertError, "a in x.safetensors holds 8 bytes"):
+                    S.read_safetensors_header(p)
+            write_safetensors(p, {"a": ("BF16", (), b"\1" * 2), "b": ("F32", (0, 4), b""), "c": ("F8_E8M0", (3,), b"\3" * 3)})
+            self.assertEqual(list(S.read_safetensors_header(p)[0]), ["a", "b", "c"])
 
 
 class TokenizerKvTest(unittest.TestCase):

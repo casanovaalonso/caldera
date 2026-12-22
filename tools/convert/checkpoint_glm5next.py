@@ -13,7 +13,6 @@ import json
 import multiprocessing
 import os
 import pathlib
-import struct
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -43,10 +42,7 @@ def _index_safetensors(ck_dir: pathlib.Path, needed_shards: set[str]) -> dict[st
         p = ck_dir / fname
         if not p.is_file():
             raise S.ConvertError(f"missing checkpoint shard: {p}")
-        with open(p, "rb") as f:
-            hdr_len = struct.unpack("<Q", f.read(8))[0]
-            hdr = json.loads(f.read(hdr_len))
-        data_base = 8 + hdr_len
+        hdr, data_base = S.read_safetensors_header(p)
         for name, info in hdr.items():
             if name == "__metadata__":
                 continue
