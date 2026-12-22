@@ -58,15 +58,16 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
         // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down) or v8 per-expert STQ-PAIR1
         const auto& f = lay.fmt[(size_t) l];
+        const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         if (v8_layer_descs != nullptr) {
             PdlScope ps(pdl);
             exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, gp, gs, gn, p_dst, p_tok, cap, cap,
-                                       (const float*) v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+                                       (const float*) gx, v_.hit_scratch_, dst_buf, cs, gy);
             return;
         }
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+                              gx, v_.hit_scratch_, dst_buf, cs, gy);
     };
     // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below

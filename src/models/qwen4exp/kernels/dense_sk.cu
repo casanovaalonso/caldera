@@ -747,8 +747,125 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
                dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
 }
 
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+// Persistent T == 1 direct-x kernel for CH == 8: hoists Q8_1 codes and scales into registers once per warp
+// with no codes/dsc LDS staging and no workgroup barrier, preserving exact Chain<8> reduction order.
+template <int CH, int R = 2>
+__global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+                                                                    const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+                                                                    const uint8_t* __restrict__ x) {
+    static_assert(CH == 8, "direct T==1 persistent kernel is specialized for CH=8");
+    using C = Chain<CH>;
+    constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
+    __shared__ int smem_dot[R][NB + (NB >> 5) + 1];
+    __shared__ float part[R][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    x += (size_t) blockIdx.y * NB * kQ81B;
+    const int my_step = C::step(lane), pred = C::pred(lane) & 31;
+    uint4 a[CH];
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+        const uint8_t* blk = x + (size_t) (c * 16 + (lane >> 1)) * kQ81B;
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(blk + 4 + ((lane & 1) << 4));
+        a[c].x = q[0]; a[c].y = q[1]; a[c].z = q[2]; a[c].w = q[3];
+    }
+    float dsc_l[NBL];
+#pragma unroll
+    for (int k = 0; k < NBL; ++k)
+        dsc_l[k] = __half2float(*reinterpret_cast<const __half*>(x + (size_t) (lane * NBL + k) * kQ81B));
+    const int stride = gridDim.x * R;
+    for (int g = blockIdx.x * R + warp; g < n0 + n1; g += stride) {
+        const bool second = g >= n0;
+        const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
+        const uint8_t* wm = second ? w1 : w0;
+        const uint4* wr4 = reinterpret_cast<const uint4*>(wm + (size_t) row * K);
+        uint4 wv[CH];
+#pragma unroll
+        for (int c = 0; c < CH; ++c) wv[c] = dense_stream16(wr4 + c * 32 + lane);
+        const float rscale = __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row);
+        float* y = (second ? y1 : y0) + (size_t) blockIdx.y * n_out;
+        int sv[CH];
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            const uint4 b = wv[c];
+            int s = __dp4a((int) b.x, (int) a[c].x, 0);
+            s = __dp4a((int) b.y, (int) a[c].y, s);
+            s = __dp4a((int) b.z, (int) a[c].z, s);
+            s = __dp4a((int) b.w, (int) a[c].w, s);
+            sv[c] = s;
+        }
+#pragma unroll
+        for (int c = 0; c < CH; ++c) sv[c] += __shfl_xor_sync(0xffffffffu, sv[c], 1);
+        if ((lane & 1) == 0) {
+#pragma unroll
+            for (int c = 0; c < CH; ++c) {
+                const int idx = c * 16 + (lane >> 1);
+                smem_dot[warp][idx + (idx >> 5)] = sv[c];
+            }
+        }
+        __syncwarp();
+        int dot[NBL];
+#pragma unroll
+        for (int k = 0; k < NBL; ++k) {
+            const int idx = lane * NBL + k;
+            dot[k] = smem_dot[warp][idx + (idx >> 5)];
+        }
+        float acc = 0.0f;
+#pragma unroll
+        for (int st = 0; st < C::kSteps; ++st) {
+            const float in = st == 0 ? 0.0f : __shfl_sync(0xffffffffu, acc, pred);
+            if (my_step == st) {
+                float aa = in;
+#pragma unroll
+                for (int k = 0; k < NBL; ++k) aa = fmaf(dsc_l[k], (float) dot[k], aa);
+                acc = aa;
+            }
+        }
+        part[warp][lane] = acc;
+        __syncwarp();
+        if (lane == 0) {
+            const float* pw = part[warp];
+            float h[4];
+#pragma unroll
+            for (int hb = 0; hb < 4; ++hb) {
+                float v = pw[C::last(0, hb)];
+#pragma unroll
+                for (int q = 1; q < C::Q; ++q) v += pw[C::last(q, hb)];
+                h[hb] = v;
+            }
+            y[row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
+        }
+    }
+}
+#endif
+
 template <int T, int CH>
 void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+#if defined(BASALT_BACKEND_HIP)
+    if constexpr (T == 1 && CH == 8) {
+        static int arch_major[64] = {};
+        static int sm_count[64] = {};
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 64 && arch_major[dev] == 0) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                arch_major[dev] = prop.major;
+                sm_count[dev] = prop.multiProcessorCount;
+            }
+        }
+        if (dev >= 0 && dev < 64 && arch_major[dev] == 11) {
+            constexpr int R = 2;
+            const int max_blocks = (n0 + n1) / R;
+            const int pers_blocks = sm_count[dev] > 0 ? sm_count[dev] * 4 : max_blocks;
+            const int grid = max_blocks < pers_blocks ? max_blocks : pers_blocks;
+            launch_pdl(dense_sk_t1_direct_kernel<CH, R>, dim3((unsigned) grid, (unsigned) tiles),
+                       dim3(R * 32), (size_t) 0, s,
+                       (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+            return;
+        }
+    }
+#endif
     launch_pdl(dense_sk_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / kRowsPerCta), (unsigned) tiles), dim3(kRowsPerCta * 32), (size_t) 0,
                s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }

@@ -336,10 +336,18 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // its three projections (gate and up side by side), and post's combine applies the gate
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    // On HIP at T == 1, the fused hc read quantizes mixed_ into xq_ in the same launch as the up mix,
+    // eliminating the separate native_quantize_q8_1 launch inside shared_expert_multi.
+#if defined(BASALT_BACKEND_HIP)
+    const bool ffn_hc_q8 = dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense() && n == 1;
+#else
+    constexpr bool ffn_hc_q8 = false;
+#endif
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
+            if (ffn_hc_q8) h.xq = v_.xq_;
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
             if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
             if (router_hc) {
@@ -519,6 +527,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (!sh_fork && nat_q8_done && sh_pair && wsd->native_type == basalt::kernels::kNativeI8Row) {
             nsw.q8_1 = v_.nat_xq_;
             nsw.x_q8_ready = true;
+        } else if (ffn_hc_q8) {
+            nsw.q8_1 = v_.xq_;
+            nsw.x_q8_ready = true;
         } else {
             nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
         }
@@ -542,9 +553,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
     if (dm || v_.tile_type(l) != 0 || nat_q8_done) {}
-    else if (basalt::kernels::cpu::expert_layout().native)
-        native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
-    else
+    else if (basalt::kernels::cpu::expert_layout().native) {
+        const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+        // float-row layers read mixed_ directly in post() (matches the dm path)
+        if (f.gu_act != basalt::kernels::cpu::kNativeActF32)
+            native_expert_act_rows(f, xm, n, v_.nat_xq_, cs);
+    } else
         quantize_q8_0_scaled(xm, v_.hit_xq_, v_.hit_xs_, (int64_t) n * N, cs);
     stamp(l, 18);
     return true;
