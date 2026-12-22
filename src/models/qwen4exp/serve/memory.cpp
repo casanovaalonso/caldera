@@ -172,6 +172,13 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         std::vector<std::pair<int32_t, int32_t>> keep_out;
         struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int64_t pick; };
         std::vector<Fill> fills;
+        // the picks count as resident while they are chosen; a refill that fails gives them up again, so no later table
+        // upload maps an expert to a slot without its bytes, and the evicted list still holds every slot for a retry
+        const auto refill_failed = [&](const std::string& why) {
+            for (const Fill& f : fills) host_res[(size_t) f.pick] = basalt::core::kNotResident;
+            e = "VRAM: " + why;
+            return false;
+        };
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
@@ -188,10 +195,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
             if (pick < 0) continue;
             const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-            if (b == nullptr) {
-                e = "VRAM: refilling the cache failed: an expert has no RAM copy";
-                return false;
-            }
+            if (b == nullptr) return refill_failed("refilling the cache failed: an expert has no RAM copy");
             fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert), pick});
             host_res[(size_t) pick] = slot;
         }
@@ -212,22 +216,16 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             basalt::core::LoadPlan reads;
             basalt::core::Loader loader;
             if (!basalt::core::plan_cache_slots(reads, src, xcache, 0, pairs.data(), slots.data(),
-                                                (int64_t) pairs.size(), ferr) || !loader.run(reads, ferr)) {
-                e = "VRAM: refilling the cache failed: " + ferr;
-                return false;
-            }
+                                                (int64_t) pairs.size(), ferr) || !loader.run(reads, ferr))
+                return refill_failed("refilling the cache failed: " + ferr);
         } else {
             for (const Fill& f : fills) {
-                if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
-                    e = "VRAM: the RAM copy could not be registered again";
-                    return false;
-                }
-                if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
-                    e = "VRAM: refilling the cache failed: " + ferr;
-                    return false;
-                }
+                if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes))
+                    return refill_failed("the RAM copy could not be registered again");
+                if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes))
+                    return refill_failed("refilling the cache failed: " + ferr);
             }
-            if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+            if (!xcache.sync_queued(ferr)) return refill_failed(ferr);
         }
         vram_evicted.swap(keep_out);
         res_upload();
