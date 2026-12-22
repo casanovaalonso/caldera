@@ -909,6 +909,7 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 
 }  // namespace basalt::kernels
 #else
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
 #include <cuda.h>

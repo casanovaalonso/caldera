@@ -1885,32 +1885,32 @@ __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
             if (lane == 0) sc_out[(size_t) out_row * nkb + kb] = amax * (1.0f / 448.0f);
         }
 #endif
-        return;
-    }
+    } else {
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {   // an input's 16 outputs 8 apart: stages 8 to 32, then 64, the scales, the rounding
-        const int idx = t + kDqT * i;
-        const int k = idx & 127, j = idx >> 7;
-        float v[16];
+        for (int i = 0; i < 2; ++i) {   // an input's 16 outputs 8 apart: stages 8 to 32, then 64, the scales, the rounding
+            const int idx = t + kDqT * i;
+            const int k = idx & 127, j = idx >> 7;
+            float v[16];
 #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            v[m] = sm[dq_sm_idx(8 * m + j, k)];
-            v[8 + m] = sm[dq_sm_idx(kDqHalf + 8 * m + j, k)];
-        }
-        dq_bfly<8>(v);
-        dq_bfly<8>(v + 8);
-        const int c = kb * kHad + k;
-        const float sc = 0.0078125f * __half2float(suh[c]);
-        uint16_t* const dst_col = dst + (size_t) row_add * n_in + c;
-        const size_t rstride = (size_t) row_mul * n_in;
+            for (int m = 0; m < 8; ++m) {
+                v[m] = sm[dq_sm_idx(8 * m + j, k)];
+                v[8 + m] = sm[dq_sm_idx(kDqHalf + 8 * m + j, k)];
+            }
+            dq_bfly<8>(v);
+            dq_bfly<8>(v + 8);
+            const int c = kb * kHad + k;
+            const float sc = 0.0078125f * __half2float(suh[c]);
+            uint16_t* const dst_col = dst + (size_t) row_add * n_in + c;
+            const size_t rstride = (size_t) row_mul * n_in;
 #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            const int r = nb * kHad + 8 * m + j;
-            const float a = v[m], b = v[8 + m];
-            const float v0 = (a + b) * sc * __half2float(svh[r]);
-            const float v1 = (a - b) * sc * __half2float(svh[r + kDqHalf]);
-            dst_col[(size_t) r * rstride] = __half_as_ushort(__float2half(v0));
-            dst_col[(size_t) (r + kDqHalf) * rstride] = __half_as_ushort(__float2half(v1));
+            for (int m = 0; m < 8; ++m) {
+                const int r = nb * kHad + 8 * m + j;
+                const float a = v[m], b = v[8 + m];
+                const float v0 = (a + b) * sc * __half2float(svh[r]);
+                const float v1 = (a - b) * sc * __half2float(svh[r + kDqHalf]);
+                dst_col[(size_t) r * rstride] = __half_as_ushort(__float2half(v0));
+                dst_col[(size_t) (r + kDqHalf) * rstride] = __half_as_ushort(__float2half(v1));
+            }
         }
     }
 }
