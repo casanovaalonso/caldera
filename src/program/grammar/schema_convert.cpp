@@ -327,6 +327,7 @@ bool is_reserved_name(const std::string& name) {
 }
 
 const int kMaxPatternDepth = 100;
+const size_t kMaxExcludedName = 1000;   // not_strings nests one group per character, within the parser's group limit
 
 bool non_literal(char c) {
     switch (c) {
@@ -894,6 +895,10 @@ struct SchemaConverter::Impl {
         for (const auto& s : strings) {
             std::string q = JsonValue::quote(s);
             encoded.push_back(q.substr(1, q.size() - 2));
+            if (encoded.back().size() > kMaxExcludedName) {
+                errors.push_back("property name is too long");
+                return "";
+            }
         }
         Trie trie(encoded);
 

@@ -80,6 +80,17 @@ static void test_object() {
     CHECK(open && ok(open, R"({"x":1,"y":2})") && !pre(open, R"({"x":"1")"));
     auto any = build(R"({"type":"object"})");
     CHECK(any && ok(any, R"({"x":[1,{"y":null}]})"));
+    // an open object excludes its declared names character by character: a long name still works, one past the
+    // limit is an error instead of a stack overflow
+    const auto long_name = [](size_t n) {
+        return R"({"type":"object","properties":{")" + std::string(n, 'a') +
+               R"(":{"type":"integer"}},"additionalProperties":{"type":"null"}})";
+    };
+    auto excluded = build(long_name(1000));
+    CHECK(excluded && ok(excluded, "{\"" + std::string(1000, 'a') + "\":1}") &&
+          !pre(excluded, "{\"" + std::string(1000, 'a') + "\":null") && ok(excluded, "{\"" + std::string(999, 'a') + "\":null}"));
+    std::string err;
+    CHECK(json_schema_to_gbnf(long_name(100000), err).empty() && err.find("too long") != std::string::npos);
 }
 
 static void test_array_nested() {

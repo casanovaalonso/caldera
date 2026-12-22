@@ -121,6 +121,14 @@ static void test_left_recursion_and_utf8() {
         err.clear();
         CHECK(!Grammar::parse(bad_rep, err) && err.find("repetition is too large") != std::string::npos);
     }
+    // Group nesting is bounded: a request cannot run the parser out of stack
+    auto groups = [](size_t n) { return "root ::= " + std::string(n, '(') + "\"a\"" + std::string(n, ')'); };
+    {
+        auto g = parse(groups(1000));
+        CHECK(g && full(g, "a") && !full(g, "b"));
+        err.clear();
+        CHECK(!Grammar::parse(groups(200000), err) && err.find("nested too deep") != std::string::npos);
+    }
 
     // Overlong, surrogate, and >U+10FFFF UTF-8 must be rejected in Grammar::parse literals & classes
     for (const char* bad : {"\xC0\xAF", "\xC1\xBF", "\xE0\x80\xAF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF",

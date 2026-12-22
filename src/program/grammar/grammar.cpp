@@ -16,6 +16,7 @@ namespace basalt::program::grammar {
 namespace {
 
 constexpr uint32_t kMaxRepetition = 2000;
+constexpr int kMaxGroupDepth = 1024;   // the parser recurses once per open group
 
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
 bool is_word(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || is_digit(c); }
@@ -214,6 +215,7 @@ public:
 
 private:
     const char* src_ = nullptr;
+    int group_depth_ = 0;
 
     std::string name_of(uint32_t id) const {
         for (const auto& kv : ids) if (kv.second == id) return kv.first;
@@ -455,7 +457,9 @@ private:
                 pos = space(pos + 1, true);
                 size_t before = ids.size();
                 uint32_t sub = fresh(rule_name);
+                if (++group_depth_ > kMaxGroupDepth) throw std::runtime_error("groups are nested too deep");
                 pos = alternates(pos, rule_name, sub, true);
+                --group_depth_;
                 n_prev = (std::max<uint64_t>)(1, ids.size() - before);
                 last_start = rule.size();
                 rule.push_back({ElemType::RuleRef, sub});
