@@ -73,6 +73,23 @@ int main() {
     check(!basalt::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+    // a damaged file is refused with a message
+    const auto refused = [&](std::vector<uint32_t> words, const char* why) {
+        if (std::FILE* f = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(words.data(), sizeof(uint32_t), words.size(), f);
+            std::fclose(f);
+        }
+        err.clear();
+        try {
+            return !basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) &&
+                   err.find(why) != std::string::npos;
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    const auto pair = [](uint32_t layer, uint32_t expert) { return layer | expert << 16; };
+    check(refused({1, 3, 4, 3, 3, pair(0, 1), pair(2, 3), pair(0, 1)}, "ranked before"), "a pair ranked twice is refused");
+    check(refused({1, 3, 4, 0xFFFFFFFFu, 0xFFFFFFFFu}, "truncated"), "a count past the file's end is refused, not allocated");
     std::filesystem::remove_all(dir);
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;

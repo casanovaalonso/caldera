@@ -45,24 +45,25 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         err = "read_expert_profile: the header claims more ranked pairs than slots";
         return false;
     }
-    ranked.assign(n_ranked, {0, 0});
-    std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    if (n_ranked > 0) {
-        if (raw_file.size() - at < raw.size() * 2) {
-            err = "read_expert_profile: the ranked list is truncated";
-            return false;
-        }
-        std::memcpy(raw.data(), raw_file.data() + at, raw.size() * 2);
+    if ((raw_file.size() - at) / (2 * sizeof(uint16_t)) < n_ranked) {
+        err = "read_expert_profile: the ranked list is truncated";
+        return false;
     }
+    std::vector<uint16_t> raw((size_t) n_ranked * 2);
+    if (n_ranked > 0) std::memcpy(raw.data(), raw_file.data() + at, raw.size() * sizeof(uint16_t));
+    ranked.assign(n_ranked, {0, 0});
+    std::vector<bool> seen((size_t) (n_layers * n_expert), false);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
+        const bool in_range = l < n_layers && e < n_expert;
+        if (!in_range || seen[(size_t) (l * n_expert + e)]) {
             char buf[256];
-            std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range",
-                          i, l, e);
+            std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), %s", i, l, e,
+                          in_range ? "ranked before" : "out of range");
             err = buf;
             return false;
         }
+        seen[(size_t) (l * n_expert + e)] = true;
         ranked[(size_t) i] = {l, e};
     }
     slots = (int64_t) want;
