@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -171,6 +172,18 @@ int main(int argc, char** argv) {
                   text.find("\"decode_tps\": 99.9") != std::string::npos && text.find("\"submitter\": \"TESTER\"") != std::string::npos &&
                   text == e3.row_text + "\n" && community_parse_row(text, back, err) && back.notes == r.notes,
               "the same setup again overwrites the file with the new figures and keeps the notes", err + text);
+        {   // the file is replaced whole, never written over, so a write that fails part of the way cannot lose the earlier run
+            const std::string kept = dir + "/kept.json", before = text;
+            std::remove(kept.c_str());
+            std::error_code ec;
+            std::filesystem::create_hard_link(e3.path, kept, ec);
+            again.decode_tps = 101.5;
+            text.clear();
+            check(!ec && community_write_run(dir, again, err) && read_all(kept.c_str(), text) && text == before &&
+                      read_all(e3.path.c_str(), text) && text.find("\"decode_tps\": 101.5") != std::string::npos,
+                  "a run is replaced whole", err + ec.message() + text);
+            std::remove(kept.c_str());
+        }
         std::remove(e3.path.c_str());
     }
     {

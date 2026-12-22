@@ -350,10 +350,15 @@ bool community_write_run(const std::string& dir, const CommunityRow& row_in, std
     }
     if (!platform::make_dirs(folder)) { err = "cannot create " + folder; return false; }
     const std::string text = community_row_text(row) + "\n";
-    std::FILE* f = platform::open_file_utf8(path, "wb");
-    if (!f) { err = "cannot write " + path; return false; }
-    const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    if (std::fclose(f) != 0 || !ok) { err = "cannot write " + path; return false; }
+    const std::string part = path + ".tmp";   // renamed over the earlier run once whole, so a failed write keeps it
+    std::FILE* f = platform::open_file_utf8(part, "wb");
+    if (!f) { err = "cannot write " + part; return false; }
+    const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (std::fclose(f) != 0 || !wrote || !platform::rename_replace(part, path)) {
+        platform::remove_file(part);
+        err = "cannot write " + path;
+        return false;
+    }
     if (edit) {
         edit->path = path;
         edit->row_text = community_row_text(row);
