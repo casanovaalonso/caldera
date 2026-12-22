@@ -1095,7 +1095,11 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
         float s[PBN / 8][4];
 #pragma unroll
         for (int n = 0; n < PBN / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int k = 0; k < HD; k += 16) {
             unsigned a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sm.q[warp * 16 + (lane & 15)][k + (lane >> 4) * 8]);
@@ -1146,7 +1150,11 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             pa[j][2] = pack_h2(s[2 * j + 1][0], s[2 * j + 1][1]);
             pa[j][3] = pack_h2(s[2 * j + 1][2], s[2 * j + 1][3]);
         }
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int n = 0; n < HD / 8; n += 2) {
             unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
 #pragma unroll
@@ -1309,7 +1317,11 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
         float s[PBN / 8][4];
 #pragma unroll
         for (int n = 0; n < PBN / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int k = 0; k < HD; k += 16) {
             unsigned a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sm.q[warp * 16 + (lane & 15)][k + (lane >> 4) * 8]);
@@ -1360,7 +1372,11 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
             pa[j][2] = pack_h2(s[2 * j + 1][0], s[2 * j + 1][1]);
             pa[j][3] = pack_h2(s[2 * j + 1][2], s[2 * j + 1][3]);
         }
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int n = 0; n < HD / 8; n += 2) {
             unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
 #pragma unroll

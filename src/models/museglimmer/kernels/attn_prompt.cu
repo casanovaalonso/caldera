@@ -227,7 +227,11 @@ __global__ void __launch_bounds__(kHipThreads, 2) attn_prompt_hip_kernel(const P
         v8f32 s[kHipSub];
 #pragma unroll
         for (int sb = 0; sb < kHipSub; ++sb) s[sb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ks = 0; ks < KS; ++ks) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
@@ -414,7 +418,11 @@ __global__ void __launch_bounds__(kHipThreads, 2) attn_prompt_hip_kernel(const P
                 if (active && !partial) o[dt] = o_next;
             }
 #else
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int dt = 0; dt < KS; ++dt) {
                 const int d_row = dt * 16 + l_row;
                 v8f32 o_next = o[dt];

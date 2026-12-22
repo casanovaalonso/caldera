@@ -259,7 +259,11 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
         if (!wact || tile < wt0 || tile > wt1) continue;
 
         v8f32 s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ks = 0; ks < KS; ++ks) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
             const __half* kp = Kt + (size_t) l_row * kHipKLd + ks * 16 + half * 8;
@@ -418,7 +422,11 @@ __global__ void __launch_bounds__(RG * 32, 2) attn_mma_hip_kernel(MmaArgs a, int
                 if (active && !partial) o[dt] = o_next;
             }
 #else
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int dt = 0; dt < KS; ++dt) {
                 const int d_row = dt * 16 + l_row;
                 const __half* vp = Vt + (size_t) d_row * kHipVLd;

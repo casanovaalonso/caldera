@@ -284,29 +284,35 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
         }
     }
 #else
-    vf16 qf[DEC ? 1 : KS];
-    uint4 qf_h[DEC ? KS : 1];
+#if defined(BASALT_HIP_GFX11)
+    constexpr bool kHalfWarpQ = DEC || (KS > 8);
+#else
+    constexpr bool kHalfWarpQ = DEC;
+#endif
+    vf16 qf[kHalfWarpQ ? 1 : KS];
+    uint4 qf_h[kHalfWarpQ ? KS : 1];
     uint4 ql_h[DEC ? KS : 1];
-    if constexpr (DEC) {
+    if constexpr (kHalfWarpQ) {
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks) {
             const int d0 = ks * 16 + half * 8;
-            if (rok) {
+            if (rok || !DEC) {
                 const float4 v0 = *reinterpret_cast<const float4*>(q_ptr + d0);
                 const float4 v1 = *reinterpret_cast<const float4*>(q_ptr + d0 + 4);
                 const float vf[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-                __half hi_a[8], lo_a[8];
+                __half hi_a[8];
+                __half lo_a[8];
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const __half hi = __float2half_rn(vf[i]);
                     hi_a[i] = hi;
-                    lo_a[i] = __float2half_rn(vf[i] - __half2float(hi));
+                    if constexpr (DEC) lo_a[i] = __float2half_rn(vf[i] - __half2float(hi));
                 }
                 __builtin_memcpy(&qf_h[ks], hi_a, 16);
-                __builtin_memcpy(&ql_h[ks], lo_a, 16);
+                if constexpr (DEC) __builtin_memcpy(&ql_h[ks], lo_a, 16);
             } else {
                 qf_h[ks] = make_uint4(0, 0, 0, 0);
-                ql_h[ks] = make_uint4(0, 0, 0, 0);
+                if constexpr (DEC) ql_h[ks] = make_uint4(0, 0, 0, 0);
             }
         }
     } else {
@@ -694,7 +700,11 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
         v8f32 s[C::kSub];
 #pragma unroll
         for (int sb = 0; sb < C::kSub; ++sb) s[sb] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int ks = 0; ks < KS; ++ks) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
@@ -718,19 +728,21 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
 #else
             vf16 qf_k;
             vf16 ql_k;
-            if constexpr (DEC) {
+            if constexpr (kHalfWarpQ) {
                 const uint4 qf_m = qf_h[ks];
                 const uint4 qf_o = make_uint4(
                     __shfl_xor_sync(0xffffffffu, qf_m.x, 16), __shfl_xor_sync(0xffffffffu, qf_m.y, 16),
                     __shfl_xor_sync(0xffffffffu, qf_m.z, 16), __shfl_xor_sync(0xffffffffu, qf_m.w, 16));
                 const uint4 qf_pair[2] = {half ? qf_o : qf_m, half ? qf_m : qf_o};
                 __builtin_memcpy(&qf_k, qf_pair, 32);
-                const uint4 ql_m = ql_h[ks];
-                const uint4 ql_o = make_uint4(
-                    __shfl_xor_sync(0xffffffffu, ql_m.x, 16), __shfl_xor_sync(0xffffffffu, ql_m.y, 16),
-                    __shfl_xor_sync(0xffffffffu, ql_m.z, 16), __shfl_xor_sync(0xffffffffu, ql_m.w, 16));
-                const uint4 ql_pair[2] = {half ? ql_o : ql_m, half ? ql_m : ql_o};
-                __builtin_memcpy(&ql_k, ql_pair, 32);
+                if constexpr (DEC) {
+                    const uint4 ql_m = ql_h[ks];
+                    const uint4 ql_o = make_uint4(
+                        __shfl_xor_sync(0xffffffffu, ql_m.x, 16), __shfl_xor_sync(0xffffffffu, ql_m.y, 16),
+                        __shfl_xor_sync(0xffffffffu, ql_m.z, 16), __shfl_xor_sync(0xffffffffu, ql_m.w, 16));
+                    const uint4 ql_pair[2] = {half ? ql_o : ql_m, half ? ql_m : ql_o};
+                    __builtin_memcpy(&ql_k, ql_pair, 32);
+                }
             } else {
                 qf_k = qf[ks];
             }
@@ -1017,7 +1029,11 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                 if (active && !partial) o[dt] = o_next;
             }
 #else
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int dt = 0; dt < KS; ++dt) {
                 const int d_row = ds * C::SW + dt * 16 + l_row;
                 v8f32 o_next = o[dt];
@@ -1061,7 +1077,11 @@ __global__ void __launch_bounds__((Cfg<HD, RG, NS, KK>::kThreads), 1) attn_mma_k
                                 if (j == ki_k) pk = static_cast<float>(pf[sb][j]);
                         }
                     }
+#if defined(BASALT_HIP_GFX11)
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (int dt = 0; dt < KS; ++dt) {
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
