@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import pathlib
 import struct
 import sys
@@ -164,6 +165,8 @@ def graft(mtp: Path, config: Path, pack: Path, undo_dir: Path) -> None:
                 if got[1:] != want[1:] or (not trim and got != want) or (trim and got[0] < n_vocab):
                     die(f"{mtp}: {key} is {got}, expected {want}" + (" or more rows" if trim else ""))
                 lo, hi = info["data_offsets"]
+                if hi - lo != 2 * math.prod(got):   # read by its range and described by its shape: they must agree
+                    die(f"{mtp}: {key} holds {hi - lo} bytes, but BF16 {got} is {2 * math.prod(got)}")
                 x = np.fromfile(mtp, dtype="<u2", count=(hi - lo) // 2, offset=base + lo)
                 if trim:
                     x = x[:n_vocab * got[1]]

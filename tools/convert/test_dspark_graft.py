@@ -149,6 +149,26 @@ class GraftTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("already carries a DSpark drafter", r.stderr)
 
+    def test_refuses_a_byte_range_that_is_not_its_shapes(self):
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            cfg = config()
+            (td / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            mtp, pack = td / "mtp.safetensors", td / "model.basalt"
+            write_safetensors(mtp, cfg)
+            raw = mtp.read_bytes()
+            n = struct.unpack("<Q", raw[:8])[0]
+            head = json.loads(raw[8:8 + n])
+            head["norm.weight"]["data_offsets"][1] -= 2
+            text = json.dumps(head).encode("utf-8")
+            mtp.write_bytes(struct.pack("<Q", len(text)) + text + raw[8 + n:])
+            before = write_pack(pack)
+            r = subprocess.run([sys.executable, str(TOOL), "--mtp", str(mtp), "--config", str(td / "config.json"),
+                                "--into", str(pack), "--undo-dir", str(td / "undo")], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("norm.weight holds 14 bytes", r.stderr)
+            self.assertEqual(pack.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
