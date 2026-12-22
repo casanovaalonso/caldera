@@ -5,9 +5,8 @@
 // (kv_fp4.cuh) in float arithmetic, and the decoder mirrors what the gather and the attention kernels read back.
 #pragma once
 
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
-
-#include <hip/hip_fp16.h>
 
 #include <array>
 #include <cmath>
@@ -64,7 +63,7 @@ inline uint32_t e4m3_magnitude_code_by_search(float v) {
 
 // An E2M1 code's value times 2^-14, built exactly as kv4_e2m1_value14 builds it.
 inline float e2m1_value14(uint32_t c) {
-    return static_cast<float>(__builtin_bit_cast(_Float16, (unsigned short)(((c & 8u) << 12) | ((c & 7u) << 9))));
+    return basalt::kernels::f32_from_f16((uint16_t) (((c & 8u) << 12) | ((c & 7u) << 9)));
 }
 
 // kv4_e2m1_code: the nearest E2M1 code (0 .5 1 1.5 2 3 4 6), ties to even, bit 3 the sign.

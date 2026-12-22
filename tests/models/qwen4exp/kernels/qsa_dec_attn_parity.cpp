@@ -9,7 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "nvfp4_oracle.hpp"
 
-#include <hip/hip_fp16.h>
+#include <cuda_fp16.h>
 #include <basalt/gpu/runtime.hpp>
 
 #include <algorithm>
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
         const auto& b = q4[plane][row * q4_blocks + d / k::QK4_0];
         const int i = d % k::QK4_0;
         const int code = (b.qs[i % (k::QK4_0 / 2)] >> (i < k::QK4_0 / 2 ? 0 : 4)) & 15;
-        return (double) (code - 8) * static_cast<float>(__builtin_bit_cast(_Float16, (uint16_t)b.d));
+        return (double) (code - 8) * k::f32_from_f16((uint16_t) b.d);
     };
     // NVFP4 (mode 6): the same 18-byte slots, two E4M3 group scales and E2M1 nibbles, laid down by the encoder the
     // append kernels use so the pools hold what a real run would.
@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
         const auto hkq = down(p.kq, (size_t) rows * D), hvq = down(p.vq, (size_t) rows * D);
         const auto hks = down(p.ks, (size_t) rows * D / 64), hvs = down(p.vs, (size_t) rows * D / 64);
         const auto hq = down(q, (size_t) NH * D);
-        auto h2f = [](uint16_t b) { return (double) static_cast<float>(__builtin_bit_cast(_Float16, (uint16_t)b)); };
+        auto h2f = [](uint16_t b) { return (double) k::f32_from_f16(b); };
         const int cap = 32768;
         const size_t sf = k::qsa_decode_attn_scratch_floats(cap, s);
         float* scr = dalloc<float>(sf);

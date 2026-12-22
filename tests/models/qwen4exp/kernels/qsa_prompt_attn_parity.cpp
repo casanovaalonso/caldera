@@ -30,8 +30,9 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "nvfp4_oracle.hpp"
 
-
 #include "basalt/gpu/runtime.hpp"
+
+#include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cmath>

@@ -2,13 +2,13 @@
 // ple_block_projected, ple_history_advance, the history copy), bitwise, for windows of 1..7 rows; then both forms
 // captured as graphs and timed at T = 1..4.
 //   ple_win_parity [iters]
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
-#include <hip/hip_fp16.h>
 #include <basalt/gpu/runtime.hpp>
 
 #include <cstdio>
@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     auto randv = [&](size_t n, float sc, float off) { std::vector<float> v(n); for (auto& x : v) x = off + sc * nd(rng); return v; };
     std::vector<uint16_t> conv(4 * (size_t) D);
-    for (auto& w : conv) w = __builtin_bit_cast(uint16_t, (_Float16)(0.3f * nd(rng)));
+    for (auto& w : conv) w = k::f16_from_f32(0.3f * nd(rng));
     const auto h_R = randv((size_t) MT * D, 1.0f, 0.0f), h_bo = randv((size_t) MT * N, 0.5f, 0.0f),
                h_inj = randv((size_t) MT * H, 2.0f, 0.0f), h_key = randv((size_t) MT * D, 0.2f, 0.0f),
                h_val = randv((size_t) MT * N, 0.5f, 0.0f), h_hist = randv((size_t) HS, 1.0f, 0.0f),
