@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[1], "--exec") == 0)
         return basalt::platform::exec_replacing(std::vector<std::string>(argv + 2, argv + argc));
     if (argc > 1 && std::strcmp(argv[1], "--echo") == 0) return child_echo();
+    if (argc > 1 && std::strcmp(argv[1], "--exit-negative") == 0) std::_Exit(-1073741819);   // 0xC0000005, a Windows crash
     if (argc > 1 && std::strcmp(argv[1], "--both") == 0) {
         std::fputs("to stdout\n", stdout);
         std::fflush(stdout);
@@ -146,6 +147,10 @@ int main(int argc, char** argv) {
         check(line.rfind("child ready", 0) == 0, "its error stream went to the log file");
     }
     std::remove(log.c_str());
+
+    // a replaced process ends with its child's exit code, also one that is negative as an int
+    check(spawn_and_wait({self, "--exec", self, "--exit-negative"}) == spawn_and_wait({self, "--exit-negative"}),
+          "exec_replacing passes a crash code on");
 
     // a program that cannot be started is refused, not crashed
     PipedChild none;
