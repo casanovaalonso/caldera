@@ -18,6 +18,7 @@ namespace {
 constexpr size_t kMemoMaxEntries = 200000;   // pieces remembered
 constexpr size_t kMemoMaxPiece = 64;         // longer pieces are merged each time
 constexpr size_t kScanMaxSymbols = 48;       // up to here the merge loop rescans; beyond, a heap picks the pair
+constexpr int64_t kMaxVocab = 1 << 24;       // as many tokens as the GGUF reader takes; the tables are sized by the largest id
 
 // the byte-level spelling: a printable byte stands for itself, the others for U+0100 upward in byte order
 struct ByteAlphabet {
@@ -108,6 +109,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             do {
                 int64_t id = 0;
                 if (!sc.str(key) || !sc.eat(':') || !sc.integer(id)) { err = "vocab.json: bad entry"; return false; }
+                if (id >= kMaxVocab) { err = "vocab.json: implausible token id " + std::to_string(id); return false; }
                 entries.emplace_back(key, id);
                 max_id = std::max(max_id, id);
             } while (sc.eat(','));

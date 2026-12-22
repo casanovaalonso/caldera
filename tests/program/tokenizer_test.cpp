@@ -157,6 +157,9 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    // an id the tables cannot hold is refused: one past 64 bits (it would wrap to -5), one past 32 bits
+    CHECK(!t.load("{\"a\":0,\"b\":18446744073709551611}", "", "[]", bad));
+    CHECK(!t.load("{\"a\":0,\"b\":4000000000000}", "", "[]", bad));
     // a merges.txt saved with CRLF line ends reads like the LF one
     Tokenizer crlf;
     crlf.set_pretokenize(kQwen35);

@@ -76,11 +76,15 @@ struct Scan {
         ++i;
         return true;
     }
-    bool integer(int64_t& v) {
+    bool integer(int64_t& v) {   // false on a value past int64
         ws();
         const size_t b = i;
         v = 0;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
+        for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+            const int d = s[i] - '0';
+            if (v > (INT64_MAX - d) / 10) return false;
+            v = v * 10 + d;
+        }
         return i > b;
     }
 };
