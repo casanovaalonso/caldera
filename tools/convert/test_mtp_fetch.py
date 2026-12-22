@@ -95,10 +95,10 @@ class FetchCase(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def fetch(self, mirror):
+    def fetch(self, mirror, only=None):
         with mock.patch.object(M.urllib.request, "urlopen", mirror), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            M.fetch(str(self.out), None)
+            M.fetch(str(self.out), only)
         return err.getvalue()
 
     def tensor(self, name):
@@ -156,6 +156,22 @@ class Ranges(FetchCase):
         fetched = [r for r in mirror.ranges if r[2] - r[1] + 1 in (len(A), len(B))]
         self.assertEqual(fetched, [("model-2.safetensors",) + Mirror.span("model-2.safetensors", "mtp.b")],
                          "mtp.a was right and is kept; mtp.b is fetched whole")
+
+    def test_tensors_of_another_revision_are_gone_before_its_inventory_is_replaced(self):
+        a, b = A[::-1], B[::-1]                    # the other revision: same names and sizes, other bytes
+        other = {"model-1.safetensors": shard([("model.x", X), ("mtp.a", a)]), "model-2.safetensors": shard([("mtp.b", b)])}
+
+        def inventory():
+            with mock.patch.object(M.urllib.request, "urlopen", Mirror()), contextlib.redirect_stdout(io.StringIO()):
+                M.inventory(str(self.out))
+
+        for what, first in (("--only", lambda: self.fetch(Mirror(), "mtp.a")), ("inventory", inventory)):
+            with self.subTest(what):
+                self.fetch(Mirror())
+                with mock.patch.object(M, "REPO", "https://huggingface.co/o/m/resolve/two/"), mock.patch.dict(FILES, other):
+                    first()
+                    self.fetch(Mirror())
+                self.assertEqual((self.tensor("mtp.a"), self.tensor("mtp.b")), (a, b))
 
     def test_verify_keeps_its_verdict_and_skips_other_revisions(self):
         self.fetch(Mirror())

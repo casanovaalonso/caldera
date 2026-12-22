@@ -168,6 +168,17 @@ def shard_header(shard):
     return 8 + n, header
 
 
+def recorded_inventory(out):
+    """The rows of OUT's inventory, or None when it has none of this repository and revision: byte ranges and the
+    fetched files belong to one revision."""
+    try:
+        with open(os.path.join(out, "mtp-inventory.json"), encoding="utf-8") as f:
+            inv = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+    return inv["tensors"] if isinstance(inv, dict) and inv.get("repo") == REPO else None
+
+
 def inventory(out):
     index = json.loads(get(REPO + "model.safetensors.index.json"))["weight_map"]
     mtp = {k: v for k, v in index.items() if k.startswith("mtp.")}
@@ -185,6 +196,13 @@ def inventory(out):
         sys.exit("tensors named in the index but absent from their shard headers: %s" % missing)
     rows.sort(key=lambda r: r["name"])
     os.makedirs(out, exist_ok=True)
+    if recorded_inventory(out) is None:
+        # A later fetch resumes the files it finds under this inventory, so another revision's go first
+        for r in rows:
+            path = os.path.join(out, "tensors", r["name"] + ".bin")
+            want = SHA256.get(r["name"]) if pinned() else None
+            if os.path.exists(path) and (want is None or os.path.getsize(path) != r["bytes"] or sha256_of(path) != want):
+                os.remove(path)
     with open(os.path.join(out, "mtp-inventory.json"), "w", encoding="utf-8") as f:
         json.dump(dict(repo=REPO, total_bytes=total, tensors=rows), f, indent=1)
     lines = ["# MTP block in the BF16 checkpoint", "", "%d tensors, %.3f GB, in %d shards." % (len(rows), total / 1e9, len(set(r["shard"] for r in rows))), "",
@@ -199,18 +217,11 @@ def inventory(out):
 
 
 def fetch(out, only):
-    inv_path = os.path.join(out, "mtp-inventory.json")
     tdir = os.path.join(out, "tensors")
-    inv = None
-    if os.path.exists(inv_path):
-        try:
-            with open(inv_path, encoding="utf-8") as f:
-                inv = json.load(f)
-        except ValueError:
-            inv = None
-    # byte ranges belong to one revision: an inventory from another repository or revision is read again
-    same = isinstance(inv, dict) and inv.get("repo") == REPO
-    rows = inv["tensors"] if same else inventory(out)
+    rows = recorded_inventory(out)
+    same = rows is not None
+    if not same:
+        rows = inventory(out)
     os.makedirs(tdir, exist_ok=True)
     manifest_path = os.path.join(out, "mtp-manifest.json")
     existing = {}
@@ -232,9 +243,6 @@ def fetch(out, only):
             continue
         path = os.path.join(tdir, r["name"] + ".bin")
         want = SHA256.get(r["name"]) if pinned() else None
-        if os.path.exists(path) and not same and (
-                want is None or os.path.getsize(path) != r["bytes"] or sha256_of(path) != want):
-            os.remove(path)
         for attempt in range(2):
             have = os.path.getsize(path) if os.path.exists(path) else 0
             if have > r["bytes"]:
