@@ -958,7 +958,9 @@ constexpr int UMIN_BLOCKS_GFX12 = 1;
 template <bool Q8>
 struct UnionSmemGfx12 {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
-    static constexpr int N = 32;             // 16.2 KiB LDS on RDNA4 (fused global->LDS), 25 KiB on other HIP archs
+    static constexpr int N = 32;             // 16.2 KiB LDS on RDNA4/RDNA3 FP16, 25 KiB on RDNA3 Q8
+    int rows[N];
+    unsigned mask[N / 4];
     struct {
         alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
 #if !defined(__gfx1200__) && !defined(__gfx1201__)
@@ -978,13 +980,17 @@ struct UnionSmemGfx12 {
         } c;
         alignas(16) uint16_t queries[8 * UHEADS * 256];
     };
-#endif
     int rows[N];
     unsigned mask[N / 4];
+#endif
 };
 
 template <bool Q8, bool GATE, bool BF>
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+__global__ void __launch_bounds__(UTHREADS_GFX12, UMIN_BLOCKS_GFX12)
+#else
 __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
+#endif
     union_attn_gfx12_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
                       int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
                       uint16_t* __restrict__ o16, RowQ rq) {
@@ -1162,9 +1168,13 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
             }
         } else {
             const uint16_t* pool = key ? kh : vh;
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+            uint16_t* base = s.c.dec;
+#else
             uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+#endif
             for (int i = t; i < N * 32; i += UTHREADS_GFX12) {
-                const int row = i / 32, d = (i % 32) * 8;
+                const int row = i >> 5, d = (i & 31) << 3;
                 const long long r = s.rows[row];
                 uint16_t* dst = base + row * 256 + swz(row, d);
                 if (r >= 0) cp16(dst, pool + (size_t) r * 256 + d);
@@ -1370,6 +1380,23 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
     }
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
     using wmma_v16f16 = _Float16 __attribute__((ext_vector_type(16)));
+    auto lds_sync = []() {
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        __builtin_amdgcn_s_barrier();
+        asm volatile("" ::: "memory");
+    };
+    auto write_rows = [&](const Rows& f) {
+        if (t < N / 4) {
+            s.mask[t] = f.m;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) s.rows[t * 4 + r] = f.row[r];
+        }
+    };
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    constexpr bool kReuseDec = !Q8;
+#else
+    constexpr bool kReuseDec = false;
+#endif
     wmma_v8f32 acc[16];
 #pragma unroll
     for (int n = 0; n < 16; ++n) acc[n] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1377,14 +1404,15 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
     constexpr float scale = 1.4426950408889634f / 16.0f;
     Rows ahead{};
     if (end > 0) {
-        publish(fetch(0));
+        write_rows(fetch(0));
+        lds_sync();
         stage(true);
         ahead = fetch(N);
     }
     for (int start = 0; start < end; start += N) {
-        __syncthreads();
+        lds_sync();
         expand();
-        stage(false);
+        if constexpr (!kReuseDec) stage(false);
         const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x03030303u << (warp * 2))));
         wmma_v8f32 score[N / 16];
 #pragma unroll
@@ -1394,27 +1422,28 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                                          -INFINITY, -INFINITY, -INFINITY, -INFINITY};
         }
         if (mine) {
+            const int d_half_off = l_half * 8;
 #pragma unroll 1
             for (int k = 0; k < 16; ++k) {
                 const int d = k * 16;
-                uint4 q0 = make_uint4(0, 0, 0, 0), q1 = make_uint4(0, 0, 0, 0);
+                uint4 qm = make_uint4(0, 0, 0, 0);
                 if (qi < n_q) {
-                    const size_t at = q_row_base + d;
+                    const size_t at = q_row_base + d + d_half_off;
                     if constexpr (BF) {
-                        const uint4 r0 = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
-                        const uint4 r1 = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at + 8));
-                        q0 = make_uint4(pack_h2(bf_lo(r0.x), bf_hi(r0.x)), pack_h2(bf_lo(r0.y), bf_hi(r0.y)),
-                                        pack_h2(bf_lo(r0.z), bf_hi(r0.z)), pack_h2(bf_lo(r0.w), bf_hi(r0.w)));
-                        q1 = make_uint4(pack_h2(bf_lo(r1.x), bf_hi(r1.x)), pack_h2(bf_lo(r1.y), bf_hi(r1.y)),
-                                        pack_h2(bf_lo(r1.z), bf_hi(r1.z)), pack_h2(bf_lo(r1.w), bf_hi(r1.w)));
+                        const uint4 rm = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
+                        qm = make_uint4(pack_h2(bf_lo(rm.x), bf_hi(rm.x)), pack_h2(bf_lo(rm.y), bf_hi(rm.y)),
+                                        pack_h2(bf_lo(rm.z), bf_hi(rm.z)), pack_h2(bf_lo(rm.w), bf_hi(rm.w)));
                     } else {
                         const float4* src = reinterpret_cast<const float4*>(static_cast<const float*>(q) + at);
-                        const float4 x0 = __ldg(src), y0 = __ldg(src + 1), x1 = __ldg(src + 2), y1 = __ldg(src + 3);
-                        q0 = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
-                        q1 = make_uint4(pack_h2(x1.x, x1.y), pack_h2(x1.z, x1.w), pack_h2(y1.x, y1.y), pack_h2(y1.z, y1.w));
+                        const float4 x0 = __ldg(src), y0 = __ldg(src + 1);
+                        qm = make_uint4(pack_h2(x0.x, x0.y), pack_h2(x0.z, x0.w), pack_h2(y0.x, y0.y), pack_h2(y0.z, y0.w));
                     }
                 }
-                uint4 qpair[2] = {q0, q1};
+                const uint4 qp = make_uint4(__shfl_xor_sync(0xffffffffu, qm.x, 16),
+                                            __shfl_xor_sync(0xffffffffu, qm.y, 16),
+                                            __shfl_xor_sync(0xffffffffu, qm.z, 16),
+                                            __shfl_xor_sync(0xffffffffu, qm.w, 16));
+                uint4 qpair[2] = {l_half ? qp : qm, l_half ? qm : qp};
                 wmma_v16f16 qf16;
                 __builtin_memcpy(&qf16, qpair, 32);
 #pragma unroll
@@ -1437,68 +1466,83 @@ __global__ void __launch_bounds__(UTHREADS_GFX12, Q8 ? UMIN_BLOCKS_GFX12 : 1)
                 }
             }
         }
-        __syncthreads();
-        expand();
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
-        if (start + N < end) {
-            publish(ahead);
-            stage(true);
-            ahead = fetch(start + 2 * N);
-        }
-        if (!mine) continue;
-        float m = -INFINITY;
-#pragma unroll
-        for (int n = 0; n < N / 16; ++n)
-#pragma unroll
-            for (int i = 0; i < 8; ++i) m = fmaxf(m, score[n][i]);
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
-        const float prev = mx;
-        mx = fmaxf(mx, m);
-        smx = mx == -INFINITY ? 0.0f : mx * scale;
-        const float alpha = ex2(__fmaf_rn(prev, scale, -smx));
-        wmma_v16f16 pf[N / 16];
-        float ts = 0.0f;
-#pragma unroll
-        for (int n = 0; n < N / 16; ++n) {
-            uint16_t ploc[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float pr = ex2(__fmaf_rn(score[n][i], scale, -smx));
-                ts += pr;
-                ploc[i] = __half_as_ushort(__float2half_rn(pr));
+        lds_sync();
+        if constexpr (kReuseDec) {
+            stage(false);
+            lds_sync();
+            if (start + N < end) write_rows(ahead);
+        } else {
+            expand();
+            if (start + N < end) {
+                write_rows(ahead);
+                lds_sync();
+                stage(true);
+                ahead = fetch(start + 2 * N);
             }
-            uint32_t pm[4], pp[4];
-            __builtin_memcpy(pm, ploc, 16);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) pp[j] = __shfl_xor_sync(0xffffffffu, pm[j], 16);
-            uint32_t p16_u[8];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t ev = l_half ? pp[j] : pm[j];
-                const uint32_t od = l_half ? pm[j] : pp[j];
-                p16_u[2 * j]     = (ev & 0xFFFFu) | ((od & 0xFFFFu) << 16);
-                p16_u[2 * j + 1] = (ev >> 16)     | (od & 0xFFFF0000u);
-            }
-            __builtin_memcpy(&pf[n], p16_u, 32);
         }
-        sum = __fmaf_rn(sum, alpha, ts);
+        const uint16_t* vs = s.c.dec + ((Q8 || kReuseDec) ? 0 : N * 256);
+        if (mine) {
+            float m = -INFINITY;
 #pragma unroll
-        for (int n = 0; n < 16; ++n) {
+            for (int n = 0; n < N / 16; ++n)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[n][i] *= alpha;
-            const int d = n * 16 + l_col;
+                for (int i = 0; i < 8; ++i) m = fmaxf(m, score[n][i]);
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+            const float prev = mx;
+            mx = fmaxf(mx, m);
+            smx = mx == -INFINITY ? 0.0f : mx * scale;
+            const float alpha = ex2(__fmaf_rn(prev, scale, -smx));
+            wmma_v16f16 pf[N / 16];
+            float ts = 0.0f;
 #pragma unroll
-            for (int k = 0; k < N / 16; ++k) {
-                uint16_t vh[16];
+            for (int n = 0; n < N / 16; ++n) {
+                uint16_t ploc[8];
 #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const int r = k * 16 + i;
-                    vh[i] = vs[r * 256 + swz(r, d)];
+                for (int i = 0; i < 8; ++i) {
+                    const float pr = ex2(__fmaf_rn(score[n][i], scale, -smx));
+                    ts += pr;
+                    ploc[i] = __half_as_ushort(__float2half_rn(pr));
                 }
-                wmma_v16f16 vf;
-                __builtin_memcpy(&vf, vh, 32);
-                acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf[k], acc[n]);
-                __builtin_amdgcn_sched_barrier(0);
+                uint32_t pm[4], pp[4];
+                __builtin_memcpy(pm, ploc, 16);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) pp[j] = __shfl_xor_sync(0xffffffffu, pm[j], 16);
+                uint32_t p16_u[8];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t ev = l_half ? pp[j] : pm[j];
+                    const uint32_t od = l_half ? pm[j] : pp[j];
+                    p16_u[2 * j]     = (ev & 0xFFFFu) | ((od & 0xFFFFu) << 16);
+                    p16_u[2 * j + 1] = (ev >> 16)     | (od & 0xFFFF0000u);
+                }
+                __builtin_memcpy(&pf[n], p16_u, 32);
+            }
+            sum = __fmaf_rn(sum, alpha, ts);
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[n][i] *= alpha;
+                const int d = n * 16 + l_col;
+#pragma unroll
+                for (int k = 0; k < N / 16; ++k) {
+                    uint16_t vh[16];
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        const int r = k * 16 + i;
+                        vh[i] = vs[r * 256 + swz(r, d)];
+                    }
+                    wmma_v16f16 vf;
+                    __builtin_memcpy(&vf, vh, 32);
+                    acc[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(vf, pf[k], acc[n]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+        }
+        if constexpr (kReuseDec) {
+            if (start + N < end) {
+                lds_sync();
+                stage(true);
+                ahead = fetch(start + 2 * N);
             }
         }
     }
@@ -2112,14 +2156,26 @@ bool split_d_ready() {
     }
     return true;
 }
-static bool qsa_union_is_gfx12() {
+static int qsa_union_arch() {
     static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    if (cached >= 0) return cached;
     int dev = 0;
     (void) cudaGetDevice(&dev);
     cudaDeviceProp prop{};
-    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (prop.major == 11 || prop.major == 12)) ? 1 : 0;
-    return cached != 0;
+    cached = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && (prop.major == 11 || prop.major == 12)) ? prop.major : 0;
+    return cached;
+}
+static bool qsa_union_is_gfx12() { return qsa_union_arch() != 0; }
+template <bool Q8>
+static int union_smem_gfx12_bytes() {
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    if constexpr (!Q8) {
+        if (qsa_union_arch() == 11) {
+            return (int) (offsetof(UnionSmemGfx12<false>, c) + UnionSmemGfx12<false>::N * 256 * sizeof(uint16_t));
+        }
+    }
+#endif
+    return (int) sizeof(UnionSmemGfx12<Q8>);
 }
 template <bool Q8, bool GATE, bool BF>
 bool union_attn_ready() {
@@ -2130,7 +2186,7 @@ bool union_attn_ready() {
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (qsa_union_is_gfx12()) {
             if (cudaFuncSetAttribute(union_attn_gfx12_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     (int) sizeof(UnionSmemGfx12<Q8>)) != cudaSuccess) {
+                                     union_smem_gfx12_bytes<Q8>()) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
@@ -2163,7 +2219,7 @@ bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tile
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
     if (!union_attn_ready<Q8, GATE, BF>()) return false;
     if (qsa_union_is_gfx12()) {
-        const int bytes = (int) sizeof(UnionSmemGfx12<Q8>);
+        const int bytes = union_smem_gfx12_bytes<Q8>();
         union_attn_gfx12_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), UTHREADS_GFX12, bytes, st>>>(
             q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     } else {

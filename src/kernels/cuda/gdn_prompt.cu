@@ -1113,6 +1113,245 @@ __global__ void __launch_bounds__((DV / 16) * 32, 4) gdn_chunk_coop_gfx12_kernel
             for (int i = 0; i < 8; ++i) sp[(size_t) i * rs] = st[m][i];
         }
     }
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    using v16bf16 = __bf16 __attribute__((ext_vector_type(16)));
+    using v8f32   = float  __attribute__((ext_vector_type(8)));
+    constexpr int NC = DV / 16;
+    constexpr int NTH_C = NC * 32;
+    constexpr int MT = S / 16;
+    constexpr int C = conv_channels<HV>();
+    constexpr int PER_ROW = DV * (int) sizeof(In) / 16;
+    constexpr int EL = 16 / (int) sizeof(In);
+    extern __shared__ __align__(16) unsigned char backing[];
+    auto& sg = *reinterpret_cast<Stage<In, DV>*>(backing);
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int d_col = lane & 15;
+    const int d_half = lane >> 4;
+    const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
+    const int chunks = (T + CK - 1) / CK;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int col = warp * 16 + d_col;
+    const int v_off = head * S + vstart + col;
+
+    v8f32 st[MT];
+    {
+        float* st_in = state;
+        asm volatile("" : "+s"(st_in));
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const float* sp = st_in + (size_t) (m * 16 + d_half) * rs + v_off;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[m][i] = sp[(size_t) (2 * i) * rs];
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+
+    const int ch = 2 * HK * S + v_off;
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+    float h0 = hist[ch * 3 + 0], h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
+
+    const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    const ControlTile& p = sg.control;
+
+    auto lds_sync = []() {
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+        if constexpr (NC > 1) __builtin_amdgcn_s_barrier();
+        asm volatile("" ::: "memory");
+    };
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        if (chunk > 0) lds_sync();
+        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
+        uint4* qd = reinterpret_cast<uint4*>(&sg.qk);
+#pragma unroll 1
+        for (int i = tid; i < (int) (sizeof(QkTile) / 16); i += NTH_C) qd[i] = __ldg(qs + i);
+        const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
+        uint4* cd = reinterpret_cast<uint4*>(&sg.control);
+#pragma unroll 1
+        for (int i = tid; i < (int) (sizeof(ControlTile) / 16); i += NTH_C) cd[i] = __ldg(cs + i);
+#pragma unroll 1
+        for (int i = tid; i < CK * PER_ROW; i += NTH_C) {
+            const int row = i / PER_ROW, c_el = (i % PER_ROW) * EL, t_idx = chunk * CK + row;
+            uint4* dst = reinterpret_cast<uint4*>(sg.value + value_index<DV>(row, c_el));
+            *dst = (t_idx < T) ? __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t_idx * C + c_el))
+                               : make_uint4(0, 0, 0, 0);
+        }
+        lds_sync();
+
+        int d_col_l = d_col, d_half_l = d_half, col_l = col;
+        asm("" : "+v"(d_col_l), "+v"(d_half_l), "+v"(col_l));
+
+        v8f32 pred = {0,0,0,0,0,0,0,0}, hist_acc = {0,0,0,0,0,0,0,0};
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            uint32_t sm_u[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sm_u[i] = basalt::gpu::f32x2_to_bf16x2_bits(st[m][2 * i + 1], st[m][2 * i]);
+            uint32_t sp_u[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sp_u[i] = __shfl_xor_sync(0xffffffffu, sm_u[i], 16);
+            uint32_t sb_u[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t ev = (d_half_l == 0) ? sm_u[i] : sp_u[i];
+                const uint32_t od = (d_half_l == 0) ? sp_u[i] : sm_u[i];
+                sb_u[2 * i]     = (ev & 0xffffu) | ((od & 0xffffu) << 16);
+                sb_u[2 * i + 1] = (ev >> 16)     | (od & 0xffff0000u);
+            }
+            v16bf16 sb;
+            __builtin_memcpy(&sb, sb_u, 32);
+            {
+                const uint4 k0 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(d_col_l, m * 16));
+                const uint4 k1 = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(d_col_l, m * 16 + 8));
+                v16bf16 ka;
+                __builtin_memcpy(&ka, &k0, 16);
+                __builtin_memcpy(reinterpret_cast<char*>(&ka) + 16, &k1, 16);
+                pred = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka, sb, pred);
+            }
+            {
+                const uint4 q0 = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(d_col_l, m * 16));
+                const uint4 q1 = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(d_col_l, m * 16 + 8));
+                v16bf16 qa;
+                __builtin_memcpy(&qa, &q0, 16);
+                __builtin_memcpy(reinterpret_cast<char*>(&qa) + 16, &q1, 16);
+                hist_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa, sb, hist_acc);
+            }
+            asm volatile("" : "+v"(pred), "+v"(hist_acc));
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        // 4-tap causal conv + SiLU for rows d_half_l + 2*i
+        float x0, x1, x2;
+        if (d_half_l == 0) {
+            x0 = h0; x1 = h1; x2 = h2;
+        } else {
+            x0 = h1; x1 = h2; x2 = ld1(sg.value + value_index<DV>(0, col_l));
+        }
+        float r_loc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = d_half_l + 2 * i;
+            const float x3 = ld1(sg.value + value_index<DV>(row, col_l));
+            const float v = (chunk * CK + row < T) ? conv_silu<In>(x0, x1, x2, x3, w) : 0.0f;
+            r_loc[i] = v - p.prefix[row] * pred[i];
+            if (i < 7) {
+                const float x4 = ld1(sg.value + value_index<DV>(row + 1, col_l));
+                x0 = x2; x1 = x3; x2 = x4;
+            }
+        }
+        h0 = ld1(sg.value + value_index<DV>(13, col_l));
+        h1 = ld1(sg.value + value_index<DV>(14, col_l));
+        h2 = ld1(sg.value + value_index<DV>(15, col_l));
+
+        float tc[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, r_loc[i], 16);
+            tc[2 * i]     = (d_half_l == 0) ? r_loc[i] : other;
+            tc[2 * i + 1] = (d_half_l == 0) ? other    : r_loc[i];
+        }
+
+        float d_loc[8];
+#pragma unroll 1
+        for (int i = 0; i < 8; ++i) {
+            const int row = d_half_l + 2 * i;
+            float acc = 0.0f;
+            const float* srow = p.solve + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) acc = fmaf(srow[c], tc[c], acc);
+            }
+            d_loc[i] = acc;
+        }
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = __shfl_xor_sync(0xffffffffu, d_loc[i], 16);
+            tc[2 * i]     = (d_half_l == 0) ? d_loc[i] : other;
+            tc[2 * i + 1] = (d_half_l == 0) ? other    : d_loc[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int row = d_half_l + 2 * i;
+            float out = p.prefix[row] * hist_acc[i];
+            const float* mrow = p.mqk + row * CK;
+#pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                if (c <= row) out = fmaf(mrow[c], tc[c], out);
+            }
+            const int t0 = chunk * CK + row;
+            if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col_l] = __float2bfloat16_rn(out * scale);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        // State update: S = decay * S + K^T @ (diag(suffix) @ delta)
+        // Halve BF16 conversions and scalar ds_load_u16 across wave halves.
+        uint32_t db_half[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r0 = d_half_l * 8 + 2 * i;
+            db_half[i] = basalt::gpu::f32x2_to_bf16x2_bits(tc[r0 + 1] * p.suffix[r0 + 1], tc[r0] * p.suffix[r0]);
+        }
+        uint32_t db_other[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) db_other[i] = __shfl_xor_sync(0xffffffffu, db_half[i], 16);
+        uint32_t db_u[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            db_u[i]     = (d_half_l == 0) ? db_half[i]  : db_other[i];
+            db_u[i + 4] = (d_half_l == 0) ? db_other[i] : db_half[i];
+        }
+        v16bf16 db;
+        __builtin_memcpy(&db, db_u, 32);
+
+        const float decay = p.prefix[CK - 1];
+        const v8f32 vdec = {decay, decay, decay, decay, decay, decay, decay, decay};
+        const int r_base = d_half_l * 8;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            st[m] = st[m] * vdec;
+            const int kcol = m * 16 + d_col_l;
+            uint32_t kt_half[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t lo = __bfloat16_as_ushort(sg.qk.k[vector_index(r_base + 2 * i, kcol)]);
+                const uint32_t hi = __bfloat16_as_ushort(sg.qk.k[vector_index(r_base + 2 * i + 1, kcol)]);
+                kt_half[i] = lo | (hi << 16);
+            }
+            uint32_t kt_other[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) kt_other[i] = __shfl_xor_sync(0xffffffffu, kt_half[i], 16);
+            uint32_t kt_u[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kt_u[i]     = (d_half_l == 0) ? kt_half[i]  : kt_other[i];
+                kt_u[i + 4] = (d_half_l == 0) ? kt_other[i] : kt_half[i];
+            }
+            v16bf16 ka_t;
+            __builtin_memcpy(&ka_t, kt_u, 32);
+            st[m] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ka_t, db, st[m]);
+            asm volatile("" : "+v"(st[m]));
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+
+    {
+        float* st_out = state;
+        asm volatile("" : "+s"(st_out));
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float* sp = st_out + (size_t) (m * 16 + d_half) * rs + v_off;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sp[(size_t) (2 * i) * rs] = st[m][i];
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    }
 #else
     (void) state; (void) hist; (void) qkv; (void) conv_w; (void) qk; (void) ctl; (void) y; (void) T;
 #endif
@@ -1318,7 +1557,7 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
             int maj = 0, min = 0;
             (void) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
             (void) cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
-            g12 = (maj == 12) ? 2 : ((maj == 11 || (maj == 10 && min >= 3)) ? 1 : -1);
+            g12 = (maj == 12 || maj == 11) ? 2 : ((maj == 10 && min >= 3) ? 1 : -1);
             is_g12[dev].store(g12, std::memory_order_relaxed);
         }
         if (g12 == 2) {

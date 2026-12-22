@@ -362,6 +362,15 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
 }
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+static __device__ __forceinline__ void lds_barrier_gfx11() {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    __builtin_amdgcn_s_barrier();
+#else
+    __syncthreads();
+#endif
+}
+
 // Native RDNA3 (gfx11) FP16/BF16 WMMA v1 GEMM: Y[T, N] = beta * Y + X[T, K] * W[N, K]^T
 // Bypasses hipblasLt per-call descriptor/heuristic overhead and MT32x32x64 fallback on gfx1100.
 template <int BM, int BN, int WM, int WN, int BK = 32, bool IsBF16 = false>
@@ -457,7 +466,7 @@ f16_wmma_gfx11_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict
 #pragma unroll 1
     for (int kt = 0; kt < K; kt += BK) {
         store_lds(pa, pb);
-        if constexpr (NTH > 32) __syncthreads();
+        if constexpr (NTH > 32) lds_barrier_gfx11();
         if (kt + BK < K) prefetch(kt + BK, pa, pb);
 #pragma unroll
         for (int kk = 0; kk < BK; kk += 16) {
@@ -509,7 +518,7 @@ f16_wmma_gfx11_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict
                 }
             }
         }
-        if constexpr (NTH > 32) __syncthreads();
+        if constexpr (NTH > 32) lds_barrier_gfx11();
     }
     // A = As (T), B = Bs (N) => lane & 15 is n (contiguous in Y[t * ldy + n]) -> 100% coalesced 64B stores.
 #pragma unroll
@@ -634,7 +643,7 @@ f16_wmma_gfx11_grouped_kernel(F16GroupDevArgs args, int N, int K) {
 #pragma unroll 1
     for (int kt = 0; kt < K; kt += BK) {
         store_lds(pa, pb);
-        if constexpr (NTH > 32) __syncthreads();
+        if constexpr (NTH > 32) lds_barrier_gfx11();
         if (kt + BK < K) prefetch(kt + BK, pa, pb);
 #pragma unroll
         for (int kk = 0; kk < BK; kk += 16) {
@@ -679,7 +688,7 @@ f16_wmma_gfx11_grouped_kernel(F16GroupDevArgs args, int N, int K) {
 #endif
             }
         }
-        if constexpr (NTH > 32) __syncthreads();
+        if constexpr (NTH > 32) lds_barrier_gfx11();
     }
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #pragma unroll
@@ -805,7 +814,7 @@ f16_wmma_gfx11_splitk_kernel(const uint16_t* __restrict__ X, const uint16_t* __r
 #pragma unroll 1
     for (int kt = k0; kt < k1; kt += BK) {
         store_lds(pa, pb);
-        if constexpr (NTH > 32) __syncthreads();
+        if constexpr (NTH > 32) lds_barrier_gfx11();
         if (kt + BK < k1) prefetch(kt + BK, pa, pb);
 #pragma unroll
         for (int kk = 0; kk < BK; kk += 16) {
@@ -850,7 +859,7 @@ f16_wmma_gfx11_splitk_kernel(const uint16_t* __restrict__ X, const uint16_t* __r
                 }
             }
         }
-        if constexpr (NTH > 32) __syncthreads();
+        if constexpr (NTH > 32) lds_barrier_gfx11();
     }
     float* out_sp = part + (size_t) sp * (size_t) T * (size_t) N;
 #pragma unroll
