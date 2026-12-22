@@ -115,6 +115,22 @@ static void test_ref() {
     std::string err;
     CHECK(json_schema_to_gbnf(R"({"$ref":"#/nope"})", err).empty() && !err.empty());
     CHECK(json_schema_to_gbnf("{", err).empty());
+    // the length of a reference chain d0 -> d1 -> ... costs no stack, bare or through an object per link
+    const auto chain = [](const std::string& before, const std::string& after) {
+        std::string s = R"({"$ref":"#/$defs/d0","$defs":{)";
+        for (int i = 0; i < 20000; ++i) {
+            s += "\"d" + std::to_string(i) + "\":" + before + "{\"$ref\":\"#/$defs/d" + std::to_string(i + 1) + "\"}" + after + ",";
+        }
+        return s + R"("d20000":{"type":"integer"}}})";
+    };
+    auto bare = build(chain("", ""));
+    CHECK(bare && ok(bare, "12") && !pre(bare, "\"x"));
+    auto objects = build(chain(R"({"type":"object","properties":{"k":)", R"(},"required":["k"]})"));
+    std::string text = "1";
+    for (int i = 0; i < 20000; ++i) text = "{\"k\":" + text + "}";
+    CHECK(objects && ok(objects, text) && !pre(objects, "{\"k\":1"));
+    CHECK(json_schema_to_gbnf(chain(R"({"allOf":[)", R"(,{"type":"object"}]})"), err).empty() &&
+          err.find("nested too deep") != std::string::npos);
 }
 
 static const char* kTools = R"([

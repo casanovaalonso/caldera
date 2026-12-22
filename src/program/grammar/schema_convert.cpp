@@ -328,6 +328,8 @@ bool is_reserved_name(const std::string& name) {
 
 const int kMaxPatternDepth = 100;
 const size_t kMaxExcludedName = 1000;   // not_strings nests one group per character, within the parser's group limit
+const size_t kMaxAllOfDepth = 256;
+const int kMaxVisitDepth = 200;         // the JSON reader's nesting limit; $ref targets below it are visited later
 
 bool non_literal(char c) {
     switch (c) {
@@ -493,6 +495,8 @@ struct SchemaConverter::Impl {
     std::map<std::string, std::string> rules;
     std::unordered_map<const SchemaNode*, std::string> ref_rule_names;
     std::unordered_set<std::string> reserved_ref_names;
+    std::vector<std::pair<const SchemaNode*, std::string>> deferred_refs;   // $ref targets and their reserved rule names
+    int visit_depth = 0;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
     std::vector<uint32_t> excl_tag_pts;
@@ -1021,6 +1025,10 @@ struct SchemaConverter::Impl {
         }
         ref_rule_names[schema.target] = chosen;
         reserved_ref_names.insert(chosen);
+        if (visit_depth > kMaxVisitDepth) {
+            deferred_refs.emplace_back(schema.target, chosen);
+            return chosen;
+        }
         std::string actual = visit(*schema.target, chosen);
         ref_rule_names[schema.target] = actual;
         if (actual != chosen) reserved_ref_names.erase(chosen);
@@ -1235,6 +1243,10 @@ struct SchemaConverter::Impl {
         std::vector<const SchemaNode*> other_branches;
 
         std::function<void(const SchemaNode&, bool)> add_component = [&](const SchemaNode& comp, bool is_required) {
+            if (active.size() >= kMaxAllOfDepth) {
+                errors.push_back("allOf is nested too deep");
+                return;
+            }
             if (!active.insert(&comp).second) {
                 errors.push_back("Cyclic $ref in allOf");
                 saw_cycle = true;
@@ -1394,6 +1406,10 @@ struct SchemaConverter::Impl {
     }
 
     std::string visit(const SchemaNode& schema, const std::string& name) {
+        struct DepthGuard {
+            int& depth;
+            ~DepthGuard() { --depth; }
+        } guard{++visit_depth};
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
         std::string sub_name = name + (name.empty() ? "" : "-");
 
@@ -1564,7 +1580,14 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
             impl.reserved_ref_names.clear();
         }
     } scope(*impl_);
-    return impl_->visit(schema, name == "root" ? "" : name);
+    const std::string rule = impl_->visit(schema, name == "root" ? "" : name);
+    while (!impl_->deferred_refs.empty()) {
+        const auto [target, reserved] = std::move(impl_->deferred_refs.back());
+        impl_->deferred_refs.pop_back();
+        const std::string actual = impl_->visit(*target, reserved);
+        if (actual != reserved) impl_->add_rule(reserved, actual);
+    }
+    return rule;
 }
 
 void SchemaConverter::set_excluded_string_tag(const std::string& tag) {

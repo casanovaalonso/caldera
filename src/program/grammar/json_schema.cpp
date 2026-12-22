@@ -32,6 +32,7 @@ class Builder {
     SchemaDocument& doc_;
     // the targets built here, moved into doc_ once the whole schema is built
     std::map<std::string, SchemaPtr> refs_;
+    std::vector<std::pair<std::string, const JsonValue*>> unbuilt_;   // reserved in refs_, not built yet
     // ref nodes get their target once every $ref is built, a cycle would otherwise need it too early
     std::vector<SchemaNode*> pending_;
 
@@ -151,11 +152,8 @@ class Builder {
         if (ref.compare(0, 2, "#/") != 0) {
             fail(path, "unsupported $ref " + ref + ", only references into the same document are supported");
         }
-        if (refs_.find(ref) == refs_.end()) {
-            // reserve the key first, so that a cycle back to this $ref stops here
-            refs_[ref] = nullptr;
-            refs_[ref] = build_node(resolve_ref(ref, path), ref);
-        }
+        // reserved here and built from build()'s loop: a cycle stops at the key, and a long chain does not recurse
+        if (refs_.emplace(ref, nullptr).second) unbuilt_.emplace_back(ref, &resolve_ref(ref, path));
         auto node = std::make_unique<SchemaNode>();
         node->kind = SchemaNode::Ref;
         node->ref = ref;
@@ -398,6 +396,11 @@ public:
 
     SchemaPtr build(const JsonValue& node) {
         auto out = build_node(node, "#");
+        while (!unbuilt_.empty()) {
+            const auto [ref, target] = std::move(unbuilt_.back());
+            unbuilt_.pop_back();
+            refs_[ref] = build_node(*target, ref);
+        }
         for (auto& entry : refs_) doc_.refs[entry.first] = std::move(entry.second);
         for (auto* ref : pending_) ref->target = doc_.refs.at(ref->ref).get();
         return out;
