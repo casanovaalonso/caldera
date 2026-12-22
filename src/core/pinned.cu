@@ -61,19 +61,20 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         const RamPin p = pin_ram(base, bytes, bytes, bounds, /*mapped=*/true);
         registered_bytes = p.registered_bytes;
         locked_bytes = p.locked_bytes;
-        if (p.refused.empty()) {
-            note = "cudaHostRegister PORTABLE ok; " + note;
-        } else if (p.sliced) {
+        if (p.sliced) {   // `refused` is empty when every slice registered
             slice_bytes = 1;   // sliced; the uniform constructor records the size
             slice_starts = p.slice_starts;
             registered_slices = p.slices;
             char gib[32];
             std::snprintf(gib, sizeof gib, "%.1f", (double) p.cap / (double) (1ull << 30));
-            note = "cudaHostRegister of the whole arena FAILED (" + p.refused + "); " +
+            note = (p.refused.empty() ? std::string()
+                                      : "cudaHostRegister of the whole arena FAILED (" + p.refused + "); ") +
                    (p.capped ? "slices capped at " + std::string(gib) + " GiB (" + p.cap_why + "); " : std::string()) +
                    std::to_string(registered_slices) + " slices pinned (" + std::to_string(registered_bytes >> 30) +
                    " GiB); " + note;
             if (registered_bytes < bytes) note = p.lock_note + "; " + note;
+        } else if (p.refused.empty()) {
+            note = "cudaHostRegister PORTABLE ok; " + note;
         } else {
             note = "cudaHostRegister FAILED (" + p.refused + ") - the arena is NOT pinned, so copies will be slow; " + note;
             note = p.lock_note + "; " + note;
