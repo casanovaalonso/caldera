@@ -74,15 +74,24 @@ hipMemAllocationProp device_prop(int dev) {
 }  // namespace
 
 bool supported() {
+#if defined(_WIN32)
+    // WDDM HIP drivers can report VMM support while failing or stalling on virtual address
+    // reservation/mapping during KV growth; route callers to flat hipMalloc allocations on Windows.
+    return false;
+#else
     int sup = 0;
     if (hipDeviceGetAttribute(&sup, hipDeviceAttributeVirtualMemoryManagementSupported, current_device()) != hipSuccess) {
         (void) hipGetLastError();
         return false;
     }
     return sup != 0;
+#endif
 }
 
 uint64_t granularity() {
+#if defined(_WIN32)
+    return 0;
+#else
     const hipMemAllocationProp prop = device_prop(current_device());
     size_t g = 0;
     if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess || g == 0) {
@@ -93,6 +102,7 @@ uint64_t granularity() {
     // KV pools and elastic arrays stay at reasonable handle counts while remaining a multiple of g.
     constexpr uint64_t kMinGran = 2ull << 20;
     return g >= kMinGran ? (uint64_t) g : ((kMinGran + (uint64_t) g - 1) / (uint64_t) g) * (uint64_t) g;
+#endif
 }
 
 uint64_t host_granularity() { return 0; }
