@@ -18,7 +18,7 @@ import checkpoint_deepseek41 as D  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import HEADER_BYTES, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
+from model_file import ENTRY, HEADER, HEADER_BYTES, MAX_SECTIONS, SECTION_ALIGN, ModelFile, ModelWriter, append_section, undo_append  # noqa: E402
 
 
 # ---- verbatim reference implementations prior to lossless perf optimizations
@@ -207,6 +207,28 @@ class ModelFileAppendUndoTest(unittest.TestCase):
         w.add_bytes("dense", payload)
         w.add_bytes("meta", meta)
         w.close()
+
+    def test_a_table_the_engine_refuses_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "model.basalt"
+            self._make_pack(pack, b"A" * 1024, b"{}")
+            good = pack.read_bytes()
+            name, off, size, digest, pad = ENTRY.unpack_from(good, HEADER.size)
+            self.assertEqual((off, size), (SECTION_ALIGN, 1024))
+            for bad_off, bad_size in ((off, 1 << 40), (off, (1 << 64) - off), (off + 4096, 16), (0, 16), (1 << 40, 0)):
+                raw = bytearray(good)
+                ENTRY.pack_into(raw, HEADER.size, name, bad_off, bad_size, digest, pad)
+                pack.write_bytes(raw)
+                with self.subTest(off=bad_off, size=bad_size), self.assertRaisesRegex(ValueError, "'dense' lies outside"):
+                    ModelFile(str(pack))
+            magic, version, _, file_bytes, reserved = HEADER.unpack_from(good)
+            pack.write_bytes(HEADER.pack(magic, version, MAX_SECTIONS + 1, file_bytes, reserved) + good[HEADER.size:])
+            with self.assertRaisesRegex(ValueError, "section table is too long"):
+                ModelFile(str(pack))
+            for cut in (0, 20, HEADER.size):
+                pack.write_bytes(good[:cut])
+                with self.subTest(cut=cut), self.assertRaisesRegex(ValueError, "too short"):
+                    ModelFile(str(pack))
 
     def test_append_mid_copy_failure_truncates_and_stays_appendable(self):
         with tempfile.TemporaryDirectory() as tmp:

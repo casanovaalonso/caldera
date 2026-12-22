@@ -279,19 +279,26 @@ class ModelFile:
         self.path = path
         with open(path, "rb") as f:
             head = f.read(HEADER_BYTES)
+        if len(head) < HEADER_BYTES:
+            raise ValueError(f"{path}: not a .basalt model file (too short)")
         magic, version, n, file_bytes, _ = HEADER.unpack_from(head, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
         if version not in versions:
             hint = f"; upgrade it with {MIGRATION}" if version < VERSION else ""
             raise ValueError(f"{path}: .basalt version {version}, this build reads version {VERSION}{hint}")
+        if n > MAX_SECTIONS:
+            raise ValueError(f"{path}: the section table is too long")
         self.version = version
         if os.path.getsize(path) < file_bytes:
             raise ValueError(f"{path}: truncated ({os.path.getsize(path)} of {file_bytes} bytes)")
         self.sections: dict[str, tuple[int, int, bytes]] = {}
         for i in range(n):
-            name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
-            self.sections[name.rstrip(b"\0").decode()] = (off, size, digest)
+            raw, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+            name = raw.rstrip(b"\0").decode()
+            if off % SECTION_ALIGN or off < HEADER_BYTES or off + size > file_bytes:
+                raise ValueError(f"{path}: section '{name}' lies outside the file or is misaligned")
+            self.sections[name] = (off, size, digest)
 
     def names(self) -> list[str]:
         return list(self.sections)
