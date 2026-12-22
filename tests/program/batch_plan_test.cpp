@@ -2,6 +2,7 @@
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
+#include "program/serve/stop_mark.hpp"
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
@@ -122,6 +123,33 @@ void prompt_windows() {
     }
 }
 
+void stop_before_a_request() {
+    using basalt::program::serve::StopMark;
+    StopMark idle;
+    idle.queued();
+    check(!idle.take(1), "a line no STOP followed runs");
+
+    StopMark queued;   // [GEN 1] STOP [GEN 2]
+    queued.queued();
+    queued.stop();
+    queued.queued();
+    check(queued.take(2) && !queued.take(1), "a STOP ends the request queued before it, not the one after");
+
+    StopMark stale;   // a STOP for a request that has ended, then the next one
+    stale.stop();
+    stale.queued();
+    check(!stale.take(1), "a stale STOP does not end the next request");
+    stale.queued();
+    check(!stale.take(1), "a STOP is forgotten once the lines before it are gone");
+
+    StopMark removed;   // [BYIELD 1] STOP [BYIELD 1, GEN 2], both yields taken out of the queue
+    removed.queued();
+    removed.stop();
+    removed.queued();
+    removed.queued();
+    check(!removed.take(1), "lines taken out of the queue never move a STOP to a later request");
+}
+
 void prompt_yield() {
     using basalt::program::serve::prompt_yield_queue;
     std::deque<std::string> commands = {"PMATCH 9", "BSTOP 2", "BYIELD 3", "QUIT"};
@@ -231,6 +259,7 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
 int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
+    stop_before_a_request();
     using basalt::program::serve::batch_groups;
     using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;

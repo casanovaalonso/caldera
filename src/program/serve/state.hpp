@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "stop_mark.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -391,6 +392,11 @@ public:
     std::mutex in_mu{};
     std::condition_variable in_cv{};
     std::deque<std::string> in_lines{};
+    StopMark stop_mark{};
+    /// Queues a line for the command thread.
+    void push_line(std::string l);
+    /// Moves the front line into `out`, `in_mu` held; `stop_req` is then whether a STOP for it already came.
+    void take_line(std::string& out);
     bool in_eof{};
     std::atomic<bool> ram_stop{};
     uint64_t guard_floor{};

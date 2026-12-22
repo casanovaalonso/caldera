@@ -210,14 +210,26 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
     return false;
 }
 
+void Runtime::push_line(std::string l) {
+    std::lock_guard<std::mutex> lk(in_mu);
+    in_lines.push_back(std::move(l));
+    stop_mark.queued();
+    in_cv.notify_one();
+}
+
+void Runtime::take_line(std::string& out) {
+    stop_req.store(stop_mark.take(in_lines.size()));   // a STOP for a request that already ended is stale
+    out = std::move(in_lines.front());
+    in_lines.pop_front();
+}
+
 bool Runtime::next_line(std::string& out) {
     const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
     in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
     gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (in_lines.empty()) return false;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    take_line(out);
     return true;
 }
 
@@ -229,8 +241,7 @@ int Runtime::next_line_within(std::string& out, int ms) {
     gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (!came) return 0;
     if (in_lines.empty()) return -1;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    take_line(out);
     return 1;
 }
 
@@ -244,8 +255,7 @@ bool Runtime::halted() {
 bool Runtime::try_next_line(std::string& out) {
     std::lock_guard<std::mutex> lk(in_mu);
     if (in_lines.empty()) return false;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    take_line(out);
     return true;
 }
 
@@ -416,7 +426,12 @@ int Runtime::init_protocol() {
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
-            if (l == "STOP") { stop_req.store(true); continue; }
+            if (l == "STOP") {
+                std::lock_guard<std::mutex> lk(in_mu);
+                stop_mark.stop();
+                stop_req.store(true);
+                continue;
+            }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.
@@ -448,15 +463,11 @@ int Runtime::init_protocol() {
                 }
                 l = rewritten;
                 if (!framed) {   // the input ended inside the payload: report it
-                    std::lock_guard<std::mutex> lk(in_mu);
-                    in_lines.push_back(l);
-                    in_cv.notify_one();
+                    push_line(l);
                     break;
                 }
             }
-            std::lock_guard<std::mutex> lk(in_mu);
-            in_lines.push_back(l);
-            in_cv.notify_one();
+            push_line(l);
         }
         stdin_lost.store(true);
         stop_req.store(true);
