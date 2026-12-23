@@ -58,6 +58,11 @@ file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
+  # Host C++ compilers on non-PIE-by-default distros emit non-PIC objects that fail to link
+  # under ROCm's PIE-default clang++/lld HIP executable linker (e.g. basalt-device, libplatform.a).
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
