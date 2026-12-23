@@ -14,7 +14,7 @@
 #include <cstring>
 
 #if defined(BASALT_BACKEND_HIP)
-#include <hip/hip_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #endif
 
 namespace basalt::program {

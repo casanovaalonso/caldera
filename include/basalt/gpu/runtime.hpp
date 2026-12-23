@@ -30,6 +30,12 @@ inline constexpr const char* kBackendName = "CUDA";
 #endif
 
 #include <hip/hip_runtime.h>
+#if defined(__GNUC__) && !defined(__HIPCC__)
+// HIP's host_defines.h defines __noinline__ and __forceinline__ for non-clang host
+// compilers, which breaks GCC 16 libstdc++ attributes such as [[__gnu__::__noinline__]].
+#undef __noinline__
+#undef __forceinline__
+#endif
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>

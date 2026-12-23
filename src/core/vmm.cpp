@@ -6,7 +6,7 @@
 
 #if defined(BASALT_BACKEND_HIP)
 
-#include <hip/hip_runtime.h>
+#include "basalt/gpu/runtime.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <map>

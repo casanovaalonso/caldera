@@ -40,8 +40,14 @@
 
 #include <errno.h>
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(BASALT_HIP) || defined(BASALT_BACKEND_HIP)
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/runtime.hpp"
+#elif defined(__HIP_PLATFORM_AMD__) || defined(BASALT_HIP)
 #include <hip/hip_runtime.h>
+#if defined(__GNUC__) && !defined(__HIPCC__)
+#undef __noinline__
+#undef __forceinline__
+#endif
 #endif
 
 #ifndef BASALT_BENCH_ENGINE
