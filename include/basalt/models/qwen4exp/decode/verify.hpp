@@ -480,7 +480,18 @@ public:
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
+#if !defined(BASALT_BACKEND_HIP) || HIP_VERSION_MAJOR >= 7
         if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
+#endif
+    }
+    // HIP 6 cannot reliably replay external event nodes. With no taps event,
+    // the serving loop commits draft state after verification on the main path.
+    void record_taps_ready(cudaStream_t stream) const {
+#if !defined(BASALT_BACKEND_HIP) || HIP_VERSION_MAJOR >= 7
+        cudaEventRecordWithFlags(df_taps_ev_, stream, cudaEventRecordExternal);
+#else
+        (void) stream;
+#endif
     }
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may

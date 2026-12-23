@@ -1876,6 +1876,14 @@ bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
 
 void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                  const SamplerParams& p, int k, int* out, const int* query, int n_query, float* qprob, void* stream) {
+#if defined(BASALT_BACKEND_HIP) && HIP_VERSION_MAJOR < 7
+    // Qwen4 captures greedy sampling only. Do not lose the cross-stream
+    // dependency if another caller tries to capture the shared wide buffers.
+    if (stream_capturing(stream)) {
+        basalt::log::error("basalt", "captured wide sampling requires HIP 7 external events");
+        std::exit(1);
+    }
+#endif
     WideBuffers w{};
     if (!wide_buffers(stream, n_vocab, w)) {
         basalt::log::error("basalt", "sample_tokens: no memory for a %d-entry list (top_k %d)", k, p.top_k);
@@ -1939,7 +1947,12 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
         sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.pre, w.rows, pr, t0, out,
                                                   qprob != nullptr ? n_query : 0, qprob);
     }
-    if (cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0) != cudaSuccess) {
+#if defined(BASALT_BACKEND_HIP) && HIP_VERSION_MAJOR < 7
+    const auto recorded = cudaEventRecord(w.done, cs);
+#else
+    const auto recorded = cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0);
+#endif
+    if (recorded != cudaSuccess) {
         basalt::log::error("basalt", "sample_tokens: cannot mark the wide pass done");
         std::exit(1);
     }

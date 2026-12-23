@@ -82,7 +82,7 @@ bool Verifier::WindowRecorder::head() {
                                   cudaMemcpyDeviceToDevice, cs);
             }
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
-            cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+            v_.record_taps_ready(cs);
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
