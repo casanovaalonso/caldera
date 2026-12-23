@@ -1,5 +1,6 @@
 // src/kernels/cpu/expert_layout.cpp - the per-layer expert table.  See the header.
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/trellis_h64.hpp"
 #include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -184,13 +185,23 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     };
     std::vector<ELine> elines;
     std::string line;
+    int headers = 0, markers = 0;
+    bool circular = false;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.starts_with("# format trellis-h64")) {
+            if (line != kTrellisH64Marker || ++markers != 1 || L.version != 7) {
+                err = "expert layout: invalid circular H64 version or codebook";
+                return false;
+            }
+        }
         if (line.empty() || line[0] == '#') {
             if (!line.empty() && line[0] == '#') {
                 // "# experts vN: ...".  A version this engine does not know may mean columns it would misread,
                 // so it is refused rather than parsed as far as the known columns go.
                 static const char kHeader[] = "# experts v";
                 if (line.compare(0, sizeof kHeader - 1, kHeader) == 0) {
+                    ++headers;
                     L.version = std::atoi(line.c_str() + sizeof kHeader - 1);
                     if (L.version > kExpertLayoutVersion) {
                         err = "the expert layout is v" + std::to_string(L.version) + "; this engine reads up to v" +
@@ -221,6 +232,10 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                 err = "expert layout: a per-expert line out of range: " + line;
                 return false;
             }
+            if (gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64) {
+                err = "expert layout: circular H64 requires uniform v7 layers";
+                return false;
+            }
             elines.push_back({l, e, (int) gt, (int) dt, (int) ut, blob});
             continue;
         }
@@ -240,6 +255,19 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             err = "expert layout: a type id out of range: " + line;
             return false;
         }
+        if (gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64) {
+#if !defined(BASALT_TRELLIS_H64)
+            err = "expert layout: rebuild the HIP engine with BASALT_H64_TABLE for circular H64";
+            return false;
+#else
+            if (gt != kTrellisH64 || dt != gt || ut != gt || markers != 1 || L.version != 7 ||
+                !(ss >> std::ws).eof()) {
+                err = "expert layout: expected a marked v7 circular H64 gate/up/down layer";
+                return false;
+            }
+            circular = true;
+#endif
+        }
         NativeFmt f;
         if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
         L.fmt[(size_t) l] = f;
@@ -250,6 +278,18 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     if (L.n_expert <= 0) {
         err = "expert layout: invalid expert count";
         return false;
+    }
+    if (circular || markers) {
+        if (!circular || L.version != 7 || headers != 1 || !elines.empty() || L.n_expert != n_expert) {
+            err = "expert layout: inconsistent circular H64 metadata";
+            return false;
+        }
+        for (const auto& layer : L.fmt) {
+            if (layer.gu_type != kTrellisH64) {
+                err = "expert layout: mixed circular H64 and other layers are unsupported";
+                return false;
+            }
+        }
     }
     const uint64_t ne = (uint64_t) L.n_expert;
     // v8: each layer's per-expert types and sizes; a layer without e lines stays uniform

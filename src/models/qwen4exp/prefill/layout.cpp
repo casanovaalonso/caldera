@@ -7,6 +7,9 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#ifdef BASALT_TRELLIS_H64
+#include "basalt/kernels/trellis_h64.hpp"
+#endif
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -176,6 +179,13 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
+#ifdef BASALT_TRELLIS_H64
+            // H64 uses the FP16 ring. Its private type ID is outside ggml_type.
+            if (gt == basalt::kernels::kTrellisH64) {
+                p.fallback = true;
+                continue;
+            }
+#endif
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&

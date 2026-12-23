@@ -14,6 +14,10 @@
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#if defined(BASALT_TRELLIS_H64)
+#include "basalt/kernels/trellis_h64.hpp"
+#include <limits>
+#endif
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 
@@ -31,6 +35,59 @@ namespace {
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
 SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
+
+#if defined(BASALT_TRELLIS_H64)
+constexpr float h64_levels[] = {
+#include <trellis_h64_levels.inc>
+};
+static_assert(sizeof(h64_levels) / sizeof(float) == 4096);
+
+// Each block interleaves 64 columns at a stride of width/64. Round the scaled
+// coefficients to float before the double Hadamard, then round the weights once.
+template<unsigned Width>
+void h64_decode_row(const uint8_t* src, float (&row)[Width]) {
+    constexpr unsigned stride = Width / 64;
+    for (unsigned b = 0; b < stride; ++b, src += 18) {
+        const uint16_t bits = uint16_t(src[0] | (src[1] << 8));
+        if (!bits || bits >= 0x7c00) {
+            std::fill_n(row, Width, std::numeric_limits<float>::quiet_NaN());
+            return;
+        }
+        const float scale = ggml_fp16_to_fp32(bits);
+        auto code = [src](unsigned i) { return (src[2 + i / 4] >> (2 * (i % 4))) & 3u; };
+        // The circular 12-bit window at symbol 0 begins with symbols 59..63.
+        unsigned state = 0;
+        for (unsigned i = 59; i < 64; ++i) state = (state << 2) | code(i);
+        double v[64];
+        for (unsigned i = 0; i < 64; ++i) {
+            state = ((state << 2) | code(i)) & 4095u;
+            v[i] = scale * h64_levels[state];
+        }
+        for (unsigned step = 1; step < 64; step *= 2) {
+            for (unsigned base = 0; base < 64; base += 2 * step) {
+                for (unsigned i = base; i < base + step; ++i) {
+                    const double a = v[i], c = v[i + step];
+                    v[i] = a + c;
+                    v[i + step] = a - c;
+                }
+            }
+        }
+        for (unsigned j = 0; j < 64; ++j) {
+            const unsigned k = j * stride + b + 1;
+            const bool negative = ((k * 2654435761u) ^ (k * k * 2246822519u)) >> 31;
+            row[k - 1] = float(v[j] * (negative ? -0.125 : 0.125));
+        }
+    }
+}
+
+template<unsigned Width>
+float h64_dot(const float (&row)[Width], const void* act) {
+    const auto* x = static_cast<const float*>(act);
+    double sum = 0.;
+    for (unsigned i = 0; i < Width; ++i) sum += double(row[i]) * x[i];
+    return float(sum);
+}
+#endif
 
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
@@ -196,6 +253,28 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
+#if defined(BASALT_TRELLIS_H64)
+    if (gu_type == kTrellisH64 || up_type == kTrellisH64 || d_type == kTrellisH64) {
+        if (gu_type != kTrellisH64 || d_type != kTrellisH64 || (up_type != -1 && up_type != kTrellisH64) ||
+            n_embd != 2048 || n_ff != 512 || swiglu_limit != 0.f) {
+            err = "native experts: circular H64 requires H64 gate/up/down, 2048 x 512 and plain SwiGLU";
+            return false;
+        }
+        f = NativeFmt{};
+        f.gu_type = f.up_type = f.d_type = kTrellisH64;
+        f.gu_act = f.d_act = kNativeActF32;
+        f.n_embd = n_embd;
+        f.n_ff = f.n_ffk = n_ff;
+        f.gu_row = f.up_row = size_t(n_embd / 64) * 18;
+        f.d_row = size_t(n_ff / 64) * 18;
+        f.up_off = f.gu_row * size_t(n_ff);
+        f.down_off = 2 * f.up_off;
+        f.bytes = f.down_off + f.d_row * size_t(n_embd);
+        f.act_bytes = sizeof(float) * size_t(n_embd);
+        f.h_bytes = sizeof(float) * size_t(n_ff);
+        return true;
+    }
+#endif
     if (up_type < 0) up_type = gu_type;
     const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
     if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
@@ -381,6 +460,22 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+#if defined(BASALT_TRELLIS_H64)
+    if (f.gu_type == kTrellisH64) {
+        if (f.relu2_cap != 0.f || f.gate_softcap != 0.f || f.up_softcap != 0.f || f.swiglu_limit != 0.f || f.gelu) {
+            basalt::log::error("basalt", "native_gu_rows: circular H64 requires plain SwiGLU");
+            std::abort();
+        }
+        if (nt <= 0) return;
+        float gate[2048], up[2048];
+        for (int r = r0; r < r1; ++r) {
+            h64_decode_row(blob + size_t(r) * f.gu_row, gate);
+            h64_decode_row(blob + f.up_off + size_t(r) * f.up_row, up);
+            for (int t = 0; t < nt; ++t) ff[t][r] = swiglu({}, h64_dot(gate, act[t]), h64_dot(up, act[t]));
+        }
+        return;
+    }
+#endif
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
@@ -516,6 +611,17 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+#if defined(BASALT_TRELLIS_H64)
+    if (f.d_type == kTrellisH64) {
+        if (nt <= 0) return;
+        float down[512];
+        for (int r = r0; r < r1; ++r) {
+            h64_decode_row(blob + f.down_off + size_t(r) * f.d_row, down);
+            for (int t = 0; t < nt; ++t) out[t][r] = h64_dot(down, hq[t]);
+        }
+        return;
+    }
+#endif
     if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
         if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);

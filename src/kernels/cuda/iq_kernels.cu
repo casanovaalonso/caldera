@@ -5,6 +5,10 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/iq_kernels.hpp"
+#ifdef BASALT_TRELLIS_H64
+#include "basalt/kernels/trellis_h64.hpp"
+#include "circular.h"
+#endif
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -3640,6 +3644,9 @@ bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 3
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
+#ifdef BASALT_TRELLIS_H64
+        case kTrellisH64: return n > 0 && n % 64 == 0 ? (size_t) (n / 64) * 18 : 0;
+#endif
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
@@ -3756,6 +3763,11 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
+#ifdef BASALT_TRELLIS_H64
+    if (gu_type == kTrellisH64 || d_type == kTrellisH64 || up_type == kTrellisH64)
+        return gu_type == kTrellisH64 && d_type == gu_type && (up_type == -1 || up_type == gu_type) &&
+               n_embd == 2048 && n_ff == 512;
+#endif
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     bool mix = up_type < 0 || up_type == gu_type;
     switch (gu_type * 100 + up_type) {
@@ -4064,6 +4076,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+#ifdef BASALT_TRELLIS_H64
+    if (L.gu_type == kTrellisH64) {
+        const auto status = trellis_h64::expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+            cap_groups, cap_entries, x_q8_1, scratch, out, stream, grid_groups);
+        if (status != hipSuccess) {
+            basalt::log::error("basalt", "circular H64 expert launch failed: %s", hipGetErrorString(status));
+            std::exit(1);
+        }
+        return;
+    }
+#endif
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
         if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
             basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",

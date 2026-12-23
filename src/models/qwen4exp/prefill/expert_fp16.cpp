@@ -2,6 +2,10 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#ifdef BASALT_TRELLIS_H64
+#include "basalt/kernels/trellis_h64.hpp"
+#include "circular.h"
+#endif
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -112,6 +116,18 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 if (slot >= 0) { cudaEventRecord(m.used[slot], m.dq_s); m.used_of[slot] = slot; }
                 slot = -1;   // the blob is released by the dequantizer's stream, above
                 grouped_run = run;
+#ifdef BASALT_TRELLIS_H64
+            } else if (gt == basalt::kernels::kTrellisH64) {
+                // The H64 kernel writes interleaved gate/up rows directly into the FP16 ring.
+                hipError_t status = trellis_h64::dequant_gu_f16(blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                                m.dq_gu[q], m.cs);
+                if (status == hipSuccess)
+                    status = trellis_h64::dequant_down_f16(blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs);
+                if (status != hipSuccess) {
+                    err = std::string("prefill: H64 expert dequantization failed: ") + hipGetErrorString(status);
+                    return false;
+                }
+#endif
             } else {
                 // NVFP4: the tail's FP32 scales {s_gate, s_up, s_down} go into the fp16 weights
                 const float* tail = f.tail ? (const float*) (blob_dev + f.bytes - f.tail) : nullptr;

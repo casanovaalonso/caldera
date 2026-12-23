@@ -1,4 +1,5 @@
 #include "circular.h"
+#include "basalt/kernels/trellis_h64.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -36,6 +37,46 @@ __device__ inline float unrotate(double value, unsigned column) {
 
 // Each 32-lane subgroup owns one H64 block. A lane holds both halves
 // of its last butterfly, so no inter-wave exchange is needed for the FWHT.
+struct Pair { float lo, hi; };
+
+__device__ inline Pair decode_pair(const unsigned char* src, const float* levels, unsigned stride,
+                                    unsigned b, unsigned* invalid) {
+    const unsigned lane = threadIdx.x % lanes;
+    const unsigned bits = src[0] | (unsigned(src[1]) << 8);
+    if (!bits || bits >= 0x7c00u) {
+        if (invalid && lane == 0) atomicExch(invalid, 1u);
+        return {NAN, NAN};
+    }
+    const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
+    double lo = coefficient(src + 2, levels, scale, lane);
+    double hi = coefficient(src + 2, levels, scale, lane + lanes);
+    #pragma unroll
+    for (unsigned bit = 1; bit < lanes; bit *= 2) {
+        const double peer_lo = __shfl_xor(lo, bit, lanes);
+        const double peer_hi = __shfl_xor(hi, bit, lanes);
+        lo = (lane & bit) ? peer_lo - lo : lo + peer_lo;
+        hi = (lane & bit) ? peer_hi - hi : hi + peer_hi;
+    }
+    return {unrotate(lo + hi, lane * stride + b), unrotate(lo - hi, (lane + lanes) * stride + b)};
+}
+
+// Only thread 0 consumes the result. All threads enter both barriers.
+__device__ inline float reduce_row(double dot) {
+    __shared__ double partials[groups];
+    #pragma unroll
+    for (unsigned delta = lanes / 2; delta; delta /= 2)
+        dot += __shfl_down(dot, delta, lanes);
+    if (threadIdx.x % lanes == 0) partials[threadIdx.x / lanes] = dot;
+    __syncthreads();
+    double sum = 0;
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (unsigned g = 0; g < groups; ++g) sum += partials[g];
+    }
+    __syncthreads(); // Keep the next row from overwriting partials.
+    return static_cast<float>(sum);
+}
+
 template<bool project>
 __device__ inline void read_rows(const unsigned char* blocks, const float* levels,
                                  unsigned rows, unsigned width, const float* x,
@@ -47,47 +88,20 @@ __device__ inline void read_rows(const unsigned char* blocks, const float* level
         double dot = 0;
         for (unsigned b = group; b < stride; b += groups) {
             const unsigned char* src = blocks + (row * stride + b) * 18;
-            const unsigned bits = src[0] | (unsigned(src[1]) << 8);
-            if (!bits || bits >= 0x7c00u) {
-                if (lane == 0) atomicExch(invalid, 1u);
-                continue;
-            }
-            const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
-            double lo = coefficient(src + 2, levels, scale, lane);
-            double hi = coefficient(src + 2, levels, scale, lane + lanes);
-            #pragma unroll
-            for (unsigned bit = 1; bit < lanes; bit *= 2) {
-                const double peer_lo = __shfl_xor(lo, bit, lanes);
-                const double peer_hi = __shfl_xor(hi, bit, lanes);
-                lo = (lane & bit) ? peer_lo - lo : lo + peer_lo;
-                hi = (lane & bit) ? peer_hi - hi : hi + peer_hi;
-            }
+            const Pair w = decode_pair(src, levels, stride, b, invalid);
             const unsigned col0 = lane * stride + b;
             const unsigned col1 = col0 + lanes * stride;
-            const float w0 = unrotate(lo + hi, col0);
-            const float w1 = unrotate(lo - hi, col1);
             if constexpr (project) {
-                dot += static_cast<double>(w0) * x[col0];
-                dot += static_cast<double>(w1) * x[col1];
+                dot += static_cast<double>(w.lo) * x[col0];
+                dot += static_cast<double>(w.hi) * x[col1];
             } else {
-                output[row * width + col0] = w0;
-                output[row * width + col1] = w1;
+                output[row * width + col0] = w.lo;
+                output[row * width + col1] = w.hi;
             }
         }
         if constexpr (project) {
-            __shared__ double partials[groups];
-            #pragma unroll
-            for (unsigned delta = lanes / 2; delta; delta /= 2)
-                dot += __shfl_down(dot, delta, lanes);
-            if (lane == 0) partials[group] = dot;
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                double sum = 0;
-                #pragma unroll
-                for (unsigned g = 0; g < groups; ++g) sum += partials[g];
-                output[row] = static_cast<float>(sum);
-            }
-            __syncthreads(); // Keep the next row from overwriting partials.
+            const float value = reduce_row(dot);
+            if (threadIdx.x == 0) output[row] = value;
         }
     }
 }
@@ -126,5 +140,145 @@ hipError_t gemv(const unsigned char* blocks, const float* levels, unsigned rows,
                 hipStream_t stream) {
     return launch<true>(blocks, levels, rows, width, x, output, invalid, stream);
 }
+
+#ifdef BASALT_TRELLIS_H64
+namespace {
+constexpr unsigned hidden = 2048, ff = 512;
+constexpr unsigned matrix_bytes = hidden * ff / 64 * 18;
+__device__ __constant__ float native_levels[4096] = {
+#include <trellis_h64_levels.inc>
+};
+
+// Decode one expert row per block. Keep each lane's pairs in registers
+// while the block processes every token routed to the expert.
+template<unsigned width>
+struct Row {
+    static constexpr unsigned stride = width / 64, pairs = stride / groups;
+    static_assert(width % (64 * groups) == 0);
+    Pair weights[pairs];
+
+    __device__ void load(const unsigned char* matrix, unsigned row) {
+        #pragma unroll
+        for (unsigned i = 0; i < pairs; ++i) {
+            const unsigned b = threadIdx.x / lanes + i * groups;
+            weights[i] = decode_pair(matrix + (row * stride + b) * 18, native_levels, stride, b, nullptr);
+        }
+    }
+
+    __device__ unsigned column(unsigned i) const {
+        return (threadIdx.x % lanes) * stride + threadIdx.x / lanes + i * groups;
+    }
+
+    __device__ float dot(const float* x) const {
+        double sum = 0;
+        #pragma unroll
+        for (unsigned i = 0; i < pairs; ++i) {
+            const unsigned c = column(i);
+            sum += static_cast<double>(weights[i].lo) * x[c];
+            sum += static_cast<double>(weights[i].hi) * x[c + width / 2];
+        }
+        return reduce_row(sum);
+    }
+
+    __device__ void store(uint16_t* dst) const {
+        #pragma unroll
+        for (unsigned i = 0; i < pairs; ++i) {
+            const unsigned c = column(i);
+            dst[c] = __half_as_ushort(__float2half_rn(weights[i].lo));
+            dst[c + width / 2] = __half_as_ushort(__float2half_rn(weights[i].hi));
+        }
+    }
+};
+
+struct Plan {
+    const Index* ptr;
+    const int32_t* start;
+    const int32_t* count;
+    const int32_t* dst;
+    const int32_t* tok;
+};
+
+template<bool gu>
+__device__ inline void grouped_stage(Plan p, const float* x, float* y) {
+    const unsigned r = blockIdx.x;
+    for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
+        const int first = p.start[g], end = p.start[g + 1];
+        if (first >= end) continue;
+        const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
+        if constexpr (gu) {
+            Row<hidden> gate, up;
+            gate.load(blob, r);
+            up.load(blob + matrix_bytes, r);
+            for (int e = first; e < end; ++e) {
+                const float* token = x + Index(p.tok[e]) * hidden;
+                const float a = gate.dot(token);
+                const float b = up.dot(token);
+                if (threadIdx.x == 0) y[Index(e) * ff + r] = (a / (1.f + expf(-a))) * b;
+            }
+        } else {
+            Row<ff> down;
+            down.load(blob + 2 * matrix_bytes, r);
+            for (int e = first; e < end; ++e) {
+                const float value = down.dot(x + Index(e) * ff);
+                if (threadIdx.x == 0) y[Index(p.dst[e]) * hidden + r] = value;
+            }
+        }
+    }
+}
+
+template<bool gu>
+__global__ void grouped_kernel(Plan plan, const float* x, float* y) {
+    grouped_stage<gu>(plan, x, y);
+}
+
+template<bool gu>
+__global__ void dequant_kernel(const unsigned char* first, const unsigned char* up, uint16_t* dst) {
+    constexpr unsigned width = gu ? hidden : ff;
+    const unsigned r = blockIdx.x;
+    Row<width> row;
+    row.load(gu && (r & 1) ? up : first, gu ? r / 2 : r);
+    row.store(dst + r * width);
+}
+} // namespace
+
+hipError_t expert_grouped(const basalt::kernels::NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                          const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                          const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x,
+                          void* scratch, float* out, void* stream, int64_t grid_groups) {
+    if (cap_groups <= 0 || cap_entries <= 0) return hipSuccess;
+    if (L.gu_type != basalt::kernels::kTrellisH64 || L.up_type != L.gu_type || L.d_type != L.gu_type ||
+        L.n_embd != hidden || L.n_ff != ff ||
+        L.gu_row != hidden / 64 * 18 || L.up_row != L.gu_row || L.d_row != ff / 64 * 18 ||
+        L.up_off != matrix_bytes || L.down_off != 2 * matrix_bytes || L.bytes != 3 * matrix_bytes ||
+        L.gelu || L.swiglu_limit || L.gate_softcap || L.up_softcap || L.relu2_cap ||
+        !grp_ptr || !grp_start || !n_groups || !ent_dst || !ent_tok || !x || !scratch || !out)
+        return hipErrorInvalidValue;
+    if (grid_groups <= 0 || grid_groups > cap_groups) grid_groups = cap_groups;
+    const unsigned gy = grid_groups > 65535 ? 65535u : static_cast<unsigned>(grid_groups);
+    const Plan p{grp_ptr, grp_start, n_groups, ent_dst, ent_tok};
+    auto* h = static_cast<float*>(scratch);
+    auto s = static_cast<hipStream_t>(stream);
+    grouped_kernel<true><<<dim3(ff, gy), groups * lanes, 0, s>>>(p, static_cast<const float*>(x), h);
+    const hipError_t status = hipGetLastError();
+    if (status != hipSuccess) return status;
+    grouped_kernel<false><<<dim3(hidden, gy), groups * lanes, 0, s>>>(p, h, out);
+    return hipGetLastError();
+}
+
+hipError_t dequant_gu_f16(const void* gate, const void* up, int64_t n_ff, int64_t n_embd,
+                          uint16_t* dst, void* stream) {
+    if (!gate || !up || !dst || n_ff != ff || n_embd != hidden) return hipErrorInvalidValue;
+    dequant_kernel<true><<<2 * ff, groups * lanes, 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const unsigned char*>(gate), static_cast<const unsigned char*>(up), dst);
+    return hipGetLastError();
+}
+
+hipError_t dequant_down_f16(const void* down, int64_t n, uint16_t* dst, void* stream) {
+    if (!down || !dst || n != hidden * ff) return hipErrorInvalidValue;
+    dequant_kernel<false><<<hidden, groups * lanes, 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const unsigned char*>(down), nullptr, dst);
+    return hipGetLastError();
+}
+#endif
 
 } // namespace trellis_h64

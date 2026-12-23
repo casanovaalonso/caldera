@@ -1,6 +1,9 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#ifdef BASALT_TRELLIS_H64
+#include <basalt/kernels/iq_kernels.hpp>
+#endif
 
 namespace trellis_h64 {
 
@@ -16,5 +19,18 @@ hipError_t decode(const unsigned char* blocks, const float* levels, unsigned row
 hipError_t gemv(const unsigned char* blocks, const float* levels, unsigned rows,
                 unsigned width, const float* x, float* output, unsigned* invalid,
                 hipStream_t stream);
+
+#ifdef BASALT_TRELLIS_H64
+// Native grouping contract from iq_kernels.hpp. One FP32 [512] scratch row
+// per entry. The prompt path interleaves gate and up rows before the GEMM.
+// Invalid scales decode to NaNs, which propagate through the affected dots.
+hipError_t expert_grouped(const basalt::kernels::NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                          const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                          const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x,
+                          void* scratch, float* out, void* stream, int64_t grid_groups = 0);
+hipError_t dequant_gu_f16(const void* gate, const void* up, int64_t n_ff, int64_t n_embd,
+                          uint16_t* dst, void* stream);
+hipError_t dequant_down_f16(const void* down, int64_t n, uint16_t* dst, void* stream);
+#endif
 
 } // namespace trellis_h64

@@ -2,6 +2,7 @@
 #include "basalt/program/model_registry.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/kernels/trellis_h64.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -81,7 +82,10 @@ std::string experts_quant(const std::string& layout, const core::Json& meta) {
         char* end = nullptr;
         const unsigned long id = std::strtoul(gu.c_str(), &end, 10);
         if (end == gu.c_str() || *end != '\0') continue;
-        const std::string name = ggml_type_name((uint32_t) id);
+        const std::string name = id == kernels::kTrellisH64 && layer != "e" &&
+                                     layout.find(kernels::kTrellisH64Marker) != std::string::npos
+                                 ? "Trellis-H64-2.25"
+                                 : ggml_type_name((uint32_t) id);
         if (name.empty() || name == "?" || name == "UNKNOWN") continue;
         const uint64_t n = std::strtoull(blob.c_str(), nullptr, 10);
         bytes[name] += n != 0 ? n : 1;

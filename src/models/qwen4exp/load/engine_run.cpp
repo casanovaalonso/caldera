@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include "basalt/gpu/runtime.hpp"
+#include "basalt/core/trellis_h64.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -350,6 +351,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
         const auto& lay = basalt::kernels::cpu::expert_layout();
+        if (lay.native && !lay.fmt.empty() && lay.fmt.front().gu_type == basalt::kernels::kTrellisH64) {
+            if (lay.version != 7 || lay.n_layers != 40 || lay.n_expert != 256 ||
+                g0.n_embd != 2048 || g0.n_ff != 512)
+                return fatal_start_error("circular H64 requires the uniform Qwen4-35B-A3B expert layout");
+            if (o.peer_device >= 1 || split_mode)
+                return fatal_start_error("circular H64 currently requires single-GPU placement");
+            if (!basalt::core::validate_h64_experts(srcs.experts, lay.total, err))
+                return fatal_start_error(err);
+        }
         auto is_exl3_fam = [](int t) {
             return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
         };
@@ -432,6 +442,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 ++e;
             // a layer whose up rows have their own type shows both: gate+up/down
             const bool mixed = f.up_type != f.gu_type;
+            if (f.gu_type == basalt::kernels::kTrellisH64) {
+                basalt::log::info("basalt generate", "experts circular H64, layers %lld-%lld: grouped HIP decode, "
+                                  "FP16 prefill, FP32 CPU activations", (long long) l, (long long) e);
+                l = e + 1;
+                continue;
+            }
             // MXFP8 at 2048 x 512: the tensor-core tiles on the GPU in every window, the FP8 block-scaled products in
             // the prompt path
             const bool mx8 = f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512;
