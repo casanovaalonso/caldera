@@ -6,6 +6,9 @@ widths. Runs on one Blackwell GPU with the same command as any model: `basalt se
 
 ## Pack
 
+The fork's [circular H64 kernel tests](../model-file/trellis-h64.md) are
+independent of the STQ pack format and the serving path below.
+
 One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
 and RadixArk's DFlash 2 drafter:
 
