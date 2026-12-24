@@ -30,6 +30,27 @@
 namespace {
 uint64_t gib(double g) { return (uint64_t) (g * 1073741824.0); }
 
+int local_gpu_budget_cases() {
+    using basalt::platform::LocalGpuBudget;
+    using basalt::platform::local_gpu_node_mask;
+    int fail = 0;
+    fail |= local_gpu_node_mask(2, 1) != 1;   // runtime named node 1 on an unlinked adapter
+    fail |= local_gpu_node_mask(0, 1) != 1;
+    fail |= local_gpu_node_mask(2, 2) != 2;   // keep the selected node on a linked adapter
+    fail |= local_gpu_node_mask(0, 2) != 0;   // ambiguous
+    fail |= local_gpu_node_mask(2, 0) != 2;   // unknown count: never infer a different node
+    const LocalGpuBudget local{gib(14), gib(5)};
+    fail |= local.room() != gib(9);
+    fail |= local.room(gib(1.5)) != gib(7.5);
+    fail |= local.room(gib(10)) != 0;
+    fail |= LocalGpuBudget{gib(8), gib(8)}.room() != 0;
+    fail |= LocalGpuBudget{gib(8), gib(9)}.room() != 0;
+    fail |= LocalGpuBudget{gib(8), gib(1)}.room(UINT64_MAX) != 0;
+    fail |= basalt::platform::local_gpu_budget(nullptr, 0, "").budget != 0;
+    std::printf("local GPU budget: %s\n", fail ? "FAILED" : "OK");
+    return fail;
+}
+
 // The file tier's unbuffered choice (true = the file cache keeps its reads, so they stay buffered)
 int file_cache_keeps_cases() {
     using basalt::platform::file_cache_keeps;
@@ -1001,7 +1022,7 @@ int working_set_ledger_cases() {
 }  // namespace
 
 int main() {
-    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
+    int fail_keeps = local_gpu_budget_cases() | file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)

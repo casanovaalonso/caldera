@@ -18,6 +18,33 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+namespace {
+// The OS charges the entire process to the adapter's local segment. A logical cache hit says
+// nothing about the physical location of an individual expert.
+basalt::platform::LocalGpuBudget local_budget(int device, const char* phase) {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return {};
+    }
+    if (prop.integrated) return {};
+    char pci[64]{};
+    if (cudaDeviceGetPCIBusId(pci, sizeof pci, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        pci[0] = 0;
+    }
+    const auto sample = basalt::platform::local_gpu_budget(prop.luid, prop.luidDeviceNodeMask, pci);
+    if (sample.budget)
+        basalt::log::info("basalt generate", "GPU %d (%s) node %u %s: process local usage %.2f GiB, budget %.2f GiB, "
+                          "headroom %.2f GiB", device, pci[0] ? pci : "PCI unknown", sample.node, phase,
+                          sample.usage / 1073741824.0, sample.budget / 1073741824.0, sample.room() / 1073741824.0);
+    else
+        basalt::log::warn("basalt generate", "GPU %d (%s) %s: local memory budget unavailable", device,
+                          pci[0] ? pci : "PCI unknown", phase);
+    return sample;
+}
+}  // namespace
+
 void chain_b_off(Context& context, int dev) {
     auto& o = *context.o;
     *context.pipe_batch_want = false;
@@ -117,12 +144,27 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
+    int budget_device = -1;
+    if (basalt::platform::kHasLocalGpuBudget && !basalt::core::current_device_integrated()) {
+        if (cudaGetDevice(&budget_device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            budget_device = -1;
+        } else {
+            if (!auto_cache) local_budget(budget_device, "before expert cache");
+            context.after->push_back([budget_device](std::string&) {
+                local_budget(budget_device, "after weight placement");
+                return true;
+            });
+        }
+    }
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
         if (o.serve) basalt::core::Verifier::prepare_device();   // and the verify windows' kernel tables on this card
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
+        const auto local = budget_device >= 0 ? local_budget(budget_device, "before expert cache")
+                                              : basalt::platform::LocalGpuBudget{};
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
@@ -301,6 +343,11 @@ int cache_size(Context& context) {
             reserve -= (int64_t) *context.kPairMib0 << 20;
             slots = ((int64_t) free_b - reserve) / blob;
         }
+        if (local.budget && local.room() < free_b)
+            basalt::log::warn("basalt generate", "expert cache auto: local headroom %.2f GiB below runtime free %.2f GiB, "
+                              "%.2f GiB local headroom after initial planned reserves (diagnostic only)",
+                              local.room() / 1073741824.0, free_b / 1073741824.0,
+                              local.room((uint64_t) std::max<int64_t>(reserve, 0)) / 1073741824.0);
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "

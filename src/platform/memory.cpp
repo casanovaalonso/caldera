@@ -20,6 +20,9 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #include <dxgi1_4.h>
+#include <winternl.h>   // NTSTATUS for d3dkmthk.h
+#include <d3dkmthk.h>
+#include <wrl/client.h>
 #include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
 #else
 #include <fcntl.h>
@@ -1413,6 +1416,75 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
+namespace {
+using Microsoft::WRL::ComPtr;
+
+template <typename T>
+bool query_adapter(LUID luid, KMTQUERYADAPTERINFOTYPE type, T& data) {
+    D3DKMT_OPENADAPTERFROMLUID open{};
+    open.AdapterLuid = luid;
+    if (D3DKMTOpenAdapterFromLuid(&open) != 0) return false;
+    D3DKMT_QUERYADAPTERINFO query{open.hAdapter, type, &data, sizeof data};
+    const bool ok = D3DKMTQueryAdapterInfo(&query) == 0;
+    const D3DKMT_CLOSEADAPTER close{open.hAdapter};
+    (void) D3DKMTCloseAdapter(&close);
+    return ok;
+}
+
+// Some runtimes omit the LUID. The runtime ordinal is not a DXGI enumeration index, especially with
+// device visibility filters. Only accept an unambiguous PCI match in domain zero (the OS omits domain).
+ComPtr<IDXGIAdapter3> local_adapter(const char* luid, const char* pci) {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter3> result;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return {};
+    LUID id{};
+    if (luid) std::memcpy(&id, luid, sizeof id);
+    if (id.HighPart || id.LowPart) {
+        if (FAILED(factory->EnumAdapterByLuid(id, IID_PPV_ARGS(&result)))) return {};
+        return result;
+    }
+    unsigned domain, bus, dev, fn;
+    char tail;
+    if (!pci || sscanf_s(pci, "%x:%x:%x.%x%c", &domain, &bus, &dev, &fn, &tail, 1u) != 4 ||
+        domain || !bus || bus > 255 || dev > 31 || fn > 7) return {};
+    for (UINT i = 0;; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        const HRESULT hr = factory->EnumAdapters1(i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND) return result;
+        if (FAILED(hr)) return {};
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+        D3DKMT_ADAPTERADDRESS address{};
+        if (!query_adapter(desc.AdapterLuid, KMTQAITYPE_ADAPTERADDRESS, address) ||
+            address.BusNumber != bus || address.DeviceNumber != dev || address.FunctionNumber != fn) continue;
+        if (result || FAILED(adapter.As(&result))) return {};
+    }
+}
+}  // namespace
+
+LocalGpuBudget local_gpu_budget(const char* luid, uint32_t node_mask, const char* pci) {
+    if (!luid && (!pci || !*pci)) return {};
+    const auto adapter = local_adapter(luid, pci);
+    if (!adapter) return {};
+    if (node_mask != 1) {
+        DXGI_ADAPTER_DESC1 desc{};
+        D3DKMT_PHYSICAL_ADAPTER_COUNT count{};
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+            query_adapter(desc.AdapterLuid, KMTQAITYPE_PHYSICALADAPTERCOUNT, count))
+            node_mask = local_gpu_node_mask(node_mask, count.Count);
+    }
+    LocalGpuBudget result;
+    for (UINT node = 0; node < 32; ++node) {
+        if (!(node_mask & (uint32_t(1) << node))) continue;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (FAILED(adapter->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || !info.Budget)
+            return {};
+        const LocalGpuBudget sample{info.Budget, info.CurrentUsage, node};
+        if (!result.budget || sample.room() < result.room()) result = sample;
+    }
+    return result;
+}
+
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
     limit = 0;
     why.clear();
@@ -1699,6 +1771,7 @@ void free_region(void* p, uint64_t bytes) {
     munmap(p, bytes);
 }
 
+LocalGpuBudget local_gpu_budget(const char*, uint32_t, const char*) { return {}; }
 bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
 #endif
 

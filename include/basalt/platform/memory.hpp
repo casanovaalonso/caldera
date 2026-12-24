@@ -141,6 +141,27 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
 /// Releases what `alloc_region` returned through `mapping_base` and `mapping_bytes`. A null is fine.
 void free_region(void* mapping_base, uint64_t mapping_bytes);
 
+/// Process-local video memory on the selected discrete adapter. A zero budget means no usable reading.
+struct LocalGpuBudget {
+    uint64_t budget = 0;
+    uint64_t usage = 0;
+    uint32_t node = 0;
+
+    uint64_t room(uint64_t planned = 0) const {
+        const uint64_t remaining = budget > usage ? budget - usage : 0;
+        return remaining > planned ? remaining - planned : 0;
+    }
+};
+
+/// A runtime may supply a nonzero node index even on an unlinked adapter. Only override it
+/// when the OS confirms a single physical adapter. A zero count means the count is unknown.
+inline uint32_t local_gpu_node_mask(uint32_t runtime_mask, uint32_t physical_count) {
+    return physical_count == 1 ? 1u : runtime_mask;
+}
+
+/// Match by adapter identifier, or by a unique PCI address if the runtime omitted the identifier.
+LocalGpuBudget local_gpu_budget(const char* luid, uint32_t node_mask, const char* pci);
+
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
@@ -151,9 +172,11 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
 // dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
 // CPU tier without registering the same pages on every adapter; other platforms keep their existing allocation path.
 #if defined(_WIN32)
+inline constexpr bool kHasLocalGpuBudget = true;
 inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;
 #else
+inline constexpr bool kHasLocalGpuBudget = false;
 inline constexpr bool kBoundHostRegistration = false;
 inline constexpr bool kPreferHostVmm = false;
 #endif

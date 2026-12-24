@@ -12,6 +12,26 @@ with `-DBASALT_H64_DECODE=AUTO` and rebuild to adopt the default.
 For exact comparisons use 0 or 1. Only variant 1 matched the control
 bit for bit in the routed GPU replay below.
 
+## Checking expert placement on Windows
+
+For Qwen4 on a discrete GPU, startup logs now include the process's local
+video memory usage, budget and remaining headroom before the expert cache
+and after weight placement. Compare these readings with the HIP free-memory
+estimate. The budget can change while other processes use the adapter.
+The messages leave cache sizing, expert order and numerical paths unchanged.
+
+The reader matches the adapter by LUID, with a unique PCI match when the
+runtime omits the LUID. A runtime mask can point to an invalid node even
+on a single physical adapter. The reader uses node zero in that case only
+when the OS confirms a single physical adapter. If a valid reading is
+unavailable, generation continues without the diagnostic.
+
+Use `--expert-profile FILE` to test an alternative ranked permutation.
+Check the exact number of filled slots and resident experts in the log.
+Those are engine counts. DXGI reports process totals, so neither number
+identifies where the OS backs an individual expert. A partial cache can
+change numerical results if experts move to another execution path.
+
 ## Full-model pilot on RX 9070 XT
 
 On 2026-12-24, an A–B–B–A run compared the original reader (0) with
