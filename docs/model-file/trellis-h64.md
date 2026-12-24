@@ -1,7 +1,8 @@
 # Circular Trellis H64 on HIP
 
-This fork can read a uniform circular H64 bank of routed Qwen4-35B-A3B
-experts. The build requires an explicit table. Regular STQ packs still
+This fork reads uniform circular H64 banks and experimental mixed H64
+and Q4_K banks of routed Qwen4-35B-A3B experts. The build requires an
+explicit table. Regular STQ packs still
 select PAIR1. Use a single Radeon with CPU and GPU expert tiers.
 Peer and split placement are rejected for H64.
 
@@ -87,6 +88,15 @@ copies the retained sections and checks their digests. It stages the
 result on the destination volume and refuses to replace an existing file.
 The output has a v7 uniform layout with private type 224 and a required
 circular-format marker carrying the codebook digest.
+
+The experimental mixed reader also accepts whole Q4_K layers in the
+same marked v7 layout. All 256 experts in a layer share the same type
+for gate, up and down. An H64 expert uses 884,736 bytes (type 224) and
+a Q4_K expert uses 1,769,472 bytes (type 12). Use cumulative byte offsets.
+Place the table marker before any layer entries, even if layer 0 is Q4_K.
+The loader checks the two half scales in every 144-byte Q4_K block and
+the single scale in every 18-byte H64 block. A v8 per-expert mix is
+unsupported. The command below continues to create uniform banks.
 
 ```powershell
 python tools/convert/trellis_h64.py --source banks --check-layer 0

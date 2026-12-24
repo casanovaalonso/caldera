@@ -3176,7 +3176,7 @@ if(BASALT_BACKEND STREQUAL "HIP")
   target_compile_options(trellis_h64_parity PRIVATE -ffp-contract=off)
   if(BASALT_H64_TABLE)
     add_executable(trellis_h64_cpu tests/kernels/trellis_h64_cpu.cpp)
-    target_link_libraries(trellis_h64_cpu PRIVATE kernels_cpu)
+    target_link_libraries(trellis_h64_cpu PRIVATE kernels_cpu model_file)
     basalt_cpu_test(NAME trellis_h64_cpu COMMAND trellis_h64_cpu)
     basalt_cpu_test(NAME trellis_h64_mode COMMAND "${CMAKE_COMMAND}" -P
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/test_h64_mode.cmake")

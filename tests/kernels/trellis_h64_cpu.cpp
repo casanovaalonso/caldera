@@ -1,13 +1,17 @@
 // Native circular H64 on the CPU, including the real expert layout parser.
+#include "basalt/core/trellis_h64.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/trellis_h64.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <vector>
@@ -73,6 +77,115 @@ void check_layout() {
             fmt.act_bytes == 8192 && fmt.h_bytes == 2048 && cpu::native_act_stride() == 8192, "F32 activations");
 }
 
+void check_ranges(cpu::ExpertLayout layout) {
+    // Keep real rows and block boundaries but trim the synthetic file to six
+    // experts per layer. Q4_K now crosses the validator's 9 MiB read boundary.
+    layout.n_expert = 6;
+    layout.total = 0;
+    for (int l = 0; l < 3; ++l) {
+        layout.offset[l] = layout.total;
+        layout.total += layout.layer_total_bytes(l);
+    }
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("h64-layers-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    basalt::core::FileRange range(path.string(), 37, layout.total);
+    std::vector<uint8_t> data(range.offset + range.bytes, 0xff);
+    for (int l = 0; l < 3; ++l) {
+        for (size_t j = 0; j < layout.layer_total_bytes(l); j += l == 1 ? 18 : 144) {
+            auto* p = &data[range.offset + layout.offset[l] + j];
+            p[0] = l == 1 ? 1 : 0;
+            p[1] = 0;
+            if (l != 1) { p[2] = 0; p[3] = 0x80; }  // Q4_K d = +0, dmin = -0
+        }
+    }
+    std::string err;
+    auto valid = [&] { err.clear(); return basalt::core::validate_h64_experts(range, layout, err); };
+    auto write = [&](uint64_t pos, unsigned bits) {
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(range.offset + pos);
+        f.put(char(bits)).put(char(bits >> 8));
+        require(bool(f), "write scale");
+    };
+    auto reject = [&](uint64_t pos, unsigned bits) {
+        write(pos, bits);
+        const bool rejected = !valid();
+        require(rejected && err.ends_with("byte " + std::to_string(pos)), "bad scale location: " + err);
+        write(pos, 1);
+    };
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()), data.size());
+    require(valid(), "Q4_K payload must not be read as H64");
+    write(0, 0x5455);
+    write(2, 0x640f);
+    require(valid(), "largest safe Q4_K scales");
+    reject(0, 0x5456);
+    reject(2, 0x6410);
+    reject(layout.offset[1] - 144, 0xbc00);   // negative d
+    reject(layout.offset[1], 0);              // H64 zero
+    reject(layout.offset[2] - 18, 0x68d6);    // H64 overflow
+    reject(layout.offset[2] + 2, 0x7c00);     // infinite dmin
+    reject(layout.total - 144, 0x7e00);       // NaN d
+    require(valid(), "restored scales");
+    range.bytes++;
+    require(!valid(), "extra bytes");
+    range.bytes -= 2;
+    require(!valid(), "short range");
+    range.bytes++;
+    fs::resize_file(path, data.size() - 1);
+    require(!valid(), "truncated file");
+    fs::remove(path);
+}
+
+void check_mixed_layout() {
+    std::string err;
+    const std::string header = "# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert 256)\n";
+    const std::string marker = std::string(basalt::kernels::kTrellisH64Marker) + "\n";
+    const std::string q = "0 12 12 0 1769472 12\n", h = "1 224 224 452984832 884736 224\n";
+    const std::string last = "2 12 12 679477248 1769472 12\n";
+    auto parse = [&](const std::string& text, int layers, int experts = 256) {
+        err.clear();
+        return cpu::expert_layout_load_text(text, layers, experts, err, hidden, ff);
+    };
+    require(parse(header + marker + q + h + last, 3), "valid Q4_K/H64/Q4_K");
+    const auto& layout = cpu::expert_layout();
+    require(basalt::core::has_h64_experts(layout), "H64 after a Q4_K first layer");
+    check_ranges(layout);
+    require(layout.max_blob == 1769472 && layout.total == 1132462080 &&
+            layout.blob_offset(0, 255) == 452984832 - 1769472 &&
+            layout.blob_offset(1, 255) == 679477248 - 884736 &&
+            layout.blob_offset(2, 255) == layout.total - 1769472, "mixed offsets");
+    require(layout.fmt[0].gu_row == 1152 && layout.fmt[0].d_row == 288 &&
+            layout.fmt[0].down_off == 1179648 && layout.fmt[1].down_off == 589824, "mixed rows");
+    require(parse(header + marker + "0 224 224 0 884736 224\n1 12 12 226492416 1769472 12\n", 2),
+            "valid H64/Q4_K");
+    require(!parse(header + marker + q, 1), "marker without H64");
+    require(!parse(header + q + h, 2), "missing marker");
+    require(!parse(header + q + marker + h, 2), "late marker");
+    require(!parse(header + marker + "0 224 224 0 884736 224\n1 8 8 226492416 3342336 8\n", 2),
+            "H64/Q8_0");
+    require(!parse(header + marker + "0 12 12 0 1769472 -1\n" + h, 2), "implicit Q4_K up");
+    require(!parse(header + marker + "0 12 12 0 1769472 12 extra\n" + h, 2), "extra Q4_K columns");
+    require(!parse(header + marker + "0 12 12 0 1769471 12\n" + h, 2), "short Q4_K slot");
+    require(!parse(header + marker + q + "1 224 224 452984831 884736 224\n", 2), "overlap");
+    require(!parse(header + marker + q + "1 224 224 452984833 884736 224\n", 2), "gap");
+    require(!parse("# experts v7: (n_expert 2)\n" + marker + q + "1 224 224 3538944 884736 224\n", 2, 2),
+            "pruned mixed pack");
+    require(parse(header + q, 1), "unmarked Q4_K");
+    require(!basalt::core::has_h64_experts(cpu::expert_layout()), "ordinary Q4_K pack");
+
+    // Real geometry and 64-bit offsets, without materializing the weights.
+    std::string full = header + marker;
+    uint64_t offset = 0;
+    for (int l = 0; l < 40; ++l) {
+        const bool q4 = l % 2 == 0;
+        full += std::to_string(l) + (q4 ? " 12 12 " : " 224 224 ") + std::to_string(offset) +
+                (q4 ? " 1769472 12\n" : " 884736 224\n");
+        offset += q4 ? 452984832 : 226492416;
+    }
+    require(parse(full, 40) && layout.total == 13589544960ull &&
+            layout.blob_offset(39, 255) == layout.total - 884736, "40-layer mixed layout");
+}
+
 // Independent state extraction from six wrapped symbols and a dense Walsh
 // matrix. No rolling state, butterfly transform, or production half conversion.
 void reference_row(const uint8_t* src, int width, float* row) {
@@ -119,7 +232,27 @@ struct Errors {
 };
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 1) {
+        require(argc == 3 && std::string(argv[1]) == "--verify-mixed",
+                "usage: trellis_h64_cpu [--verify-mixed MODEL.basalt]");
+        basalt::core::ModelFile model;
+        std::string error;
+        std::vector<uint8_t> text;
+        if (!model.open(argv[2], error) || !model.read("experts.layout", text, error) ||
+            !cpu::expert_layout_load_text(std::string(text.begin(), text.end()), 40, 256, error, hidden, ff))
+            require(false, error);
+        const auto& layout = cpu::expert_layout();
+        const auto promoted = std::count_if(layout.fmt.begin(), layout.fmt.end(),
+                                            [](const auto& layer) { return layer.gu_type == 12; });
+        require(promoted > 0 && promoted < 40 && layout.n_expert == 256, "expected mixed H64/Q4_K layers");
+        if (!basalt::core::validate_h64_experts(model.range("experts"), layout, error))
+            require(false, error);
+        std::printf("Verified mixed pack: %d Q4_K layers, %d H64 layers, %llu expert bytes\n",
+                    int(promoted), 40 - int(promoted), (unsigned long long) layout.total);
+        return 0;
+    }
+    check_mixed_layout();
     check_layout();
     const auto& f = cpu::expert_layout().fmt.at(1);
     std::mt19937 rng(173);
@@ -197,6 +330,6 @@ int main() {
             blob[i + 1] = hi;
         }
     }
-    std::printf("H64 v7 layout, native F32 expert, batch invariance and invalid scale checks passed\n");
+    std::printf("H64 and mixed H64/Q4_K v7 layouts, ranges, native F32 expert, batch invariance and scale checks passed\n");
     return 0;
 }

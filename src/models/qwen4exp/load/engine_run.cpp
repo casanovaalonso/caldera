@@ -351,13 +351,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        if (lay.native && !lay.fmt.empty() && lay.fmt.front().gu_type == basalt::kernels::kTrellisH64) {
+        if (basalt::core::has_h64_experts(lay)) {
             if (lay.version != 7 || lay.n_layers != 40 || lay.n_expert != 256 ||
                 g0.n_embd != 2048 || g0.n_ff != 512)
-                return fatal_start_error("circular H64 requires the uniform Qwen4-35B-A3B expert layout");
+                return fatal_start_error("circular H64 requires the Qwen4-35B-A3B v7 expert layout");
             if (o.peer_device >= 1 || split_mode)
                 return fatal_start_error("circular H64 currently requires single-GPU placement");
-            if (!basalt::core::validate_h64_experts(srcs.experts, lay.total, err))
+            if (!basalt::core::validate_h64_experts(srcs.experts, lay, err))
                 return fatal_start_error(err);
         }
         auto is_exl3_fam = [](int t) {

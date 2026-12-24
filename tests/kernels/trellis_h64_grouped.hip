@@ -167,7 +167,7 @@ basalt::core::FileRange load_pack(const char* path, int layers, int experts) {
     for (int l = 0; l < layers; ++l)
         require(layout.fmt.at(l).gu_type == gpu::kTrellisH64 && layout.blob_bytes(l) == 3 * packed &&
                 layout.layer_offset(l) == uint64_t(l) * experts * 3 * packed, "wrong H64 layer layout");
-    if (!basalt::core::validate_h64_experts(region, layout.total, err)) require(false, err.c_str());
+    if (!basalt::core::validate_h64_experts(region, layout, err)) require(false, err.c_str());
     return region;
 }
 

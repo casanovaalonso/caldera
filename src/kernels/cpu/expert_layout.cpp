@@ -186,11 +186,11 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     std::vector<ELine> elines;
     std::string line;
     int headers = 0, markers = 0;
-    bool circular = false;
+    bool circular = false, q4_k = false, seen_layer = false;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.starts_with("# format trellis-h64")) {
-            if (line != kTrellisH64Marker || ++markers != 1 || L.version != 7) {
+            if (line != kTrellisH64Marker || ++markers != 1 || L.version != 7 || seen_layer) {
                 err = "expert layout: invalid circular H64 version or codebook";
                 return false;
             }
@@ -246,6 +246,7 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             err = "expert layout: a malformed line: " + line;
             return false;
         }
+        seen_layer = true;
         if (L.offset[(size_t) l] != ~0ull) {
             err = "expert layout: duplicate layer " + std::to_string(l);
             return false;
@@ -267,6 +268,14 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             }
             circular = true;
 #endif
+        } else if (markers) {
+            // Only marked v7 packs need this restriction. Require an explicit
+            // up type before native_fmt can replace a negative one by the gate.
+            if (gt != 12 || dt != gt || ut != gt || !(ss >> std::ws).eof()) {
+                err = "expert layout: circular H64 can only mix with whole Q4_K gate/up/down layers";
+                return false;
+            }
+            q4_k = true;
         }
         NativeFmt f;
         if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
@@ -284,11 +293,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             err = "expert layout: inconsistent circular H64 metadata";
             return false;
         }
-        for (const auto& layer : L.fmt) {
-            if (layer.gu_type != kTrellisH64) {
-                err = "expert layout: mixed circular H64 and other layers are unsupported";
-                return false;
-            }
+        if (q4_k && L.n_expert != 256) {
+            err = "expert layout: mixed circular H64/Q4_K requires 256 experts per layer";
+            return false;
         }
     }
     const uint64_t ne = (uint64_t) L.n_expert;
