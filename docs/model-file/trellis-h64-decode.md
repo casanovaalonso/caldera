@@ -12,6 +12,36 @@ with `-DBASALT_H64_DECODE=AUTO` and rebuild to adopt the default.
 For exact comparisons use 0 or 1. Only variant 1 matched the control
 bit for bit in the routed GPU replay below.
 
+## Frequency profile for uniform H64
+
+The [frequency profile](../../data/profiles/qwen4-h64-frequency.prof) was
+generated from 262,144 BF16 calibration tokens. It ranks the experts in
+each layer by frequency, then orders groups of eight by their combined
+frequency. It changes the placement of existing weights. The model file,
+router and number of experts evaluated per token stay the same.
+
+After building the [H64 reader](trellis-h64.md), run this smoke test
+from the Caldera repository root with the discrete GPU visible as device
+zero and `$model` set to the uniform H64 pack.
+
+```powershell
+$profile = "data/profiles/qwen4-h64-frequency.prof"
+if ((Get-FileHash $profile).Hash -ne "cf3d8f1ef47fa05a28e37450821ef5f10a17850f20a7f3472c9611fdd16aba9a") { throw "Unexpected profile" }
+.\bin\basalt.exe --model $model --gpu 0 --expert-profile $profile --tokens "1,2,3" --max-new 64 --temperature 0 --max-context 1024 --prompt-cache 0 --spec 0 --ple-io direct
+```
+
+Omit `--expert-profile` to restore the normal order for this model.
+For a controlled comparison pass `data/profiles/qwen4exp-40x256.prof`
+explicitly as the control. Use a fresh process for each order. Check that
+the log names the requested file and reports all 10,240 slots filled and
+10,240 resident experts.
+
+In a Windows RX 9070 XT pilot, the frequency order generated 96.68 tokens/s
+versus 91.03 with the original order. Both runs used the same fused reader
+at revision `e100645`. All greedy token IDs matched. One of four prompts
+slowed down. The profile remains opt-in pending evaluation on independent
+inputs. See the [experiment and timing data](https://github.com/casanovaalonso/quantizame-esta/blob/b0b97fecb20b04781df0a17808dec9dcca0fcfee/experiments/trellis_hip/QWEN_PLACEMENT.md).
+
 ## Checking expert placement on Windows
 
 For Qwen4 on a discrete GPU, startup logs now include the process's local

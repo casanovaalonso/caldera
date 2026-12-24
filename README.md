@@ -10,6 +10,15 @@ Forked from [Basalt](https://github.com/jesdga95/basalt), with custom HIP/WMMA k
   <img src="docs/img/frontend.gif" alt="Caldera built-in web UI" width="760">
 </p>
 
+## Qwen4 H64 in this fork
+
+For the [uniform 35B-A3B H64 model](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Trellis-H64-Caldera),
+follow the [HIP build guide](docs/model-file/trellis-h64.md). To try the
+optional frequency order, run from this repository's root and append
+`--expert-profile data/profiles/qwen4-h64-frequency.prof` to the engine command.
+The [placement guide](docs/model-file/trellis-h64-decode.md#frequency-profile-for-uniform-h64)
+explains how to check the cache, restore the default and interpret the four-prompt pilot.
+
 ## What Caldera Adds Over Upstream
 
 - **Native AMD ROCm/HIP backend** across **RDNA 4** (`gfx1201`, `gfx1200`), **RDNA 3.5** (`gfx1151`, `gfx1150`), **RDNA 3** (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`), and **RDNA 2** (`gfx1030`, `gfx1031`, `gfx1032`) on Linux and Windows.
