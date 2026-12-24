@@ -5,13 +5,22 @@ experts. The build requires an explicit table. Regular STQ packs still
 select PAIR1. Use a single Radeon with CPU and GPU expert tiers.
 Peer and split placement are rejected for H64.
 
-The integration tests exercise the converter, native model reader, CPU
-experts, grouped HIP dispatch and prompt weights with synthetic data.
-**Full-model loading, generation, throughput and quality remain unverified.**
+The [full-model pilot](trellis-h64-decode.md#full-model-pilot-on-rx-9070-xt)
+measured 98.32 tokens/s with fused decode and 15.60 with the original
+reader on the same RX 9070 XT and H64 pack. Greedy continuations differed
+on three of four prompts. The pilot cannot establish equivalent quality.
+
 The converter needs previously encoded expert banks. It does not quantize
 a model or recover BF16 weights from STQ.
 
 ## Build and test
+
+Fresh builds default to `BASALT_H64_DECODE=AUTO`. This selects fused
+FP32 decode (4) for HIP builds targeting only `gfx1201` with the H64
+table, and the reference (0) otherwise. To switch an existing build,
+add `-DBASALT_H64_DECODE=AUTO` when reconfiguring and rebuild. Set
+`-DBASALT_H64_DECODE=0` to reproduce the original reader or
+`-DBASALT_H64_DECODE=1` for the bitwise-matching extraction path.
 
 Use an x64 Visual Studio developer shell with Ninja, Python 3.12, NumPy
 and HIP. These commands target gfx1201. Set `HIP_VISIBLE_DEVICES` if
@@ -84,7 +93,6 @@ python tools/convert/trellis_h64.py --source banks --check-layer 0
 python tools/convert/trellis_h64.py --source banks --base Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --out Qwen4-H64.basalt
 ```
 
-These commands describe the interface for a future full expert bank.
 The single-layer check requires only the selected entry and file.
 The loader scans the expert section in 9 MiB chunks before dispatch.
 It checks the section size and each scale. This costs one additional
@@ -108,9 +116,11 @@ Round each scaled coefficient to FP32 before an unnormalized FP64
 Walsh-Hadamard transform. For element `j` in block `b`, write column
 `j * (width / 64) + b`. Multiply by 1/8 and apply the deterministic
 sign in [unrotate](../../src/kernels/hip/trellis_h64/circular.hip).
-The fused product rounds each weight to FP32 and accumulates the dot
-product in FP64. For the standalone check, callers supply the encoder table, clear the device
-error flag and check it after synchronization. Discard all outputs if set.
+The reference reader rounds each weight to FP32 and accumulates the dot
+product in FP64. Fused grouped decode transforms the activations instead
+and accumulates in FP32. For the standalone check, callers supply the
+encoder table, clear the device error flag and check it after synchronization.
+Discard all outputs if set.
 
 The [encoder](https://github.com/casanovaalonso/quantizame-esta/blob/82e3c39/experiments/trellis_hip/QUALITY.md)
 and [serial decoder](https://github.com/casanovaalonso/quantizame-esta/blob/82e3c39/experiments/trellis_hip/study_decode.cpp)
@@ -118,7 +128,7 @@ define the packing and rounding conventions.
 
 ## Integration evidence
 
-On RX 9070 XT, the synthetic grouped test used two experts, five routed
+On RX 9070 XT, the reference reader's synthetic grouped test used two experts, five routed
 entries, an empty group, nonzero offsets and shuffled destinations.
 Changing the number of GPU workgroups or replaying one entry alone
 preserved the output bits. The maximum absolute CPU/HIP difference
@@ -133,6 +143,42 @@ scale in the first layer prevents loading. The actual STQ base at
 has a 12,232,654,848-byte routed section. Its header, metadata and v8
 layout were checked separately, including all 10,240 expert entries.
 This is a structural check only.
+
+## Real expert replay
+
+The optional layer fixture contains one routed bank in slot zero. It
+has no attention, shared expert or model architecture and cannot serve
+requests. To reproduce the reference results below, build with
+`-DBASALT_H64_DECODE=0`. For source layer 3, take these steps with an encoded
+bank and frozen inputs. Use new paths for the output files.
+
+```powershell
+python tools/convert/trellis_h64_fixture.py --source banks --layer 3 --out layer.basalt
+.\build-h64\trellis_h64_grouped.exe --real-layer layer.basalt --inputs banks/inputs.f32 --dump output.f32
+.\build-h64\trellis_h64_grouped.exe --routes layer.basalt capture.f32 banks/routes.i32 routed.f32
+```
+
+The first check takes one 2,048-element FP32 input per expert in expert
+order. The second takes windows of 256 FP32 input vectors and eight
+distinct int32 expert IDs per token. Both outputs are little-endian FP32.
+The second output preserves token and rank order before router weighting.
+
+On RX 9070 XT, the layer 3 fixture used all 256 BF16 source experts
+and 226,492,416 encoded bytes. The two independent encodes produced
+the same SHA-256, `3ae3a9cf08f24bc8437f3d139711e22b9b855fc713b865bbd507e0d61ce02742`.
+All 805,306,368 prefill weights matched the standalone decoder after
+FP16 conversion. The largest absolute CPU/HIP down difference across
+256 probes was 2.98e-8. Two probes used calibration inputs because
+experts 211 and 221 received no evaluation tokens.
+
+For 48 held-out development windows from a previous Q4_K_M capture,
+all 98,304 unweighted HIP routes matched an external circular decoder
+with FP64 products within `2e-6 + 2e-6 * abs(reference)`. The largest
+absolute discrepancy was 2.36e-7 or less. The two route dumps matched
+bit for bit. Offline weighting in FP64 gave 25.72% relative L2 against
+the BF16 expert outputs and 5.63e-8 against the same encoded bank in
+the reference implementation. The replay does not test the production
+router, mixture reduction, prompt GEMM or model quality.
 
 ## Earlier isolated kernel measurements
 

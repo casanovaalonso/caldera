@@ -21,13 +21,20 @@ hipError_t gemv(const unsigned char* blocks, const float* levels, unsigned rows,
                 hipStream_t stream);
 
 #ifdef BASALT_TRELLIS_H64
-// Native grouping contract from iq_kernels.hpp. One FP32 [512] scratch row
-// per entry. The prompt path interleaves gate and up rows before the GEMM.
+// Allocate native_expert_scratch_bytes(L, cap_entries). The first cap_entries
+// FP32 [512] rows hold SwiGLU. The prompt path interleaves gate and up.
 // Invalid scales decode to NaNs, which propagate through the affected dots.
 hipError_t expert_grouped(const basalt::kernels::NativeExpertLayout& L, const unsigned long long* grp_ptr,
                           const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                           const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x,
                           void* scratch, float* out, void* stream, int64_t grid_groups = 0);
+#ifdef BASALT_H64_DIAGNOSTICS
+hipError_t expert_grouped_variant(int variant, const basalt::kernels::NativeExpertLayout& L,
+                          const unsigned long long* grp_ptr, const int32_t* grp_start,
+                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                          int64_t cap_groups, int64_t cap_entries, const void* x, void* scratch,
+                          float* out, void* stream, int64_t grid_groups = 0);
+#endif
 hipError_t dequant_gu_f16(const void* gate, const void* up, int64_t n_ff, int64_t n_embd,
                           uint16_t* dst, void* stream);
 hipError_t dequant_down_f16(const void* down, int64_t n, uint16_t* dst, void* stream);

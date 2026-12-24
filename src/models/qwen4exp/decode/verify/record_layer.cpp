@@ -537,6 +537,17 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         doorbell_publish_res(xm, v_.ids_, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
     }
+#ifdef BASALT_H64_ROUTE_TRACE
+    // Resident-only routing does not go through the CPU pool's --dump-routing hook.
+    if (v_.ar_on() && !v_.batch_rec_ && v_.lb_ == 0 && v_.le_ == g.n_layers &&
+        g.n_layers == 40 && g.n_expert == 256 && K == 8) {
+        int32_t* ids = v_.ids_ + (size_t) v_.max_t_ * K + (size_t) l * n * K;
+        if (cudaMemcpyAsync(ids, v_.ids_, n * K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            err = "failed to record routed expert IDs";
+            return false;
+        }
+    }
+#endif
     stamp(l, 17);
     {
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),

@@ -11,11 +11,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
 namespace {
 namespace cpu = basalt::kernels::cpu;
+namespace gpu = basalt::kernels;
 constexpr int hidden = 2048, ff = 512, matrix = hidden * ff, packed = matrix / 64 * 18;
 constexpr int cap_groups = 5, cap_entries = 8, tokens = 4;
 constexpr float sentinel = 12345.f;
@@ -36,40 +38,98 @@ template<class T> struct Device {
     Device& operator=(const Device&) = delete;
     explicit Device(size_t count) : n(count) { check(hipMalloc(reinterpret_cast<void**>(&p), n * sizeof(T))); }
     ~Device() { check(hipFree(p)); }
-    void upload(const T* src) { check(hipMemcpy(p, src, n * sizeof(T), hipMemcpyHostToDevice)); }
-    void read(T* dst) { check(hipMemcpy(dst, p, n * sizeof(T), hipMemcpyDeviceToHost)); }
+    void upload(const T* src, size_t count) {
+        require(count <= n, "upload overrun");
+        check(hipMemcpy(p, src, count * sizeof(T), hipMemcpyHostToDevice));
+    }
+    void read(T* dst, size_t count) {
+        require(count <= n, "read overrun");
+        check(hipMemcpy(dst, p, count * sizeof(T), hipMemcpyDeviceToHost));
+    }
+    void upload(const T* src) { upload(src, n); }
+    void read(T* dst) { read(dst, n); }
 };
 
-void compare(const char* label, const std::vector<float>& expected, const std::vector<float>& actual) {
-    double worst = 0, relative = 0;
-    for (size_t i = 0; i < expected.size(); ++i) {
-        const double ref = expected[i], err = std::abs(actual[i] - ref);
-        if (!(ref == sentinel ? err == 0 : err <= 2e-6 + 2e-6 * std::abs(ref))) {
-            std::fprintf(stderr, "%s[%zu] CPU=%.9g HIP=%.9g\n", label, i, ref, actual[i]);
-            require(false, "grouped parity");
-        }
+size_t scratch_floats(const gpu::NativeExpertLayout& L, size_t capacity) {
+    const size_t bytes = gpu::native_expert_scratch_bytes(L, capacity);
+#ifdef BASALT_H64_ROTATION_SCRATCH
+    require(bytes >= capacity * (hidden + 2 * ff) * sizeof(float), "insufficient H64 rotation scratch");
+#endif
+    require(bytes >= capacity * ff * sizeof(float) && bytes % sizeof(float) == 0, "bad H64 scratch size");
+    return bytes / sizeof(float);
+}
+
+void random_experts(std::vector<uint8_t>& blobs, std::mt19937& random) {
+    for (size_t i = 0; i < blobs.size(); i += 18) {
+        const unsigned scale = 0x2400 + random() % 0x800;
+        blobs[i] = scale & 255;
+        blobs[i + 1] = scale >> 8;
+        for (int j = 2; j < 18; ++j) blobs[i + j] = random() & 255;
+    }
+}
+
+bool within_tolerance(double ref, double err) {
+    return err <= 2e-6 + 2e-6 * std::abs(ref);
+}
+
+struct Errors {
+    size_t count = 0;
+    double worst = 0, relative = 0, squared = 0, energy = 0;
+
+    void add(double ref, double err) {
+        ++count;
         worst = std::max(worst, err);
         if (ref != 0) relative = std::max(relative, err / std::abs(ref));
+        squared += err * err;
+        energy += ref * ref;
     }
-    std::printf("%s max_abs=%.9g max_rel=%.9g\n", label, worst, relative);
+
+    void report(const char* label) const {
+        std::printf("%s count=%zu max_abs=%.9g max_rel=%.9g relative_l2=%.9g\n", label, count,
+                    worst, relative, energy > 0 ? std::sqrt(squared / energy) : 0.);
+    }
+};
+
+void compare(const char* label, const std::vector<float>& expected, const std::vector<float>& actual,
+             Errors* total = nullptr) {
+    Errors local;
+    Errors& stats = total ? *total : local;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const double ref = expected[i], err = std::abs(actual[i] - ref);
+        if (!std::isfinite(ref) || !std::isfinite(actual[i]) ||
+            !(ref == sentinel ? err == 0 : within_tolerance(ref, err))) {
+            std::fprintf(stderr, "%s[%zu] CPU=%.9g HIP=%.9g\n", label, stats.count, ref, actual[i]);
+            require(false, "grouped parity");
+        }
+        if (!total && ref == sentinel) continue;
+        stats.add(ref, err);
+    }
+    if (!total) local.report(label);
 }
 
 // Compare the native prompt layouts to the standalone decoder, whose FP32
 // weights are checked bitwise against the serial CPU decoder in trellis_h64_parity.
-void prefill(const uint8_t* blob) {
-    static const float levels[4096] = {
+struct Prefill {
+    Device<float> table{4096}, decoded{matrix};
+    Device<unsigned> invalid{1};
+    Device<uint16_t> fp16{3 * matrix};
+    std::vector<uint16_t> actual = std::vector<uint16_t>(3 * matrix);
+    std::vector<float> ref = std::vector<float>(matrix);
+
+    Prefill() {
+        static const float levels[4096] = {
 #include <trellis_h64_levels.inc>
-    };
-    Device<float> table(4096), decoded(matrix);
-    Device<unsigned> invalid(1);
-    Device<uint16_t> fp16(3 * matrix);
-    table.upload(levels);
+        };
+        table.upload(levels);
+    }
+    void verify(const uint8_t* blob, int expert);
+};
+
+void Prefill::verify(const uint8_t* blob, int expert) {
     check(hipMemset(invalid.p, 0, sizeof(unsigned)));
     check(trellis_h64::dequant_gu_f16(blob, blob + packed, ff, hidden, fp16.p, nullptr));
     check(trellis_h64::dequant_down_f16(blob + 2 * packed, matrix, fp16.p + 2 * matrix, nullptr));
-    std::vector<uint16_t> actual(3 * matrix);
     fp16.read(actual.data());
-    std::vector<float> ref(matrix);
     for (int m = 0; m < 3; ++m) {
         const int width = m == 2 ? ff : hidden;
         check(trellis_h64::decode(blob + m * packed, table.p, matrix / width, width,
@@ -77,13 +137,125 @@ void prefill(const uint8_t* blob) {
         decoded.read(ref.data());
         for (int i = 0; i < matrix; ++i) {
             const int j = m == 2 ? 2 * matrix + i : (2 * (i / width) + m) * width + i % width;
-            require(actual[j] == ggml_fp32_to_fp16(ref[i]), "prompt FP16 weight mismatch");
+            if ((actual[j] & 0x7c00) == 0x7c00 || actual[j] != ggml_fp32_to_fp16(ref[i])) {
+                std::fprintf(stderr, "expert=%d matrix=%d index=%d ref=%.9g HIP=0x%04x\n",
+                             expert, m, i, ref[i], unsigned(actual[j]));
+                require(false, "nonfinite or mismatched prompt FP16 weight");
+            }
         }
     }
     unsigned flag;
     invalid.read(&flag);
     require(!flag, "invalid reference scale");
-    std::printf("prompt bitwise_fp16=%d\n", 3 * matrix);
+}
+
+basalt::core::FileRange load_pack(const char* path, int layers, int experts) {
+    basalt::core::ModelFile model;
+    std::vector<uint8_t> text;
+    std::string err;
+    if (!model.open(path, err) || !model.load_meta(err) || !model.read("experts.layout", text, err) ||
+        !cpu::expert_layout_load_text(std::string(text.begin(), text.end()), layers, experts, err, hidden, ff))
+        require(false, err.c_str());
+    const auto& layout = cpu::expert_layout();
+    // The single-layer test pack carries source provenance and no model architecture.
+    if (model.meta().get("gguf_kv") || layers != 1)
+        require(basalt::program::identify_pack(model).quant == "Trellis-H64-2.25", "pack identity");
+    const auto region = model.range("experts");
+    require(layout.version == 7 && layout.n_expert == experts && layout.n_layers == layers &&
+            layout.total == region.bytes && layout.total == uint64_t(layers) * experts * 3 * packed,
+            "wrong v7 expert geometry");
+    for (int l = 0; l < layers; ++l)
+        require(layout.fmt.at(l).gu_type == gpu::kTrellisH64 && layout.blob_bytes(l) == 3 * packed &&
+                layout.layer_offset(l) == uint64_t(l) * experts * 3 * packed, "wrong H64 layer layout");
+    if (!basalt::core::validate_h64_experts(region, layout.total, err)) require(false, err.c_str());
+    return region;
+}
+
+// Each raw input/output file has 256 rows in expert order and 2048 little-endian
+// FP32 values per row. Without an input file, use a distinct unit vector per expert.
+void real_layer(const char* path, const char* inputs, const char* dump) {
+    constexpr int experts = 256, batch = 16;
+    static_assert(experts % batch == 0 && sizeof(float) == 4);
+    const auto region = load_pack(path, 1, experts);
+    const auto& layout = cpu::expert_layout();
+    const auto& f = layout.fmt.at(0);
+    const auto L = gpu::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.f, f.up_type);
+    require(L.bytes == f.bytes && L.up_off == f.up_off && L.down_off == f.down_off &&
+            gpu::native_expert_act_bytes(f) == hidden * sizeof(float), "CPU/GPU layout mismatch");
+    std::vector<float> x(experts * hidden), result(experts * hidden);
+    if (inputs) {
+        std::FILE* file = std::fopen(inputs, "rb");
+        require(file != nullptr, "cannot open --inputs");
+        const size_t n = std::fread(x.data(), sizeof(float), x.size(), file);
+        const bool exact = n == x.size() && std::fgetc(file) == EOF && !std::ferror(file);
+        require(!std::fclose(file) && exact, "expected exactly 256 x 2048 FP32 inputs");
+        for (float v : x) require(std::isfinite(v), "nonfinite --inputs activation");
+    } else {
+        const float unit = float(1. / std::sqrt(double(hidden)));
+        for (uint32_t k = 1; k <= x.size(); ++k)
+            x[k - 1] = (((k * 2654435761u) ^ (k * k * 2246822519u)) >> 31) ? -unit : unit;
+    }
+
+    std::vector<uint8_t> blobs(batch * f.bytes);
+    std::vector<float> mid(batch * ff), out(batch * hidden), actual_mid(mid.size()), actual(out.size());
+    Device<uint8_t> weights(blobs.size());
+    Device<float> input(batch * hidden), scratch(scratch_floats(L, batch)), output(out.size());
+    Device<unsigned long long> addresses(batch);
+    Device<int32_t> starts(batch + 1), count(1);
+    unsigned long long ptr[batch];
+    int32_t index[batch + 1];
+    for (int i = 0; i < batch; ++i) {
+        ptr[i] = reinterpret_cast<uintptr_t>(weights.p + i * f.bytes);
+        index[i] = i;
+    }
+    index[batch] = batch;
+    addresses.upload(ptr);
+    starts.upload(index);
+    count.upload(index + batch);
+    Prefill prompt;
+    Errors gu, down;
+    std::string err;
+    for (int first = 0; first < experts; first += batch) {
+        if (!basalt::core::read_range_at(region, layout.blob_offset(0, first), blobs.data(), blobs.size(), err))
+            require(false, err.c_str());
+        weights.upload(blobs.data());
+        input.upload(x.data() + first * hidden);
+        check(hipMemset(scratch.p, 0xff, scratch.n * sizeof(float)));
+        check(hipMemset(output.p, 0xff, output.n * sizeof(float)));
+        // Every group has one entry, so the prefix offsets are also the token and destination IDs.
+        gpu::native_expert_grouped(L, addresses.p, starts.p, count.p, starts.p, starts.p,
+                                   batch, batch, input.p, scratch.p, output.p, nullptr, 4);
+        check(hipGetLastError());
+        std::fill(mid.begin(), mid.end(), std::numeric_limits<float>::quiet_NaN());
+        std::fill(out.begin(), out.end(), std::numeric_limits<float>::quiet_NaN());
+        for (int i = 0; i < batch; ++i) {
+            const uint8_t* blob = blobs.data() + i * f.bytes;
+            const void* token = x.data() + (first + i) * hidden;
+            float* h = mid.data() + i * ff;
+            float* y = out.data() + i * hidden;
+            cpu::native_gu_rows(f, blob, &token, 1, &h, 0, ff);
+            const void* activation = h;
+            cpu::native_down_rows(f, blob, &activation, 1, &y, 0, hidden);
+        }
+        scratch.read(actual_mid.data(), actual_mid.size());
+        output.read(actual.data());
+        compare("SwiGLU", mid, actual_mid, &gu);
+        compare("down", out, actual, &down);
+        std::copy(actual.begin(), actual.end(), result.begin() + first * hidden);
+        for (int i = 0; i < batch; ++i) prompt.verify(weights.p + i * f.bytes, first + i);
+    }
+    std::printf("real_layer experts=%d inputs=%s prompt_bitwise_fp16=%d\n",
+                experts, inputs ? "provided" : "unit", experts * 3 * matrix);
+    gu.report("SwiGLU");
+    down.report("down");
+    if (dump) {
+        std::FILE* file = std::fopen(dump, "wbx");
+        require(file != nullptr, "--dump requires a new output file");
+        const size_t n = std::fwrite(result.data(), sizeof(float), result.size(), file);
+        require(!std::fclose(file) && n == result.size(), "incomplete --dump output");
+        std::printf("dump_f32le_bytes=%zu\n", n * sizeof(float));
+    }
+    std::puts("PASS");
 }
 
 template<class Launch> void benchmark(Launch launch) {
@@ -104,13 +276,43 @@ template<class Launch> void benchmark(Launch launch) {
     check(hipEventDestroy(stop));
     check(hipEventDestroy(start));
 }
+
+#include "trellis_h64_routes.hpp"
+#ifdef BASALT_H64_DIAGNOSTICS
+#include "trellis_h64_decode_bench.hpp"
+#endif
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 6 && !std::strcmp(argv[1], "--routes")) return run_routes(argv[2], argv[3], argv[4], argv[5]);
+    constexpr const char* usage = "usage: trellis_h64_grouped [--bench | --fixture pack | "
+#ifdef BASALT_H64_DIAGNOSTICS
+                                  "--decode-check | --decode-bench [layer-XX.bin [layer-XX.bf16 layer-XX.ids]] | "
+#endif
+                                  "--real-layer pack [--inputs file] [--dump file] | "
+                                  "--routes pack capture.f32 routes.i32 output.f32]";
+    if (argc >= 3 && std::strcmp(argv[1], "--real-layer") == 0) {
+        const char* inputs = nullptr;
+        const char* dump = nullptr;
+        for (int i = 3; i < argc; i += 2) {
+            require(i + 1 < argc, usage);
+            if (!inputs && !std::strcmp(argv[i], "--inputs")) inputs = argv[i + 1];
+            else if (!dump && !std::strcmp(argv[i], "--dump")) dump = argv[i + 1];
+            else require(false, usage);
+        }
+        real_layer(argv[2], inputs, dump);
+        return 0;
+    }
     const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
     const bool fixture = argc == 3 && std::strcmp(argv[1], "--fixture") == 0;
-    require(argc == 1 || bench || fixture, "usage: trellis_h64_grouped [--bench | --fixture pack]");
-    namespace gpu = basalt::kernels;
+#ifdef BASALT_H64_DIAGNOSTICS
+    const bool decode_check = argc == 2 && !std::strcmp(argv[1], "--decode-check");
+    const bool decode_bench = decode_check ||
+        ((argc == 2 || argc == 3 || argc == 5) && !std::strcmp(argv[1], "--decode-bench"));
+#else
+    constexpr bool decode_bench = false;
+#endif
+    require(argc == 1 || bench || fixture || decode_bench, usage);
     constexpr int type = gpu::kTrellisH64;
     cpu::NativeFmt f;
     std::string err;
@@ -122,25 +324,16 @@ int main(int argc, char** argv) {
     require(f.gu_act == cpu::kNativeActF32 && f.d_act == cpu::kNativeActF32 &&
             f.bytes == 3 * packed && !f.tail, "unexpected H64 format");
 
+#ifdef BASALT_H64_DIAGNOSTICS
+    if (decode_bench && !decode_check) return run_decode_bench(f, true, argc >= 3 ? argv[2] : nullptr,
+                                              argc == 5 ? argv[3] : nullptr, argc == 5 ? argv[4] : nullptr);
+#endif
     std::mt19937 random(17);
     std::vector<uint8_t> blobs(2 * f.bytes);
-    for (size_t i = 0; i < blobs.size(); i += 18) {
-        const unsigned scale = 0x2400 + random() % 0x800;
-        blobs[i] = scale & 255;
-        blobs[i + 1] = scale >> 8;
-        for (int j = 2; j < 18; ++j) blobs[i + j] = random() & 255;
-    }
+    random_experts(blobs, random);
     if (fixture) {
-        basalt::core::ModelFile model;
-        std::vector<uint8_t> text;
-        if (!model.open(argv[2], err) || !model.load_meta(err) || !model.read("experts.layout", text, err) ||
-            !cpu::expert_layout_load_text(std::string(text.begin(), text.end()), 2, 2, err, hidden, ff))
-            require(false, err.c_str());
+        const auto region = load_pack(argv[2], 2, 2);
         const auto& layout = cpu::expert_layout();
-        require(basalt::program::identify_pack(model).quant == "Trellis-H64-2.25", "pack identity");
-        const auto region = model.range("experts");
-        require(layout.total == region.bytes && layout.fmt.at(1).gu_type == type, "wrong fixture geometry");
-        if (!basalt::core::validate_h64_experts(region, layout.total, err)) require(false, err.c_str());
         f = layout.fmt.at(1);
         if (!basalt::core::read_range_at(region, layout.blob_offset(1, 0), blobs.data(), blobs.size(), err))
             require(false, err.c_str());
@@ -177,7 +370,7 @@ int main(int argc, char** argv) {
     }
 
     Device<uint8_t> weights(blobs.size());
-    Device<float> input(x.size()), scratch(mid.size()), output(out.size());
+    Device<float> input(x.size()), scratch(scratch_floats(L, cap_entries)), output(out.size());
     Device<unsigned long long> addresses(cap_groups);
     Device<int32_t> starts(cap_groups + 1), count(1), destinations(cap_entries), ids(cap_entries);
     const unsigned long long ptr[cap_groups] = {reinterpret_cast<uintptr_t>(weights.p + f.bytes), 0,
@@ -199,10 +392,10 @@ int main(int argc, char** argv) {
         const bool disabled = grid == -1;
         count.upload(disabled ? &none : &active);
         output.upload(empty.data());
-        scratch.upload(empty_mid.data());
+        scratch.upload(empty_mid.data(), empty_mid.size());
         check(launch(disabled ? 0 : grid));
         output.read(actual.data());
-        scratch.read(actual_mid.data());
+        scratch.read(actual_mid.data(), actual_mid.size());
         std::printf("groups=%d grid=%d\n", disabled ? 0 : active, disabled ? 0 : grid);
         compare("SwiGLU", disabled ? empty_mid : mid, actual_mid);
         compare("down", disabled ? empty : out, actual);
@@ -210,6 +403,54 @@ int main(int argc, char** argv) {
         if (grid > 0) require(!std::memcmp(baseline.data(), actual.data(), actual.size() * sizeof(float)),
                               "grid stride changed output");
     }
+#ifdef BASALT_H64_DIAGNOSTICS
+    if (decode_check) {
+        std::vector<float> control_mid, control_out;
+        bool valid = true;
+        for (int v = 0; v < variants; ++v) {
+            std::vector<float> first_mid, first_out;
+            for (int grid : {1, cap_groups}) {
+                check(hipMemset(scratch.p, 0xff, scratch.n * sizeof(float)));
+                scratch.upload(empty_mid.data(), empty_mid.size());
+                output.upload(empty.data());
+                const auto status = trellis_h64::expert_grouped_variant(v, L, addresses.p, starts.p,
+                    count.p, destinations.p, ids.p, cap_groups, cap_entries, input.p, scratch.p,
+                    output.p, nullptr, grid);
+                if (v == 3 && status == hipErrorNotSupported) break;
+                check(status);
+                scratch.read(actual_mid.data(), actual_mid.size());
+                output.read(actual.data());
+                if (grid == 1) {
+                    first_mid = actual_mid;
+                    first_out = actual;
+                    if (v == 0) {
+                        control_mid = actual_mid;
+                        control_out = actual;
+                    }
+                    Diagnostics stats;
+                    stats.compare_to(v, "mixed_cpu", "SwiGLU", mid, actual_mid);
+                    stats.compare_to(v, "mixed_cpu", "down", out, actual);
+                    valid &= stats.within;
+                    if (v == 1)
+                        require(!std::memcmp(control_mid.data(), actual_mid.data(), mid.size()*sizeof(float)) &&
+                                !std::memcmp(control_out.data(), actual.data(), out.size()*sizeof(float)),
+                                "direct extraction changed mixed routes");
+                    for (size_t j = 0; j < mid.size(); ++j)
+                        if (mid[j] == sentinel) require(actual_mid[j] == sentinel, "mixed scratch padding");
+                    for (size_t j = 0; j < out.size(); ++j)
+                        if (out[j] == sentinel) require(actual[j] == sentinel, "mixed output padding");
+                } else {
+                    require(!std::memcmp(first_mid.data(), actual_mid.data(), mid.size()*sizeof(float)) &&
+                            !std::memcmp(first_out.data(), actual.data(), out.size()*sizeof(float)),
+                            "mixed routes changed with grid stride");
+                }
+            }
+        }
+        const int result = run_decode_bench(f, false, nullptr, nullptr, nullptr);
+        require(valid, "mixed routes failed CPU tolerance");
+        return result;
+    }
+#endif
     // The same route, alone and moved to token/entry/destination zero.
     const int32_t solo_start[cap_groups + 1] = {0, 1};
     const int32_t zero_ids[cap_entries] = {};
@@ -226,7 +467,8 @@ int main(int argc, char** argv) {
             "single-entry output changed");
     require(std::equal(actual.begin() + hidden, actual.end(), empty.begin() + hidden),
             "single-entry launch overwrote other destinations");
-    prefill(weights.p);
+    Prefill().verify(weights.p, 0);
+    std::printf("prompt bitwise_fp16=%d\n", 3 * matrix);
     input.upload(x.data());
     count.upload(&active);
     starts.upload(start);
@@ -252,7 +494,7 @@ int main(int argc, char** argv) {
     check(hipMemset(weights.p + f.bytes - 18, 0xff, 2));
     check(launch(1));
     output.read(actual.data());
-    scratch.read(actual_mid.data());
+    scratch.read(actual_mid.data(), actual_mid.size());
     for (int e = 1; e < 6; ++e) {
         require(std::isnan(actual_mid[e * ff]) == (e < 4), "bad gate scale propagation");
         for (int r = 0; r < hidden; ++r) {

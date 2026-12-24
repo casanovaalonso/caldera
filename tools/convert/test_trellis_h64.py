@@ -10,6 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trellis_h64 as h  # noqa: E402
+from trellis_h64_fixture import build_fixture  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
 
 READER = None
@@ -87,6 +88,36 @@ class H64PackTest(unittest.TestCase):
             self.manifest.write_text(json.dumps({**self.data, field: value}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 h.read_manifest(self.root, 0)
+
+    def test_layer_fixture(self):
+        layout = h.layout_text(layer_count=1).decode().splitlines()
+        self.assertEqual(len(layout), 3)
+        self.assertTrue(layout[0].endswith("(n_expert 256, total 226492416)"))
+        self.assertEqual(layout[2], "0 224 224 0 884736 224")
+        # Keep all 256 IDs distinct, with one block per projection for a small CPU test.
+        raw = b"".join((b"\x00\x3c" + bytes([i]) * 16) * 3 for i in range(256))
+        self.write_layer(3, raw)
+        with mock.patch.object(h, "BLOB_BYTES", 54):
+            with self.assertRaisesRegex(ValueError, "layer IDs"):
+                build_fixture(self.root, 2, self.out)
+            build_fixture(self.root, 3, self.out)
+            pack = ModelFile(str(self.out))
+            self.assertEqual(set(pack.names()), {"experts", "experts.layout", "meta"})
+            self.assertTrue(all(pack.verify(name) for name in pack.names()))
+            self.assertEqual(pack.read("experts.layout"), h.layout_text(layer_count=1))
+            self.assertEqual(pack.read("experts"), raw)
+            meta = json.loads(pack.read("meta"))
+            self.assertIs(meta["fixture"], True)
+            self.assertEqual(meta["source_layer"], 3)
+            self.assertEqual(meta["source_sha256"], self.data["layers"]["3"])
+            with self.assertRaises(FileExistsError):
+                build_fixture(self.root, 3, self.out)
+            (self.root / "layer-03.bin").write_bytes(raw[:-1] + b"x")
+            failed = self.root / "failed.basalt"
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                build_fixture(self.root, 3, failed)
+            self.assertFalse(failed.exists())
+            self.assertFalse(list(self.root.glob("*.partial")))
 
     @mock.patch.multiple(h, EXPERTS=1, BLOB_BYTES=54)
     def test_layer(self):

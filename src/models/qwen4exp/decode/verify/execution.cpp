@@ -1,4 +1,9 @@
 #include "basalt/core/device_copy.hpp"
+#ifdef BASALT_H64_ROUTE_TRACE
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#endif
 #include "basalt/core/diag.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -501,6 +506,28 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+#ifdef BASALT_H64_ROUTE_TRACE
+    // Single-session forced decoding only. Trace copies are excluded from speed measurements.
+    if (ar_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers &&
+        !g.dense() && g.n_layers == 40 && g.n_expert == 256 && ss_->k == 8) {
+        static const char* path = std::getenv("BASALT_H64_TRACE_FILE");
+        if (path && *path) {
+            static std::unique_ptr<std::FILE, decltype(&std::fclose)> sink(std::fopen(path, "wbx"), &std::fclose);
+            const int32_t k = (int32_t) ss_->k;
+            const int32_t head[4] = {(int32_t) pos0, T, (int32_t) g.n_layers, k};
+            std::vector<int32_t> routes((size_t) T * g.n_layers * k);
+            if (!sink || cudaMemcpy(routes.data(), ids_ + (size_t) max_t_ * k, routes.size()*sizeof(int32_t),
+                                     cudaMemcpyDeviceToHost) != cudaSuccess ||
+                std::fwrite(head, sizeof(head), 1, sink.get()) != 1 ||
+                std::fwrite(h_tok_, sizeof(int32_t), T, sink.get()) != (size_t) T ||
+                std::fwrite(routes.data(), sizeof(int32_t), routes.size(), sink.get()) != routes.size() ||
+                std::fflush(sink.get())) {
+                err = "failed to write resident H64 route trace";
+                return false;
+            }
+        }
+    }
+#endif
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
         std::vector<float> dv(nf);

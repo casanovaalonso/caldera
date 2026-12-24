@@ -31,13 +31,15 @@ BLOCK_BYTES = 18
 BLOB_BYTES = 3 * HIDDEN * FF // 64 * BLOCK_BYTES
 
 
-def layout_text() -> bytes:
+def layout_text(layer_count: int | None = None) -> bytes:
+    if layer_count is None:
+        layer_count = LAYERS
     stride = EXPERTS * BLOB_BYTES
     header = (f"# experts v7: layer gu_type d_type offset blob_bytes up_type "
-              f"(n_expert {EXPERTS}, total {LAYERS * stride})\n"
+              f"(n_expert {EXPERTS}, total {layer_count * stride})\n"
               f"# format {FORMAT} table_sha256 {TABLE_SHA256}\n")
     return (header + "".join(f"{i} {TYPE} {TYPE} {i * stride} {BLOB_BYTES} {TYPE}\n"
-                             for i in range(LAYERS))).encode()
+                             for i in range(layer_count))).encode()
 
 
 def read_manifest(source: Path, check_layer: int | None = None, base: Path | None = None) -> dict[str, str]:

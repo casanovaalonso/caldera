@@ -4,8 +4,14 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
+#include <cstring>
 
 namespace trellis_h64 {
+#if defined(BASALT_TRELLIS_H64) && (BASALT_H64_DECODE || defined(BASALT_H64_DIAGNOSTICS))
+namespace fast {
+#include "windows.cuh"
+}
+#endif
 namespace {
 
 using Index = unsigned long long;
@@ -39,6 +45,7 @@ __device__ inline float unrotate(double value, unsigned column) {
 // of its last butterfly, so no inter-wave exchange is needed for the FWHT.
 struct Pair { float lo, hi; };
 
+template<bool windows = false>
 __device__ inline Pair decode_pair(const unsigned char* src, const float* levels, unsigned stride,
                                     unsigned b, unsigned* invalid) {
     const unsigned lane = threadIdx.x % lanes;
@@ -48,8 +55,17 @@ __device__ inline Pair decode_pair(const unsigned char* src, const float* levels
         return {NAN, NAN};
     }
     const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
-    double lo = coefficient(src + 2, levels, scale, lane);
-    double hi = coefficient(src + 2, levels, scale, lane + lanes);
+    double lo, hi;
+#if defined(BASALT_TRELLIS_H64) && (BASALT_H64_DECODE || defined(BASALT_H64_DIAGNOSTICS))
+    if constexpr (windows) {
+        lo = scale * fast::symbol(src, lane);
+        hi = scale * fast::symbol(src, lane + lanes);
+    } else
+#endif
+    {
+        lo = coefficient(src + 2, levels, scale, lane);
+        hi = coefficient(src + 2, levels, scale, lane + lanes);
+    }
     #pragma unroll
     for (unsigned bit = 1; bit < lanes; bit *= 2) {
         const double peer_lo = __shfl_xor(lo, bit, lanes);
@@ -151,7 +167,7 @@ __device__ __constant__ float native_levels[4096] = {
 
 // Decode one expert row per block. Keep each lane's pairs in registers
 // while the block processes every token routed to the expert.
-template<unsigned width>
+template<unsigned width, bool windows = false>
 struct Row {
     static constexpr unsigned stride = width / 64, pairs = stride / groups;
     static_assert(width % (64 * groups) == 0);
@@ -161,7 +177,7 @@ struct Row {
         #pragma unroll
         for (unsigned i = 0; i < pairs; ++i) {
             const unsigned b = threadIdx.x / lanes + i * groups;
-            weights[i] = decode_pair(matrix + (row * stride + b) * 18, native_levels, stride, b, nullptr);
+            weights[i] = decode_pair<windows>(matrix + (row * stride + b) * 18, native_levels, stride, b, nullptr);
         }
     }
 
@@ -198,7 +214,7 @@ struct Plan {
     const int32_t* tok;
 };
 
-template<bool gu>
+template<bool gu, bool windows>
 __device__ inline void grouped_stage(Plan p, const float* x, float* y) {
     const unsigned r = blockIdx.x;
     for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
@@ -206,7 +222,7 @@ __device__ inline void grouped_stage(Plan p, const float* x, float* y) {
         if (first >= end) continue;
         const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
         if constexpr (gu) {
-            Row<hidden> gate, up;
+            Row<hidden, windows> gate, up;
             gate.load(blob, r);
             up.load(blob + matrix_bytes, r);
             for (int e = first; e < end; ++e) {
@@ -216,7 +232,7 @@ __device__ inline void grouped_stage(Plan p, const float* x, float* y) {
                 if (threadIdx.x == 0) y[Index(e) * ff + r] = (a / (1.f + expf(-a))) * b;
             }
         } else {
-            Row<ff> down;
+            Row<ff, windows> down;
             down.load(blob + 2 * matrix_bytes, r);
             for (int e = first; e < end; ++e) {
                 const float value = down.dot(x + Index(e) * ff);
@@ -226,9 +242,9 @@ __device__ inline void grouped_stage(Plan p, const float* x, float* y) {
     }
 }
 
-template<bool gu>
+template<bool gu, bool windows>
 __global__ void grouped_kernel(Plan plan, const float* x, float* y) {
-    grouped_stage<gu>(plan, x, y);
+    grouped_stage<gu, windows>(plan, x, y);
 }
 
 template<bool gu>
@@ -241,7 +257,13 @@ __global__ void dequant_kernel(const unsigned char* first, const unsigned char* 
 }
 } // namespace
 
-hipError_t expert_grouped(const basalt::kernels::NativeExpertLayout& L, const unsigned long long* grp_ptr,
+#if BASALT_H64_DECODE >= 2 || defined(BASALT_H64_DIAGNOSTICS)
+namespace fast {
+#include "rotated.cuh"
+}
+#endif
+
+static hipError_t dispatch(int variant, const basalt::kernels::NativeExpertLayout& L, const unsigned long long* grp_ptr,
                           const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                           const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x,
                           void* scratch, float* out, void* stream, int64_t grid_groups) {
@@ -258,12 +280,51 @@ hipError_t expert_grouped(const basalt::kernels::NativeExpertLayout& L, const un
     const Plan p{grp_ptr, grp_start, n_groups, ent_dst, ent_tok};
     auto* h = static_cast<float*>(scratch);
     auto s = static_cast<hipStream_t>(stream);
-    grouped_kernel<true><<<dim3(ff, gy), groups * lanes, 0, s>>>(p, static_cast<const float*>(x), h);
-    const hipError_t status = hipGetLastError();
-    if (status != hipSuccess) return status;
-    grouped_kernel<false><<<dim3(hidden, gy), groups * lanes, 0, s>>>(p, h, out);
-    return hipGetLastError();
+    const auto* input = static_cast<const float*>(x);
+    if (variant < 2) {
+        if (variant == 0) {
+            grouped_kernel<true, false><<<dim3(ff, gy), groups * lanes, 0, s>>>(p, input, h);
+            const hipError_t status = hipGetLastError();
+            if (status != hipSuccess) return status;
+            grouped_kernel<false, false><<<dim3(hidden, gy), groups * lanes, 0, s>>>(p, h, out);
+        }
+#if BASALT_H64_DECODE || defined(BASALT_H64_DIAGNOSTICS)
+        else {
+            grouped_kernel<true, true><<<dim3(ff, gy), groups * lanes, 0, s>>>(p, input, h);
+            const hipError_t status = hipGetLastError();
+            if (status != hipSuccess) return status;
+            grouped_kernel<false, true><<<dim3(hidden, gy), groups * lanes, 0, s>>>(p, h, out);
+        }
+#endif
+        return hipGetLastError();
+    }
+#if BASALT_H64_DECODE >= 2 || defined(BASALT_H64_DIAGNOSTICS)
+    if (cap_entries > 0x7fffffff) return hipErrorInvalidValue;
+    return fast::launch_rotated(variant, p, input, h, out, static_cast<unsigned>(cap_entries), gy, s);
+#else
+    return hipErrorInvalidValue;
+#endif
 }
+
+hipError_t expert_grouped(const basalt::kernels::NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                          const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                          const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x,
+                          void* scratch, float* out, void* stream, int64_t grid_groups) {
+    return dispatch(BASALT_H64_DECODE, L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                    cap_groups, cap_entries, x, scratch, out, stream, grid_groups);
+}
+
+#ifdef BASALT_H64_DIAGNOSTICS
+hipError_t expert_grouped_variant(int variant, const basalt::kernels::NativeExpertLayout& L,
+                          const unsigned long long* grp_ptr, const int32_t* grp_start,
+                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
+                          int64_t cap_groups, int64_t cap_entries, const void* x, void* scratch,
+                          float* out, void* stream, int64_t grid_groups) {
+    if (variant < 0 || variant > 4) return hipErrorInvalidValue;
+    return dispatch(variant, L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                    cap_groups, cap_entries, x, scratch, out, stream, grid_groups);
+}
+#endif
 
 hipError_t dequant_gu_f16(const void* gate, const void* up, int64_t n_ff, int64_t n_embd,
                           uint16_t* dst, void* stream) {

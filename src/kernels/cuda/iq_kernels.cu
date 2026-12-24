@@ -3832,6 +3832,10 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
+#ifdef BASALT_H64_ROTATION_SCRATCH
+    if (L.gu_type == kTrellisH64)
+        return size_t(cap) * (L.n_embd + 2 * L.n_ff) * sizeof(float);
+#endif
     if (exl3_family(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     return native_expert_scratch_bytes(cap, L.n_ff);
 }

@@ -260,7 +260,13 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
     tail_snap_ = b.take<float>(nQ * TS);
-    logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+    logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K);
+#ifdef BASALT_H64_ROUTE_TRACE
+    // Reserve a private device copy per layer behind the normal router output.
+    ids_ = b.take<int32_t>(T * K * (1 + g.n_layers));
+#else
+    ids_ = b.take<int32_t>(T * K);
+#endif
     shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
     hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
     plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
