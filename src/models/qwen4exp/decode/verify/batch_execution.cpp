@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "mapped_picks.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -146,6 +147,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (le_ >= g.n_layers) invalidate_picks(h_out_, 0, R);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = R;
     last_cap_ = Rb;
@@ -265,7 +267,17 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ >= g.n_layers) {
-        for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        if (!read_picks(h_out_, 0, R, n_vocab_, out, err)) return false;
+#if defined(BASALT_BACKEND_HIP)
+        for (int t = 0; t < R; ++t) {
+            if (out[t] != 0) continue;
+            const auto& sp = slot_sp_[(size_t) last_rows_[t]];
+            if (!phase_.active() && (sp.greedy || sp.temperature <= 0.0f) &&
+                !sp.logit_bias && !sp.allow_mask && !(bh_d_ && sp.penalty_last_n > 0) &&
+                !check_zero_row(head_logits_, t, n_vocab_, false, last_pos_b_[t], err))
+                return false;
+        }
+#endif
         if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
         progress_at("decode");
         progress_beat();

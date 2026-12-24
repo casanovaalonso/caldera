@@ -3,12 +3,34 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/core/device_copy.hpp"
+#include "mapped_picks.hpp"
+#include <vector>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <string>
 
 namespace basalt::core::verify_detail {
+
+#if defined(BASALT_BACKEND_HIP)
+inline bool check_zero_row(const float* device, int row, int64_t n, bool screened,
+                           int64_t position, std::string& err) {
+    std::vector<float> logits((size_t) n, NAN);
+    if (basalt::core::device_copy(logits.data(), device + row * n, logits.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "verify: zero token, logits readback failed at position " + std::to_string(position);
+        return false;
+    }
+    if (valid_greedy_zero(logits.data(), n, screened)) return true;
+    const auto invalid = std::count_if(logits.begin(), logits.end(), [](float x) { return !std::isfinite(x); });
+    err = "verify: invalid greedy zero at position " + std::to_string(position) +
+          " nonfinite=" + std::to_string(invalid) + " logit0=" + std::to_string(logits[0]);
+    return false;
+}
+#endif
 
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;

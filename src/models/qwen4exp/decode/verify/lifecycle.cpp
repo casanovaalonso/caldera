@@ -285,7 +285,13 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
+#if defined(BASALT_BACKEND_HIP)
+    // Reserve one device pick per row immediately after the logits.
+    static_assert(sizeof(float) == sizeof(int32_t));
+    head_logits_ = b.take<float>(T * (uint64_t) n_vocab_ + T);
+#else
     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+#endif
     if (head_ != nullptr && head_->vproxy() != nullptr) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);

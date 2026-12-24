@@ -17,7 +17,7 @@ follow the [HIP build guide](docs/model-file/trellis-h64.md). To try the
 optional frequency order, run from this repository's root and append
 `--expert-profile data/profiles/qwen4-h64-frequency.prof` to the engine command.
 The [placement guide](docs/model-file/trellis-h64-decode.md#frequency-profile-for-uniform-h64)
-explains how to check the cache, restore the default and interpret the four-prompt pilot.
+explains how to check the cache, restore the default and interpret the pilot and the 64-process replay.
 
 ## What Caldera Adds Over Upstream
 

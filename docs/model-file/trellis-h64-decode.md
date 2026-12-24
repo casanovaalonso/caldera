@@ -39,8 +39,31 @@ the log names the requested file and reports all 10,240 slots filled and
 In a Windows RX 9070 XT pilot, the frequency order generated 96.68 tokens/s
 versus 91.03 with the original order. Both runs used the same fused reader
 at revision `e100645`. All greedy token IDs matched. One of four prompts
-slowed down. The profile remains opt-in pending evaluation on independent
-inputs. See the [experiment and timing data](https://github.com/casanovaalonso/quantizame-esta/blob/b0b97fecb20b04781df0a17808dec9dcca0fcfee/experiments/trellis_hip/QWEN_PLACEMENT.md).
+slowed down. See the [pilot data](https://github.com/casanovaalonso/quantizame-esta/blob/b0b97fecb20b04781df0a17808dec9dcca0fcfee/experiments/trellis_hip/QWEN_PLACEMENT.md).
+
+### HIP token delivery and validation
+
+The greedy sampler writes IDs to device memory. An ordered graph copy
+publishes the IDs to the host. Both sides start each window with invalid
+IDs. Missing picks, invalid IDs and failed graph preparation stop the
+request. For unpenalized, unmasked greedy decoding, a zero pick triggers
+a check of the actual score row before the token is returned.
+
+One earlier process returned only zeros with a successful exit. Its
+underlying cause remains unknown. With the new path, a two-session
+replay on one RX 9070 XT (gfx1201, Windows, HIP runtime 60450.10)
+matched all 135,168 reference IDs across 64 processes. Decode rose from
+96.89 to 100.21 tokens/s with frequency ordering (+3.43%, paired 95%
+interval +1.99% to +4.77%). Code and math gained while English and
+Spanish lost speed on average. Both arms used the same corrected reader.
+See the [validation report](https://github.com/casanovaalonso/quantizame-esta/blob/main/experiments/trellis_hip/QWEN_H64_REPLAY.md).
+
+Run the host checks with assertions enabled from the repository root.
+
+```powershell
+clang++ -std=c++20 -I. tests/mapped_picks_cpu.cpp -o mapped_picks_cpu.exe
+./mapped_picks_cpu.exe
+```
 
 ## Checking expert placement on Windows
 

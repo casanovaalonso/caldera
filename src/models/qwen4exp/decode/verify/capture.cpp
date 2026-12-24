@@ -85,15 +85,23 @@ bool Verifier::capture(int T, std::string& err) {
         return false;
     }
     const bool updated = exec_t != nullptr && stale_t;
-    const cudaError_t ie = place_graph(exec_t, stale_t, graph, 0) ? cudaSuccess : cudaGetLastError();
+    const bool placed = place_graph(exec_t, stale_t, graph, 0);
+    const cudaError_t ie = placed ? cudaSuccess : cudaGetLastError();
     cudaGraphDestroy(graph);
-    if (ie != cudaSuccess) {
-        if (pdl_try) return retry_plain(cudaGetErrorString(ie));
-        err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
+    if (!placed || exec_t == nullptr) {
+        const char* reason = ie == cudaSuccess ? "no executable graph" : cudaGetErrorString(ie);
+        if (pdl_try) return retry_plain(reason);
+        err = std::string("verify: instantiate: ") + reason;
         return false;
     }
     const cudaError_t ue = cudaSuccess; // skip upload
     const cudaError_t us = cudaStreamSynchronize(cs_);
+    if (us != cudaSuccess) {
+        err = std::string("verify: graph capture sync: ") + cudaGetErrorString(us);
+        cudaGraphExecDestroy(exec_t);
+        exec_t = nullptr;
+        return false;
+    }
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "

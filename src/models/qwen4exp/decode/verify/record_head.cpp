@@ -164,7 +164,27 @@ bool Verifier::WindowRecorder::head() {
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
+#if defined(BASALT_BACKEND_HIP)
+        // Keep the greedy result in VRAM. Publish it through an ordered graph
+        // copy, not a kernel store to the mapped host page. Both ends are
+        // invalidated each window so neither a skipped pick nor a skipped
+        // transfer can reuse a previous result.
+        auto* picks = reinterpret_cast<int32_t*>(v_.head_logits_ + (size_t) v_.max_t_ * v_.n_vocab_);
+        const size_t bytes = (size_t) T * sizeof(*picks);
+        const auto init = cudaMemsetAsync(picks, 0xff, bytes, cs);
+        if (init != cudaSuccess) {
+            err = std::string("verify: initialize device picks: ") + cudaGetErrorString(init);
+            return false;
+        }
+        sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, picks, cs);
+        const auto copy = cudaMemcpyAsync(v_.h_out_, picks, bytes, cudaMemcpyDeviceToHost, cs);
+        if (copy != cudaSuccess) {
+            err = std::string("verify: publish device picks: ") + cudaGetErrorString(copy);
+            return false;
+        }
+#else
         sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+#endif
     }
     stamp(g.n_layers, 1);
     return true;

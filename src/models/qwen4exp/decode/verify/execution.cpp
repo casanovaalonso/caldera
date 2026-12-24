@@ -6,6 +6,7 @@
 #endif
 #include "basalt/core/diag.hpp"
 #include "common.hpp"
+#include "mapped_picks.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -169,6 +170,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
+    if (le_ >= g.n_layers) invalidate_picks(h_out_, *h_head_from_, T);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     set_head_keep(head_keep());
     if (!hs_launch(T, err)) {
@@ -581,7 +583,14 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         }
     }
     gm.mark(2);
-    for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (!read_picks(h_out_, *h_head_from_, T, n_vocab_, out, err)) return false;
+#if defined(BASALT_BACKEND_HIP)
+    if (!sampled && !biased && !hist_d_ && !sampling_.allow_mask) {
+        for (int t = *h_head_from_; t < T; ++t)
+            if (out[t] == 0 && !check_zero_row(head_logits_, t, n_vocab_, head_screened_, pos0 + t, err))
+                return false;
+    }
+#endif
     if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), T);
     gm.mark(3);
     ++windows;

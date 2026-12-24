@@ -68,8 +68,14 @@ bool Verifier::instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::st
                                     : cudaGraphInstantiate(&ex, graph, 0);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) { ex = nullptr; err = std::string("verify: batch instantiate: ") + cudaGetErrorString(ie); return false; }
-    cudaGraphUpload(ex, cs_);
-    cudaStreamSynchronize(cs_);
+    const auto upload = cudaGraphUpload(ex, cs_);
+    const auto status = upload == cudaSuccess ? cudaStreamSynchronize(cs_) : upload;
+    if (status != cudaSuccess) {
+        err = std::string("verify: batch graph preparation: ") + cudaGetErrorString(status);
+        cudaGraphExecDestroy(ex);
+        ex = nullptr;
+        return false;
+    }
     return true;
 }
 
