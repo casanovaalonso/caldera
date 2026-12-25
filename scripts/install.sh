@@ -22,7 +22,7 @@ Options:
   --models <list>      Value for -DBASALT_MODELS (default: all)
   --build-dir <dir>    Build directory when configuring directly (default: build-hip)
   --preset <name>      Use a specific CMake configure/build preset (e.g. hip-release)
-  --skip-doctor        Skip running 'bin/caldera doctor' after build
+  --skip-doctor        Skip running 'bin/basalt-device --list-devices' after build
   -h, --help           Show this help message
 EOF
 }
@@ -147,12 +147,6 @@ info "hip clang: ${HIP_CLANG} ($("${HIP_CLANG}" --version 2>&1 | head -n1 || tru
 info "cmake: ${CMAKE_VER}"
 info "ninja: $(ninja --version)"
 
-if command -v uv >/dev/null 2>&1; then
-  info "uv: $(uv --version)"
-else
-  info "uv not found on PATH; CMake will fetch uv if needed, or install it from https://docs.astral.sh/uv/"
-fi
-
 # 2. Resolve GPU architecture targets.
 detect_gpu_archs() {
   local raw=""
@@ -249,18 +243,19 @@ if [[ -x "${REPO_ROOT}/bin/basalt-bench" ]]; then
   info "linked bin/caldera-bench -> basalt-bench"
 fi
 
-# 5. Ensure Python server environment exists when uv is available.
-if [[ ! -d "${REPO_ROOT}/.venv" ]] && command -v uv >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/pyproject.toml" ]]; then
-  info "creating Python environment with uv sync"
-  uv sync
-fi
-
-# 6. Verify machine setup.
-if [[ "${SKIP_DOCTOR}" -eq 0 && -x "${REPO_ROOT}/bin/basalt-device" ]]; then
-  info "running bin/basalt-device"
-  "${REPO_ROOT}/bin/basalt-device"
+# 5. Verify machine setup.
+if [[ "${SKIP_DOCTOR}" -eq 0 ]]; then
+  [[ -x "${REPO_ROOT}/bin/basalt-device" ]] || die "missing device tool: bin/basalt-device"
+  info "running bin/basalt-device --list-devices"
+  "${REPO_ROOT}/bin/basalt-device" --list-devices
 else
   info "skipping device check (--skip-doctor)"
 fi
 
-info "install complete. Start the server with: bin/caldera serve --config examples/config-16gb.json"
+info "build complete. For the Python server, run these commands from the repository root:"
+if [[ ! -d "${REPO_ROOT}/.venv" ]]; then
+  info "python3 -m venv .venv"
+fi
+info ".venv/bin/python -m pip install -r requirements.txt"
+info "Set the model paths in examples/config-16gb.json, then run:"
+info "bin/caldera serve --config examples/config-16gb.json"

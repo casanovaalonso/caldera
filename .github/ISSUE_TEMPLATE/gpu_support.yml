@@ -29,8 +29,8 @@ body:
   - type: textarea
     id: doctor_output
     attributes:
-      label: "`bin/caldera doctor` and `rocminfo` / `hipInfo` output"
-      description: Paste `bin/caldera doctor` output and relevant device properties.
+      label: "`bin/basalt-device --list-devices` and `rocminfo` / `hipInfo` output"
+      description: Paste `bin/basalt-device --list-devices` output and relevant device properties.
       render: text
     validations:
       required: true

@@ -104,15 +104,7 @@ if ($SelectedGen -eq "Auto") {
 }
 Write-Info "generator: $SelectedGen"
 
-# 4. Check uv.
-$UvCmd = Get-Command uv -ErrorAction SilentlyContinue
-if ($UvCmd) {
-    Write-Info "uv: $(& uv --version)"
-} else {
-    Write-Info "uv not found on PATH; CMake will fetch uv if needed, or install it with: irm https://astral.sh/uv/install.ps1 | iex"
-}
-
-# 5. Resolve GPU architecture targets.
+# 4. Resolve GPU architecture targets.
 function Get-DetectedRdnaArchs {
     $detected = New-Object System.Collections.Generic.List[string]
     $hipInfo = Get-Command hipInfo.exe -ErrorAction SilentlyContinue
@@ -145,7 +137,7 @@ if ($AllRdna) {
     Write-Info "auto-detected GPU target(s): $TargetArchs"
 }
 
-# 6. Configure and build.
+# 5. Configure and build.
 $CMakeArgs = @(
     "-S", $RepoRoot,
     "-B", $BuildDir,
@@ -180,7 +172,7 @@ if ($SelectedGen -eq "Ninja") {
 }
 if ($LASTEXITCODE -ne 0) { Fail "cmake build failed with exit code $LASTEXITCODE" }
 
-# 7. Create caldera.cmd and caldera-bench.cmd wrappers alongside basalt binaries.
+# 6. Create caldera.cmd and caldera-bench.cmd wrappers alongside basalt binaries.
 $BinDir = Join-Path $RepoRoot "bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
@@ -200,20 +192,19 @@ if (Test-Path $BasaltBenchExe) {
     Write-Info "created bin\caldera-bench.cmd"
 }
 
-# 8. Ensure Python server environment exists when uv is available.
-$VenvDir = Join-Path $RepoRoot ".venv"
-$PyProject = Join-Path $RepoRoot "pyproject.toml"
-if (-not (Test-Path $VenvDir) -and $UvCmd -and (Test-Path $PyProject)) {
-    Write-Info "creating Python environment with uv sync"
-    & uv sync
-}
-
-# 9. Verify machine setup.
+# 7. Check the devices with the binary the build actually produced.
 if (-not $SkipDoctor) {
-    Write-Info "running bin\caldera.cmd doctor"
-    & (Join-Path $BinDir "caldera.cmd") doctor
+    $DeviceExe = Join-Path $BinDir "basalt-device.exe"
+    if (-not (Test-Path -LiteralPath $DeviceExe)) { Fail "missing device tool: $DeviceExe" }
+    Write-Info "running bin\basalt-device.exe --list-devices"
+    & $DeviceExe --list-devices
+    if ($LASTEXITCODE -ne 0) { Fail "device check failed with exit code $LASTEXITCODE" }
 } else {
-    Write-Info "skipping doctor (-SkipDoctor)"
+    Write-Info "skipping device check (-SkipDoctor)"
 }
 
-Write-Info "install complete. Start the server with: .\bin\caldera.cmd serve --config examples\config-16gb.json"
+Write-Info "build complete. For the Python server, run these commands from the repository root:"
+if (-not (Test-Path (Join-Path $RepoRoot ".venv"))) { Write-Info "py -3.12 -m venv .venv" }
+Write-Info ".\.venv\Scripts\python.exe -m pip install -r requirements.txt"
+Write-Info "Set the model paths in examples\config-16gb.json, then run:"
+Write-Info ".\bin\caldera.cmd serve --config examples\config-16gb.json"

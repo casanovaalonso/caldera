@@ -61,8 +61,8 @@ body:
   - type: textarea
     id: doctor_output
     attributes:
-      label: "`bin/caldera doctor` output"
-      description: Paste the full output of `bin/caldera doctor` (or `.\bin\caldera.cmd doctor` on Windows).
+      label: "`bin/basalt-device --list-devices` output"
+      description: Paste the full output of `bin/basalt-device --list-devices` (or `.\bin\basalt-device.exe --list-devices` on Windows).
       render: text
     validations:
       required: true

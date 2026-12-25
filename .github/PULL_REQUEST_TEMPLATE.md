@@ -67,7 +67,7 @@ Fill the rows the change needs. For the rest write "n/a" and why.
 
 ## Tests run
 
-<!-- The command and its result (including `bin/caldera doctor` if relevant). If a test is missing, say why. -->
+<!-- The command and its result (including `bin/basalt-device --list-devices` if relevant). If a test is missing, say why. -->
 
 ## Not in this PR
 
