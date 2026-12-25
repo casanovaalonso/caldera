@@ -19,8 +19,8 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define H64_TRIAL_AVX2 1
-#include "trellis_h64_trial.hpp"
 #endif
+#include "trellis_h64_trial.hpp"
 
 namespace {
 namespace cpu = basalt::kernels::cpu;
@@ -176,6 +176,94 @@ void check_q4_cpu_rows() {
                     "Q4 CPU gate and up rows");
         }
     }
+}
+
+// D275 interleaves three physical blob sizes. Exercise every projection type
+// with one reused blob/activation/output allocation and changing token counts.
+void check_mixed_cpu_reuse() {
+    constexpr float guard = -12345.25f;
+    const float poison = std::numeric_limits<float>::quiet_NaN();
+    std::mt19937 rng(275);
+    std::vector<uint8_t> blob(basalt::kernels::kH64FullQ4BlobBytes);
+    std::vector<float> x(tokens * hidden), a(x.size());
+    std::vector<float> h(tokens * (ff + 2)), q(h.size()), y(tokens * (hidden + 2));
+    std::vector<float> ref_h(tokens * ff), ref_y(tokens * hidden);
+    const void *act[tokens], *hq[tokens];
+    float *mid[tokens], *out[tokens];
+    for (int t = 0; t < tokens; ++t) {
+        act[t] = a.data() + t * hidden;
+        mid[t] = h.data() + t * (ff + 2) + 1;
+        hq[t] = q.data() + t * (ff + 2) + 1;
+        out[t] = y.data() + t * (hidden + 2) + 1;
+    }
+    // Return to H64 after the larger Q4 blobs. A decoder cached by an earlier
+    // call's format or offsets must not survive either direction of the switch.
+    for (int variant : {0, 1, 2, 0}) {
+        const int gu = variant == 2 ? basalt::kernels::kH64DownQ4 : type;
+        const int down = variant == 0 ? type : basalt::kernels::kH64DownQ4;
+        cpu::NativeFmt f;
+        std::string err;
+        require(cpu::native_fmt(gu, down, hidden, ff, f, err, 0.f, gu), "reused mixed CPU format");
+        require(f.gu_act == cpu::kNativeActF32 && f.d_act == cpu::kNativeActF32, "mixed CPU F32 activations");
+        std::fill(blob.begin(), blob.end(), 0xff);
+        auto fill_matrix = [&](int fmt, size_t offset, size_t bytes, const unsigned char (&tag)[16]) {
+            auto* p = blob.data() + offset;
+            const int block = fmt == type ? 18 : 34;
+            if (fmt != type) {
+                std::memcpy(p, tag, sizeof(tag));
+                p += sizeof(tag);
+                bytes -= sizeof(tag);
+            }
+            for (size_t j = 0; j < bytes; j += block) {
+                const unsigned scale = 0x1800u + rng() % 0x800u;
+                p[j] = uint8_t(scale);
+                p[j + 1] = uint8_t(scale >> 8);
+                for (int k = 2; k < block; ++k) p[j + k] = uint8_t(rng());
+            }
+        };
+        fill_matrix(gu, 0, f.up_off, basalt::kernels::kH64GateQ4Header);
+        fill_matrix(gu, f.up_off, f.down_off - f.up_off, basalt::kernels::kH64UpQ4Header);
+        fill_matrix(down, f.down_off, f.bytes - f.down_off, basalt::kernels::kH64DownQ4Header);
+        for (int nt : {tokens, 1, 0}) {
+            // New inputs and poisoned active rows make skipping a kernel fail,
+            // even after a successful call with the same destination pointers.
+            for (auto& v : x) v = (int(rng() >> 8) - 8388608) / 8388608.f;
+            std::fill(h.begin(), h.end(), guard);
+            std::fill(q.begin(), q.end(), guard);
+            std::fill(y.begin(), y.end(), guard);
+            for (int t = 0; t < nt; ++t) {
+                cpu::native_quant_act(f, x.data() + t * hidden, a.data() + t * hidden);
+                std::fill_n(mid[t], ff, poison);
+                std::fill_n(out[t], hidden, poison);
+            }
+            h64_trial::expert(f, blob.data(), x.data(), ref_h.data(), ref_y.data(), nt, false);
+            cpu::native_gu_rows(f, blob.data(), act, nt, mid, 17, ff);
+            cpu::native_gu_rows(f, blob.data(), act, nt, mid, 0, 17);
+            for (int t = 0; t < nt; ++t)
+                cpu::native_quant_h(f, mid[t], q.data() + t * (ff + 2) + 1);
+            cpu::native_down_rows(f, blob.data(), hq, nt, out, 43, hidden);
+            cpu::native_down_rows(f, blob.data(), hq, nt, out, 0, 43);
+            auto check = [&](const std::vector<float>& actual, const std::vector<float>& reference, int width) {
+                for (int t = 0; t < tokens; ++t) {
+                    const float* row = actual.data() + t * (width + 2);
+                    require(row[0] == guard && row[width + 1] == guard, "mixed CPU token guard overwritten");
+                    if (t < nt) {
+                        require(!std::memcmp(row + 1, reference.data() + t * width, width * sizeof(float)),
+                                "mixed CPU reused output differs from portable reference");
+                        require(std::all_of(row + 1, row + width + 1, [](float v) { return std::isfinite(v); }),
+                                "mixed CPU output retained poison");
+                    } else {
+                        require(std::all_of(row + 1, row + width + 1, [](float v) { return v == guard; }),
+                                "mixed CPU wrote an inactive token");
+                    }
+                }
+            };
+            check(h, ref_h, ff);
+            check(q, ref_h, ff);
+            check(y, ref_y, hidden);
+        }
+    }
+    std::puts("H64/down-Q4/full-Q4 reused buffers: portable parity, token guards, nt=3/1/0 passed");
 }
 
 void check_mixed_down() {
@@ -444,6 +532,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     check_q4_cpu_rows();
+    check_mixed_cpu_reuse();
     check_mixed_down();
     check_mixed_layout();
     check_layout();
