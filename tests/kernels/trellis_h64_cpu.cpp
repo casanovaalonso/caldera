@@ -12,9 +12,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#define H64_TRIAL_AVX2 1
+#include "trellis_h64_trial.hpp"
+#endif
 
 namespace {
 namespace cpu = basalt::kernels::cpu;
@@ -233,9 +239,10 @@ struct Errors {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 1) {
+    const bool bench = (argc == 2 || argc == 3) && std::string(argv[1]) == "--bench-avx2";
+    if (argc != 1 && !bench) {
         require(argc == 3 && std::string(argv[1]) == "--verify-mixed",
-                "usage: trellis_h64_cpu [--verify-mixed MODEL.basalt]");
+                "usage: trellis_h64_cpu [--verify-mixed MODEL.basalt | --bench-avx2 [expert.bin]]");
         basalt::core::ModelFile model;
         std::string error;
         std::vector<uint8_t> text;
@@ -263,6 +270,19 @@ int main(int argc, char** argv) {
         blob[i + 1] = uint8_t(scale >> 8);
         for (int j = 2; j < 18; ++j) blob[i + j] = uint8_t(rng());
     }
+    if (bench && argc == 3) {
+        std::ifstream input(argv[2], std::ios::binary);
+        input.read(reinterpret_cast<char*>(blob.data()), blob.size());
+        require(input && input.peek() == std::ifstream::traits_type::eof() && !input.bad(),
+                "expected exactly one 884736-byte circular H64 expert");
+        for (size_t i = 0; i < blob.size(); i += 18) {
+            const unsigned scale = blob[i] | (blob[i + 1] << 8);
+            require(scale > 0 && scale <= 0x68d5, "invalid expert scale");
+        }
+        std::puts("Benchmark input: supplied H64 expert, synthetic activations");
+    } else if (bench) {
+        std::puts("Benchmark input: synthetic H64 expert and activations");
+    }
     std::vector<float> x(tokens * hidden), a(x.size()), h(tokens * ff), q(h.size()), y(x.size());
     for (auto& v : x) v = (int(rng() >> 8) - 8388608) / 8388608.f;
     const void *act[tokens], *hq[tokens];
@@ -279,12 +299,22 @@ int main(int argc, char** argv) {
     require(x == a && h == q, "F32 copies");
     cpu::native_down_rows(f, blob.data(), hq, tokens, out, 0, hidden);
 
+    auto check_row = []<int Width>(const uint8_t* src, float (&row)[Width]) {
+        reference_row(src, Width, row);
+#if defined(H64_TRIAL_AVX2)
+        if (cpu::cpu_avx2_ok()) {
+            float decoded[Width];
+            h64_trial::decode(src, decoded);
+            require(!std::memcmp(row, decoded, sizeof(row)), "AVX2 weights differ from dense Walsh reference");
+        }
+#endif
+    };
     Errors gu, down;
     float g[hidden], u[hidden], d[ff];
     std::vector<double> expected(tokens * ff);
     for (int r = 0; r < ff; ++r) {
-        reference_row(blob.data() + r * 576, hidden, g);
-        reference_row(blob.data() + packed + r * 576, hidden, u);
+        check_row(blob.data() + r * 576, g);
+        check_row(blob.data() + packed + r * 576, u);
         for (int t = 0; t < tokens; ++t) {
             const double gate = dot(g, &x[t * hidden], hidden), up = dot(u, &x[t * hidden], hidden);
             expected[t * ff + r] = gate * up / (1. + std::exp(-gate));
@@ -292,7 +322,7 @@ int main(int argc, char** argv) {
         }
     }
     for (int r = 0; r < hidden; ++r) {
-        reference_row(blob.data() + 2 * packed + r * 144, ff, d);
+        check_row(blob.data() + 2 * packed + r * 144, d);
         for (int t = 0; t < tokens; ++t) {
             double sum = 0.;
             for (int j = 0; j < ff; ++j) sum += d[j] * expected[t * ff + j];
@@ -301,6 +331,56 @@ int main(int argc, char** argv) {
     }
     std::printf("H64 FP64 reference: gu max_abs=%g max_rel=%g, down max_abs=%g max_rel=%g\n",
                 gu.absolute, gu.relative, down.absolute, down.relative);
+
+#if defined(H64_TRIAL_AVX2)
+    if (cpu::cpu_avx2_ok()) {
+        std::vector<float> trial_h(h.size()), trial_y(y.size());
+        for (int nt : {1, tokens}) {
+            auto run = [&](bool trial) {
+                if (trial) {
+                    h64_trial::expert(blob.data(), a.data(), trial_h.data(), trial_y.data(), nt);
+                } else {
+                    cpu::native_gu_rows(f, blob.data(), act, nt, mid, 0, ff);
+                    const void* direct[tokens];
+                    for (int t = 0; t < nt; ++t) direct[t] = mid[t];
+                    cpu::native_down_rows(f, blob.data(), direct, nt, out, 0, hidden);
+                }
+            };
+            // Detect missing writes even when a previous run used the same first token.
+            const float poison = std::numeric_limits<float>::quiet_NaN();
+            std::fill(trial_h.begin(), trial_h.end(), poison);
+            std::fill(trial_y.begin(), trial_y.end(), poison);
+            run(false);
+            run(true);
+            require(!std::memcmp(h.data(), trial_h.data(), nt * ff * sizeof(float)) &&
+                    !std::memcmp(y.data(), trial_y.data(), nt * hidden * sizeof(float)),
+                    "AVX2 and native H64 outputs differ");
+            std::printf("AVX2 nt=%d gate/up and down bitwise equal, max_abs=0 max_rel=0 vs native\n", nt);
+            if (!bench) continue;
+            // Same resident blob and F32 input, no activation copies.
+            // Alternate order and report every sample. Bytes count weights only.
+            run(false);
+            run(true);
+            for (int round = 0; round < 4; ++round) {
+                for (bool trial : {false, true, true, false}) {
+                    using clock = std::chrono::steady_clock;
+                    const auto start = clock::now();
+                    run(trial);
+                    const double us = std::chrono::duration<double, std::micro>(clock::now() - start).count();
+                    require(!std::memcmp(h.data(), trial_h.data(), nt * ff * sizeof(float)) &&
+                            !std::memcmp(y.data(), trial_y.data(), nt * hidden * sizeof(float)), "benchmark parity");
+                    std::printf("nt=%d round=%d %s %.2f us %.4f logical GB/s\n",
+                                nt, round, trial ? "avx2" : "native", us, blob.size() / (1000. * us));
+                }
+            }
+        }
+    } else {
+        require(!bench, "AVX2 unavailable");
+        std::puts("Skipping H64 AVX2 trial (CPU or OS support unavailable)");
+    }
+#else
+    require(!bench, "H64 AVX2 trial requires x86-64 Clang or GCC");
+#endif
 
     // Split rows at non-block boundaries. Each token alone must retain every bit.
     for (int t = 0; t < tokens; ++t) {
@@ -326,6 +406,13 @@ int main(int argc, char** argv) {
             if (p == 2 * packed) cpu::native_down_rows(f, blob.data(), hq, 1, out, 0, 1);
             else cpu::native_gu_rows(f, blob.data(), act, 1, mid, 0, 1);
             require(std::isnan(p == 2 * packed ? y[0] : h[0]), "invalid scale did not propagate NaN");
+#if defined(H64_TRIAL_AVX2)
+            if (cpu::cpu_avx2_ok()) {
+                if (p == 2 * packed) h64_trial::decode(blob.data() + p, d);
+                else h64_trial::decode(blob.data() + p, g);
+                require(std::isnan(p == 2 * packed ? d[0] : g[0]), "invalid AVX2 scale did not propagate NaN");
+            }
+#endif
             blob[i] = lo;
             blob[i + 1] = hi;
         }
