@@ -24,7 +24,15 @@ experts. The companion repository supplies the BF16 quantizer, the required
 16 KiB level table and the [regression tests](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_H64_WINDOWS.md).
 A generic build without the H64 table cannot load these files.
 
+For new quantizations, see [Pumita export and the Windows H64 release profile](docs/pumita-export.md).
+
 ## Start a local chat server
+
+If the companion Pumita CLI is installed with its chat dependencies and
+HIP 7.2.1 is configured, register this built checkout once from its root.
+Use `pumita install 2.75 --caldera .` (add `--file PATH` for a local pack),
+then `pumita verify` and `pumita chat`. Subsequent launches need only
+`pumita chat`. The manual invocation follows for direct engine users.
 
 The [Windows walkthrough](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md)
 sets up Python 3.12, the ROCm/HIP **7.2.1 development SDK**, the H64 build and

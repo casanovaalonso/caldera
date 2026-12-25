@@ -6,6 +6,7 @@ executables, the server and the Python files it imports, the expert profiles, dr
 the requirements, the licences and the docs. No CUDA libraries and no Python environment are packed.
 
     python tools/package_release.py --tag v0.3.1 --platform linux-x64 [--root DIR] [--out DIR]
+    python tools/package_release.py --tag v0.7.3 --platform windows-x64 --profile h64
 
 Prints the archive's path.
 """
@@ -26,10 +27,14 @@ SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img,
 SKIP_SUFFIXES = (".pyc",)
 
 
-def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
+def members(root: Path, windows: bool, profile: str = "full") -> list[tuple[Path, str, bool]]:
     """(source, archive path inside the top directory, executable) for every file, in a fixed order."""
     out: list[tuple[Path, str, bool]] = []
-    for name in EXECUTABLES:
+    if profile not in ("full", "h64") or (profile == "h64" and not windows):
+        raise ValueError("h64 release profile requires Windows")
+    executables = ("basalt", "basalt-device") if profile == "h64" else EXECUTABLES
+    trees = tuple(t for t in TREES if t != "data/bench") if profile == "h64" else TREES
+    for name in executables:
         rel = f"bin/{name}{'.exe' if windows else ''}"
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")
@@ -38,7 +43,7 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")
         out.append((root / rel, rel, False))
-    for tree in TREES:
+    for tree in trees:
         base = root / tree
         if not base.is_dir():
             sys.exit(f"package_release: {base} is missing")
@@ -60,6 +65,8 @@ def main() -> int:
                     choices=("linux-x64", "linux-arm64", "windows-x64", "windows-arm64"))
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="the built tree")
     ap.add_argument("--out", type=Path, default=Path("dist"))
+    ap.add_argument("--profile", choices=("full", "h64"), default="full",
+                    help="h64: Windows text server with basalt and basalt-device, without bench/vision binaries")
     a = ap.parse_args()
     if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
         sys.exit(f"package_release: tag {a.tag!r} is not of the form v0.3.1")
@@ -68,10 +75,14 @@ def main() -> int:
     if not version or a.tag[1:].split("-")[0] != version.group(1):
         sys.exit(f"package_release: tag {a.tag} does not match the CMakeLists version {version and version.group(1)}")
     windows = a.platform.startswith("windows")
+    if a.profile == "h64" and not windows:
+        ap.error("--profile h64 requires a Windows platform")
     top = f"basalt-{a.tag}-{a.platform}"
+    if a.profile != "full":
+        top += f"-{a.profile}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
-    files = members(a.root.resolve(), windows)
+    files = members(a.root.resolve(), windows, a.profile)
     if windows:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             for src, rel, _ in files:

@@ -82,7 +82,7 @@ cmake --build build --target basalt basalt-bench basalt-device -j
 Run the server and open `http://127.0.0.1:8080`:
 
 ```sh
-./build/bin/basalt serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
+./bin/basalt serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
 ```
 
 ### Windows (AMD HIP SDK)
@@ -90,7 +90,7 @@ Run the server and open `http://127.0.0.1:8080`:
 ```powershell
 cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_HIP_ARCHES="gfx1201;gfx1100"
 cmake --build build --target basalt basalt-bench basalt-device
-.\build\bin\basalt.exe serve models\Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
+.\bin\basalt.exe serve models\Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
 ```
 
 See [docs/building.md](../docs/building.md) and [docs/running.md](../docs/running.md) for full build flags, CLI options, and API usage.
