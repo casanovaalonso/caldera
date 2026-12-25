@@ -39,7 +39,7 @@ the log names the requested file and reports all 10,240 slots filled and
 In a Windows RX 9070 XT pilot, the frequency order generated 96.68 tokens/s
 versus 91.03 with the original order. Both runs used the same fused reader
 at revision `e100645`. All greedy token IDs matched. One of four prompts
-slowed down. See the [pilot data](https://github.com/casanovaalonso/quantizame-esta/blob/b0b97fecb20b04781df0a17808dec9dcca0fcfee/experiments/trellis_hip/QWEN_PLACEMENT.md).
+slowed down. See the [pilot data](https://github.com/casanovaalonso/pumita/blob/b0b97fecb20b04781df0a17808dec9dcca0fcfee/experiments/trellis_hip/QWEN_PLACEMENT.md).
 
 ### HIP token delivery and validation
 
@@ -56,7 +56,7 @@ matched all 135,168 reference IDs across 64 processes. Decode rose from
 96.89 to 100.21 tokens/s with frequency ordering (+3.43%, paired 95%
 interval +1.99% to +4.77%). Code and math gained while English and
 Spanish lost speed on average. Both arms used the same corrected reader.
-See the [validation report](https://github.com/casanovaalonso/quantizame-esta/blob/main/experiments/trellis_hip/QWEN_H64_REPLAY.md).
+See the [validation report](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_H64_REPLAY.md).
 
 Run the host checks with assertions enabled from the repository root.
 

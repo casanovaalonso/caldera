@@ -4,7 +4,7 @@ The Qwen4 HIP reader accepts uniform circular H64 (v7) and
 [D275 with per-expert scalar Q4](../trellis-h64-mixed.md) (v8). Build with the
 explicit H64 level table. Regular STQ packs still select PAIR1.
 Use one Radeon. Peer and split placement are rejected for H64.
-For a first run follow the [Windows setup](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md).
+For a first run follow the [Windows setup](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md).
 
 The [full-model pilot](trellis-h64-decode.md#full-model-pilot-on-rx-9070-xt)
 measured 98.32 tokens/s with fused decode and 15.60 with the original
@@ -33,14 +33,14 @@ processes H64 experts. A fully resident GPU run may never call it.
 Use the Windows x64 ROCm 7.2.1 SDK with HIP runtime 70253211,
 AMD Clang 22, Visual Studio, Ninja, CMake and Python 3.12 with NumPy.
 The H64 engineering build takes the pinned 16 KiB codebook from
-`formats/trellis-h64-v1/levels.f32le` in the companion Quantizame Esta
+`formats/trellis-h64-v1/levels.f32le` in the companion Pumita
 checkout. Its SHA-256 is
 `ccf5da1fcfc0fc380f2d51db3054ed2da64ea109a046a8523e7c1946a86d039f`.
 Use a dedicated checkout and a fresh output directory. In a developer
 PowerShell set HIP_PATH to the initialized SDK root and run from Caldera.
 
 ```powershell
-$q = (Resolve-Path ../quantizame-esta).Path
+$q = (Resolve-Path ../pumita).Path
 $b = Join-Path $PWD build-h64-721
 $env:PATH = "$env:HIP_PATH\bin;$env:PATH"
 python -EBs "$q/experiments/trellis_hip/build_qwen_caldera.py" --caldera $PWD --out $b --sdk $env:HIP_PATH
@@ -138,8 +138,8 @@ and accumulates in FP32. For the standalone check, callers supply the
 encoder table, clear the device error flag and check it after synchronization.
 Discard all outputs if set.
 
-The [encoder](https://github.com/casanovaalonso/quantizame-esta/blob/82e3c39/experiments/trellis_hip/QUALITY.md)
-and [serial decoder](https://github.com/casanovaalonso/quantizame-esta/blob/82e3c39/experiments/trellis_hip/study_decode.cpp)
+The [encoder](https://github.com/casanovaalonso/pumita/blob/82e3c39/experiments/trellis_hip/QUALITY.md)
+and [serial decoder](https://github.com/casanovaalonso/pumita/blob/82e3c39/experiments/trellis_hip/study_decode.cpp)
 define the packing and rounding conventions.
 
 ## Integration evidence

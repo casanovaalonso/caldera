@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B
 
 This model uses the Qwen4-Exp architecture (`qwen4exp`). For the
-**AMD H64 fork**, follow the [Windows walkthrough](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md).
+**AMD H64 fork**, follow the [Windows walkthrough](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md).
 The [uniform H64](../model-file/trellis-h64.md) and [D275 mixed](../trellis-h64-mixed.md)
 packs share one HIP build with a pinned level table. STQ uses PAIR1.
 See the [model index](index.md) for other models.

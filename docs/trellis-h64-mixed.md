@@ -1,6 +1,6 @@
-# Qwen4 H64 with per-expert Q4 projections
+# Pumita 2.75 for Qwen4 with per-expert Q4 projections
 
-[Build and run D275 on Windows](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md) · [Uniform H64](model-file/trellis-h64.md)
+[Build and run D275 on Windows](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md) · [Uniform H64](model-file/trellis-h64.md)
 
 The optional HIP reader recognizes the v8 marker
 `trellis-h64-mixed-down-v1` with the same table SHA-256 as circular H64.
@@ -29,14 +29,14 @@ Q4_K nor STQ-PAIR1 data can be substituted for these blocks.
 
 ## D275 release
 
-The [D275 pack](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Trellis-H64-Caldera/blob/main/Qwen4-H64-Mixed-3x275.basalt)
+The [D275 pack](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.75bpw/blob/main/Qwen4-35B-A3B-Pumita-2.75bpw.basalt)
 uses 128 H64 experts, 96 down-only Q4 experts and 32 full Q4 experts per
 layer. Its routed section occupies 11,073,085,440 bytes. It needs this
 mixed v8 reader and the circular H64 level table. Use the same HIP 7.2.1
 build as for the uniform pack, then check the downloaded file locally.
 
 ```powershell
-$pack = (Resolve-Path ./Qwen4-H64-Mixed-3x275.basalt).Path
+$pack = (Resolve-Path ./Qwen4-35B-A3B-Pumita-2.75bpw.basalt).Path
 if ((Get-FileHash $pack).Hash -ne 'e1eed0da8419714b5cfad3271d80eaf62e1b830138e1f6350db9f32d417bce23') { throw 'Unexpected D275 file' }
 & "$build/trellis_h64_cpu.exe" --verify-mixed $pack
 if ($LASTEXITCODE) { throw 'Mixed layout validation failed' }

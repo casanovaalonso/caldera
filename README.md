@@ -1,40 +1,40 @@
-# Caldera · Qwen4 H64 and D275 on Radeon
+# Caldera · Pumita for Qwen4 on Radeon
 
 This fork of [Caldera](https://github.com/yassinsolim/caldera) runs the
-two [Quantizame Esta](https://github.com/casanovaalonso/quantizame-esta)
+two [Pumita](https://github.com/casanovaalonso/pumita)
 Qwen4-35B-A3B packs on a single AMD GPU. One HIP build loads either pack
 and exposes Caldera's chat interface and OpenAI-compatible API.
 
-**[Build, download and chat on Windows](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md)** ·
-[Download the models](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Trellis-H64-Caldera/tree/main) ·
+**[Build, download and chat on Windows](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md)** ·
+[Pumita 2.25 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.25bpw) · [Pumita 2.75 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.75bpw) ·
 [General Caldera documentation](docs/caldera.md)
 
 ## Which reader do I need?
 
 | Model file | What this fork reads | Expert section |
 | --- | --- | ---: |
-| `Qwen4-35B-A3B-Trellis-H64.basalt` | [Uniform circular H64](docs/model-file/trellis-h64.md), 2.25 bits per routed weight | 8.44 GiB |
-| `Qwen4-H64-Mixed-3x275.basalt` | [D275](docs/trellis-h64-mixed.md), H64 and scalar Q4 selected per expert and projection | 10.31 GiB |
+| `Qwen4-35B-A3B-Pumita-2.25bpw.basalt` | [Uniform circular H64](docs/model-file/trellis-h64.md), 2.25 bits per routed weight | 8.44 GiB |
+| `Qwen4-35B-A3B-Pumita-2.75bpw.basalt` | [D275](docs/trellis-h64-mixed.md), H64 and scalar Q4 selected per expert and projection | 10.31 GiB |
 | [Caldera STQ packs](docs/models/qwen4-35b-a3b.md#community-stq-packs) | Existing STQ PAIR1 path | Varies by pack |
 
 Caldera already provides AMD inference, expert caching, model tokenization and
 the server. **Use this fork for the H64 formats.** It checks the layout,
 codebook and scales, and dispatches HIP kernels that read the compressed
 experts. The companion repository supplies the BF16 quantizer, the required
-16 KiB level table and the [regression tests](https://github.com/casanovaalonso/quantizame-esta/blob/main/experiments/trellis_hip/QWEN_H64_WINDOWS.md).
+16 KiB level table and the [regression tests](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_H64_WINDOWS.md).
 A generic build without the H64 table cannot load these files.
 
 ## Start a local chat server
 
-The [Windows walkthrough](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md)
+The [Windows walkthrough](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md)
 sets up Python 3.12, the ROCm/HIP **7.2.1 development SDK**, the H64 build and
 a verified pack. The tested host had an RX 9070 XT (gfx1201, 16 GiB) and
 32 GiB of RAM. Use the walkthrough first. For subsequent launches, from
 this checkout with the same SDK in PATH and the walkthrough's sibling folders:
 
 ```powershell
-$python = (Resolve-Path ../quantizame-esta/.venv/Scripts/python.exe).Path
-$model = (Resolve-Path ../quantizame-esta/weights/Qwen4-H64-Mixed-3x275.basalt).Path
+$python = (Resolve-Path ../pumita/.venv/Scripts/python.exe).Path
+$model = (Resolve-Path ../pumita/weights/Qwen4-35B-A3B-Pumita-2.75bpw.basalt).Path
 $experts = (Resolve-Path data/profiles/qwen4exp-40x256.prof).Path
 $env:HIP_VISIBLE_DEVICES = '0' # Replace with the physical HIP ordinal of the Radeon.
 & ./bin/basalt.exe serve $model --python $python --host 127.0.0.1 --port 8080 --gpu 0 --expert-profile $experts --max-context 1024 --prefill 256 --prompt-cache 0 --spec 0 --ple-io direct --alias qwen4
@@ -43,7 +43,7 @@ $env:HIP_VISIBLE_DEVICES = '0' # Replace with the physical HIP ordinal of the Ra
 For uniform H64, change only the model filename to the first row above.
 Keep the executable under `bin` and the Python server sources in place.
 Once the weights load, open [localhost](http://127.0.0.1:8080/) or send a
-request to [the chat API](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md#chat-over-http).
+request to [the chat API](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md#chat-over-http).
 Stop with Ctrl+C. The separate `--serve` flag starts the engine's internal
 stdio protocol.
 
@@ -69,7 +69,7 @@ stdio protocol.
 | Run on AMD | [HIP kernels](src/kernels/hip/trellis_h64/) · [kernel selection](cmake/trellis_h64_mode.cmake) | [Decode parity](tests/kernels/trellis_h64_parity.hip) · [grouped experts](tests/kernels/trellis_h64_grouped.hip) |
 | Fit the host memory budget | [PLE planner](src/models/qwen4exp/load/pin_plan.hpp) · [CPU decoder](src/kernels/cpu/trellis_h64_avx2.cpp) | [Memory limits](tests/models/qwen4exp/pin_plan_test.cpp) · [CPU parity](tests/kernels/trellis_h64_cpu.cpp) |
 
-[Quality and timing evidence](https://github.com/casanovaalonso/quantizame-esta/blob/main/experiments/trellis_hip/QWEN_D275.md#development-measurements)
+[Quality and timing evidence](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_D275.md#development-measurements)
 · [Build internals](docs/model-file/trellis-h64.md)
 · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
