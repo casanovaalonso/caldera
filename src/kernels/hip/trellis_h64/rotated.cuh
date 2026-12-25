@@ -77,6 +77,41 @@ __device__ __forceinline__ float4 vector_load(const float* src) {
     return v;
 }
 
+// Q4 uses the original input and public SwiGLU plane, never the rotated plane.
+template<bool gu, bool fused>
+__device__ inline void q4_rows(Plan p, int64_t g, const unsigned char* matrix,
+                               const float* src, float* dst, unsigned first, unsigned count) {
+    constexpr unsigned width = gu ? hidden : ff;
+    const unsigned lane = threadIdx.x & 31;
+    for (unsigned r = first; r < first + count; ++r) {
+        for (int e = p.start[g]; e < p.start[g+1]; ++e) {
+            const float* x = src + Index(gu ? p.tok[e] : e) * width;
+            float a = 0.f, b = 0.f;
+            #pragma unroll 8
+            for (unsigned j = 0; j < width / 64; ++j) {
+                const unsigned i = j * 32 + lane;
+                const Pair w = q4_pair<width>(matrix, r, i);
+                a = fmaf(w.lo, x[2*i], a);
+                a = fmaf(w.hi, x[2*i+1], a);
+                if constexpr (gu && fused) {
+                    const Pair u = q4_pair<width>(matrix + q4_bytes, r, i);
+                    b = fmaf(u.lo, x[2*i], b);
+                    b = fmaf(u.hi, x[2*i+1], b);
+                }
+            }
+            #pragma unroll
+            for (unsigned delta = 16; delta; delta /= 2) {
+                a += __shfl_down(a, delta, 32);
+                if constexpr (gu && fused) b += __shfl_down(b, delta, 32);
+            }
+            if (!lane) {
+                if constexpr (gu && fused) a = (a / (1.f + expf(-a))) * b;
+                dst[Index(gu ? e : p.dst[e]) * (gu ? ff : hidden) + r] = a;
+            }
+        }
+    }
+}
+
 // Each CTA owns four rows. A wave covers four 64-symbol blocks at a
 // time. The first two waves stage 256 FP32 values in coalesced float4
 // loads. Reuse those activations across the other waves and both maps.
@@ -91,8 +126,16 @@ __device__ inline void rows_stage(Plan p, const float* rotated, float* mid, floa
     __shared__ float4 tiles[2][64];
     for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
         if (p.start[g] >= p.start[g+1]) continue;
-        const auto* w = reinterpret_cast<const unsigned char*>(p.ptr[g]) +
-                        map * matrix_bytes + row * (width / 64) * 18;
+        const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
+        const auto* base = gu ? blob : down_matrix(blob);
+        if (q4_matrix(base, gu ? 'G' : 'D')) {
+            if constexpr (gu)
+                q4_rows<true, fused>(p, g, blob + map * q4_bytes, p.input, map ? up : mid, row, 1);
+            else
+                q4_rows<false, false>(p, g, base, mid, out, row, 1);
+            continue;
+        }
+        const auto* w = blob + map * matrix_bytes + row * (width / 64) * 18;
         for (int e = p.start[g]; e < p.start[g+1]; ++e) {
             const float* x = rotated + Index(gu ? owner(p, e) : e) * width;
             if (t < 64) tiles[0][t] = vector_load(x + 4*t);
@@ -132,7 +175,7 @@ __global__ void rows_kernel(Plan p, const float* rot, float* mid, float* up, flo
 }
 
 template<bool gu>
-__device__ inline void matrix_stage(Plan p, const float* rot, float* dst) {
+__device__ inline void matrix_stage(Plan p, const float* rot, float* dst, const float* mid) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const unsigned lane = threadIdx.x & 31;
     const unsigned first = blockIdx.x * 64 + (threadIdx.x / 32) * 16;
@@ -140,6 +183,11 @@ __device__ inline void matrix_stage(Plan p, const float* rot, float* dst) {
     for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
         if (p.start[g] >= p.start[g+1]) continue;
         const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
+        const auto* base = gu ? blob : down_matrix(blob);
+        if (q4_matrix(base, gu ? 'G' : 'D')) {
+            q4_rows<gu, gu>(p, g, base, gu ? p.input : mid, dst, first, 16);
+            continue;
+        }
         for (int e = p.start[g]; e < p.start[g+1]; ++e) {
             const float* x = rot + Index(gu ? owner(p, e) : e) * width;
             if constexpr (gu) {
@@ -156,8 +204,8 @@ __device__ inline void matrix_stage(Plan p, const float* rot, float* dst) {
 }
 
 template<bool gu>
-__global__ void matrix_kernel(Plan p, const float* rot, float* dst) {
-    matrix_stage<gu>(p, rot, dst);
+__global__ void matrix_kernel(Plan p, const float* rot, float* dst, const float* mid) {
+    matrix_stage<gu>(p, rot, dst, mid);
 }
 
 inline hipError_t launch_rotated(int variant, Plan p, const float* input, float* mid, float* out,
@@ -184,7 +232,7 @@ inline hipError_t launch_rotated(int variant, Plan p, const float* input, float*
     hipError_t status = hipGetLastError();
     if (status != hipSuccess) return status;
     if (variant == 3)
-        matrix_kernel<true><<<dim3(ff/64, gy), 128, 0, stream>>>(p, rot, mid);
+        matrix_kernel<true><<<dim3(ff/64, gy), 128, 0, stream>>>(p, rot, mid, nullptr);
     else if (variant == 4)
         rows_kernel<true, true><<<dim3(ff/4, gy), 128, 0, stream>>>(p, rot, mid, up, out);
     else
@@ -198,7 +246,7 @@ inline hipError_t launch_rotated(int variant, Plan p, const float* input, float*
     status = hipGetLastError();
     if (status != hipSuccess) return status;
     if (variant == 3)
-        matrix_kernel<false><<<dim3(hidden/64, gy), 128, 0, stream>>>(p, rot, out);
+        matrix_kernel<false><<<dim3(hidden/64, gy), 128, 0, stream>>>(p, rot, out, mid);
     else
         rows_kernel<false, false><<<dim3(hidden/4, gy), 128, 0, stream>>>(p, rot, mid, up, out);
     return hipGetLastError();

@@ -142,6 +142,174 @@ void check_ranges(cpu::ExpertLayout layout) {
     fs::remove(path);
 }
 
+void check_q4_cpu_rows() {
+    // Scale=1, codes 0 except in the final pair of the second row. Test the
+    // high and low nibble, block and row stride, and the 16-byte role header.
+    cpu::NativeFmt f;
+    std::string err;
+    for (int gu : {224, 225}) {
+        require(cpu::native_fmt(gu, 225, hidden, ff, f, err, 0.f, gu), "Q4 CPU format");
+        std::vector<uint8_t> blob(f.bytes);
+        auto set_row = [&](size_t matrix, size_t stride, uint8_t last) {
+            uint8_t* row = blob.data() + matrix + 16 + stride;
+            for (size_t j = 0; j < stride; j += 34) {
+                row[j + 1] = 0x3c;
+                std::fill_n(row + j + 2, 32, 0x88);
+            }
+            row[stride - 1] = last;
+        };
+        float a[hidden] = {}, y[2] = {-1.f, -1.f};
+        const void* src[] = {a};
+        float* dest[] = {y};
+        set_row(f.down_off, f.d_row, 0x7b);
+        a[ff - 2] = 2.f;
+        a[ff - 1] = 1.f;
+        cpu::native_down_rows(f, blob.data(), src, 1, dest, 1, 2);
+        require(y[0] == -1.f && y[1] == 5.f, "Q4 CPU down row");
+        if (gu == 225) {
+            set_row(0, f.gu_row, 0x98);
+            set_row(f.up_off, f.up_row, 0x89);
+            a[hidden - 2] = 2.f;
+            a[hidden - 1] = 1.f;
+            cpu::native_gu_rows(f, blob.data(), src, 1, dest, 1, 2);
+            require(y[0] == -1.f && std::abs(y[1] - 2.f / (1.f + std::exp(-1.f))) < 1.e-6f,
+                    "Q4 CPU gate and up rows");
+        }
+    }
+}
+
+void check_mixed_down() {
+    constexpr int wide = 1146896, narrow = 884736;
+    cpu::NativeFmt fmt;
+    std::string err;
+    require(cpu::native_fmt(type, 225, hidden, ff, fmt, err, 0.f, type) && fmt.bytes == wide &&
+            fmt.down_off == 2 * packed && fmt.d_row == 272 && fmt.d_type == 225, "mixed-down native format");
+    constexpr int q4_matrix = 557072, full = 1671216;
+    require(cpu::native_fmt(225, 225, hidden, ff, fmt, err, 0.f, 225) && fmt.bytes == full &&
+            fmt.up_off == q4_matrix && fmt.down_off == 2 * q4_matrix && fmt.gu_row == 1088 &&
+            fmt.up_row == 1088 && fmt.d_row == 272 && fmt.gu_type == 225 && fmt.up_type == 225 &&
+            fmt.d_type == 225, "full Q4 native format");
+    const std::string header = "# experts v8: (n_expert 256)\n";
+    const std::string marker = "# format trellis-h64-mixed-down-v1 table_sha256 "
+                               "ccf5da1fcfc0fc380f2d51db3054ed2da64ea109a046a8523e7c1946a86d039f\n";
+    const std::string layer = "0 224 224 0 1146896 224\n";
+    const std::string first = "e 0 0 224 225 224 1146896\n";
+    std::string rest, second;
+    for (int e = 255; e >= 0; --e) {
+        if (e) rest += "e 0 " + std::to_string(e) + (e == 16 ? " 224 225 224 1146896\n" : " 224 224 224 884736\n");
+        second += "e 1 " + std::to_string(e) + " 224 224 224 884736\n";
+    }
+    const auto prefix = header + marker + layer;
+    const auto text = prefix + rest + first;
+    auto parse = [&](const std::string& input, int layers = 1) {
+        err.clear();
+        return cpu::expert_layout_load_text(input, layers, 256, err, hidden, ff);
+    };
+    auto reject = [&](const std::string& input, int layers = 1) {
+        require(!parse(input, layers) && !err.empty(), "expected mixed-down rejection");
+    };
+    reject(header + layer + rest + first);
+    reject(header + marker + marker + layer + rest + first);
+    reject(header + marker.substr(0, marker.size() - 2) + "0\n" + layer + rest + first);
+    reject("# experts v7: (n_expert 256)\n" + marker + layer + rest + first);
+    reject(header + marker + "0 224 225 0 1146896 224\n" + rest + first);
+    reject(header + marker + "0 224 224 0 1146897 224\n" + rest + first);
+    reject(prefix);
+    reject(prefix + rest);
+    reject(text + first);
+    for (const char* invalid : {"225 225 224 1146896", "224 225 225 1146896", "224 12 224 1146896",
+                                "224 224 224 1146896", "224 225 224 884736", "224 225 224 1146896 extra"})
+        reject(prefix + rest + "e 0 0 " + invalid + "\n");
+    constexpr uint64_t total = 254 * narrow + 2 * wide;
+    reject(text + "1 224 224 " + std::to_string(total + 1) + " 1146896 224\n" + second, 2);
+    require(parse(text + "1 224 224 " + std::to_string(total) + " 1146896 224\n" + second, 2) &&
+            cpu::expert_layout().total == total + 256 * narrow, "mixed-down variable layer counts");
+    require(parse(text), "mixed-down v8 layout");
+    auto layout = cpu::expert_layout();
+    require(layout.total == total && layout.fmt[0].bytes == narrow && layout.max_blob == wide &&
+            layout.blob_size(0, 0) == wide && layout.blob_size(0, 1) == narrow &&
+            layout.blob_offset(0, 16) == wide + 15 * narrow && layout.d_type(0, 16) == 225 &&
+            layout.blob_offset(0, 255) == total - narrow, "mixed-down packed offsets");
+
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        ("h64-down-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto full_prefix = header + marker + "0 224 224 0 1671216 224\n";
+    const std::string premium = "e 0 0 225 225 225 1671216\n";
+    reject(prefix + rest + premium);
+    reject(full_prefix + rest + first);
+    for (const char* invalid : {"225 224 225 1671216", "225 225 224 1671216", "224 225 225 1671216",
+                                "225 225 225 1146896", "224 225 224 1671216"})
+        reject(full_prefix + rest + "e 0 0 " + invalid + "\n");
+    auto three = rest;
+    const std::string plain = "e 0 2 224 224 224 884736\n";
+    three.replace(three.find(plain), plain.size(), "e 0 2 225 225 225 1671216\n");
+    require(parse(full_prefix + three + first), "three-tier v8 layout");
+    layout = cpu::expert_layout();
+    constexpr int full_start = wide + narrow;
+    require(layout.total == total + full - narrow && layout.max_blob == full && layout.fmt[0].bytes == narrow &&
+            layout.blob_size(0, 2) == full && layout.blob_offset(0, 2) == full_start &&
+            layout.blob_offset(0, 3) == full_start + full && layout.gu_type(0, 2) == 225 &&
+            layout.up_type(0, 2) == 225 && layout.d_type(0, 2) == 225, "three-tier packed offsets");
+    basalt::core::FileRange range(path.string(), 7, layout.total);
+    constexpr int down = 2 * packed;
+    std::vector<char> h64(narrow, 1), q4(wide, 1);
+    std::memcpy(q4.data() + down, "\0\0H64Q4D\0\0\0\0\0\0\0", 16);
+    std::vector<char> all_q4(full, 1);
+    std::memcpy(all_q4.data(), "\0\0H64Q4G\0\0\0\0\0\0\0", 16);
+    std::memcpy(all_q4.data() + q4_matrix, "\0\0H64Q4U\0\0\0\0\0\0\0", 16);
+    std::memcpy(all_q4.data() + 2 * q4_matrix, "\0\0H64Q4D\0\0\0\0\0\0\0", 16);
+    q4[wide - 34] = char(0xff);
+    q4[wide - 33] = char(0x6f);
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write("padding", 7);
+        for (int e = 0; e < 256; ++e) {
+            const auto& blob = e == 2 ? all_q4 : (e == 0 || e == 16 ? q4 : h64);
+            file.write(blob.data(), blob.size());
+        }
+        require(bool(file), "write mixed-down fixture");
+    }
+    auto valid = [&] { err.clear(); return basalt::core::validate_h64_experts(range, layout, err); };
+    if (!valid()) require(false, err);
+    layout.expert_off[0][1]++;
+    require(!valid(), "invalid expert offset");
+    layout.expert_off[0][1]--;
+    auto write = [&](int pos, unsigned bits) {
+        std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(range.offset + pos);
+        f.put(char(bits)).put(char(bits >> 8));
+        require(bool(f), "write mixed-down corruption");
+    };
+    for (int start : {0, q4_matrix, 2 * q4_matrix}) {
+        const int pos = full_start + start;
+        write(pos + 6, '4' | ((start == 0 ? 'U' : 'G') << 8));
+        require(!valid() && err.ends_with("byte " + std::to_string(pos)), "wrong Q4 matrix role");
+        write(pos + 6, '4' | (unsigned(all_q4[start + 7]) << 8));
+        for (int scale : {pos + 16, pos + q4_matrix - 34}) {
+            write(scale, 0x7000);
+            require(!valid() && err.ends_with("byte " + std::to_string(scale)), "unsafe full Q4 scale");
+            write(scale, 0x0101);
+        }
+    }
+    for (int pos : {down, down + 6, down + 14}) {
+        write(pos, 1);
+        require(!valid() && err.ends_with("byte " + std::to_string(down)), "invalid Q4 header");
+        write(pos, unsigned(q4[pos]) | (unsigned(q4[pos + 1]) << 8));
+    }
+    for (unsigned bits : {0u, 0x7000u, 0x8000u, 0x7c00u, 0x7e00u}) {
+        write(wide - 34, bits);
+        require(!valid() && err.ends_with("byte " + std::to_string(wide - 34)), "unsafe Q4 scale");
+    }
+    write(wide - 34, 0x6fff);
+    for (int pos : {0, down - 18, wide + down}) {
+        write(pos, 0x68d6);
+        require(!valid() && err.ends_with("byte " + std::to_string(pos)), "unsafe mixed H64 scale");
+        write(pos, 0x0101);
+    }
+    fs::remove(path);
+}
+
 void check_mixed_layout() {
     std::string err;
     const std::string header = "# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert 256)\n";
@@ -253,6 +421,19 @@ int main(int argc, char** argv) {
             !cpu::expert_layout_load_text(std::string(text.begin(), text.end()), 40, 256, error, hidden, ff))
             require(false, error);
         const auto& layout = cpu::expert_layout();
+        if (layout.version == 8) {
+            if (!basalt::core::validate_h64_experts(model.range("experts"), layout, error))
+                require(false, error);
+            int promoted = 0;
+            for (const auto& layer : layout.expert_d_type)
+                promoted += int(std::count(layer.begin(), layer.end(), basalt::kernels::kH64DownQ4));
+            int full = 0;
+            for (const auto& layer : layout.expert_gu_type)
+                full += int(std::count(layer.begin(), layer.end(), basalt::kernels::kH64DownQ4));
+            std::printf("Verified mixed v8 pack: %d H64, %d Q4 down only, %d full Q4, %llu expert bytes\n",
+                        40 * 256 - promoted, promoted - full, full, (unsigned long long) layout.total);
+            return 0;
+        }
         const auto promoted = std::count_if(layout.fmt.begin(), layout.fmt.end(),
                                             [](const auto& layer) { return layer.gu_type == 12; });
         require(promoted > 0 && promoted < 40 && layout.n_expert == 256, "expected mixed H64/Q4_K layers");
@@ -262,6 +443,8 @@ int main(int argc, char** argv) {
                     int(promoted), 40 - int(promoted), (unsigned long long) layout.total);
         return 0;
     }
+    check_q4_cpu_rows();
+    check_mixed_down();
     check_mixed_layout();
     check_layout();
     const auto& f = cpu::expert_layout().fmt.at(1);
@@ -433,6 +616,6 @@ int main(int argc, char** argv) {
             blob[i + 1] = hi;
         }
     }
-    std::printf("H64 and mixed H64/Q4_K v7 layouts, ranges, native F32 expert, batch invariance and scale checks passed\n");
+    std::printf("H64 v8 mixed-down and v7 H64/Q4_K layouts, ranges, native F32 expert, batch invariance and scale checks passed\n");
     return 0;
 }

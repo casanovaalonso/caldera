@@ -206,12 +206,46 @@ struct Row {
     }
 };
 
+// The loader validates the complete header and physical extent per expert.
+// Check the tag as well so a poisoned H64 scale alone cannot select Q4.
+constexpr unsigned q4_bytes = basalt::kernels::kH64Q4MatrixBytes;
+__device__ inline bool q4_matrix(const unsigned char* d, char tag) {
+    return !(d[0] | d[1]) && d[2] == 'H' && d[3] == '6' && d[4] == '4' &&
+           d[5] == 'Q' && d[6] == '4' && d[7] == tag;
+}
+
+__device__ inline const unsigned char* down_matrix(const unsigned char* blob) {
+    return blob + 2 * (q4_matrix(blob, 'G') ? q4_bytes : matrix_bytes);
+}
+
+template<unsigned width>
+__device__ inline Pair q4_pair(const unsigned char* d, unsigned row, unsigned pair) {
+    const auto* block = d + 16 + (row * (width / 64) + pair / 32) * 34;
+    const unsigned short bits = block[0] | (unsigned(block[1]) << 8);
+    const float scale = __half2float(__ushort_as_half(bits));
+    const int codes = block[2 + pair % 32];
+    return {scale * ((codes & 15) - 8), scale * ((codes >> 4) - 8)};
+}
+
+__device__ inline float q4_gu_dot(const unsigned char* matrix, unsigned row, const float* token) {
+    double sum = 0;
+    #pragma unroll
+    for (unsigned offset = 0; offset < hidden / 2; offset += groups * lanes) {
+        const unsigned i = offset + threadIdx.x;
+        const Pair w = q4_pair<hidden>(matrix, row, i);
+        sum += double(w.lo) * token[2*i];
+        sum += double(w.hi) * token[2*i+1];
+    }
+    return reduce_row(sum);
+}
+
 struct Plan {
     const Index* ptr;
     const int32_t* start;
     const int32_t* count;
     const int32_t* dst;
     const int32_t* tok;
+    const float* input;
 };
 
 template<bool gu, bool windows>
@@ -222,6 +256,15 @@ __device__ inline void grouped_stage(Plan p, const float* x, float* y) {
         if (first >= end) continue;
         const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
         if constexpr (gu) {
+            if (q4_matrix(blob, 'G')) {
+                for (int e = first; e < end; ++e) {
+                    const float* token = x + Index(p.tok[e]) * hidden;
+                    const float a = q4_gu_dot(blob, r, token);
+                    const float b = q4_gu_dot(blob + q4_bytes, r, token);
+                    if (threadIdx.x == 0) y[Index(e) * ff + r] = (a / (1.f + expf(-a))) * b;
+                }
+                continue;
+            }
             Row<hidden, windows> gate, up;
             gate.load(blob, r);
             up.load(blob + matrix_bytes, r);
@@ -232,8 +275,18 @@ __device__ inline void grouped_stage(Plan p, const float* x, float* y) {
                 if (threadIdx.x == 0) y[Index(e) * ff + r] = (a / (1.f + expf(-a))) * b;
             }
         } else {
+            const auto* d = down_matrix(blob);
+            if (q4_matrix(d, 'D')) {
+                const Pair w = q4_pair<ff>(d, r, threadIdx.x);
+                for (int e = first; e < end; ++e) {
+                    const float* a = x + Index(e) * ff + 2 * threadIdx.x;
+                    const float value = reduce_row(double(w.lo) * a[0] + double(w.hi) * a[1]);
+                    if (threadIdx.x == 0) y[Index(p.dst[e]) * hidden + r] = value;
+                }
+                continue;
+            }
             Row<ff, windows> down;
-            down.load(blob + 2 * matrix_bytes, r);
+            down.load(d, r);
             for (int e = first; e < end; ++e) {
                 const float value = down.dot(x + Index(e) * ff);
                 if (threadIdx.x == 0) y[Index(p.dst[e]) * hidden + r] = value;
@@ -251,8 +304,21 @@ template<bool gu>
 __global__ void dequant_kernel(const unsigned char* first, const unsigned char* up, uint16_t* dst) {
     constexpr unsigned width = gu ? hidden : ff;
     const unsigned r = blockIdx.x;
+    const auto* matrix = gu && (r & 1) ? up : first;
+    const unsigned src_row = gu ? r / 2 : r;
+    if (q4_matrix(matrix, gu ? ((r & 1) ? 'U' : 'G') : 'D')) {
+        #pragma unroll
+        for (unsigned offset = 0; offset < width / 2; offset += groups * lanes) {
+            const unsigned i = offset + threadIdx.x;
+            const Pair w = q4_pair<width>(matrix, src_row, i);
+            const unsigned col = r * width + 2 * i;
+            dst[col] = __half_as_ushort(__float2half_rn(w.lo));
+            dst[col + 1] = __half_as_ushort(__float2half_rn(w.hi));
+        }
+        return;
+    }
     Row<width> row;
-    row.load(gu && (r & 1) ? up : first, gu ? r / 2 : r);
+    row.load(matrix, src_row);
     row.store(dst + r * width);
 }
 } // namespace
@@ -277,10 +343,10 @@ static hipError_t dispatch(int variant, const basalt::kernels::NativeExpertLayou
         return hipErrorInvalidValue;
     if (grid_groups <= 0 || grid_groups > cap_groups) grid_groups = cap_groups;
     const unsigned gy = grid_groups > 65535 ? 65535u : static_cast<unsigned>(grid_groups);
-    const Plan p{grp_ptr, grp_start, n_groups, ent_dst, ent_tok};
     auto* h = static_cast<float*>(scratch);
     auto s = static_cast<hipStream_t>(stream);
     const auto* input = static_cast<const float*>(x);
+    const Plan p{grp_ptr, grp_start, n_groups, ent_dst, ent_tok, input};
     if (variant < 2) {
         if (variant == 0) {
             grouped_kernel<true, false><<<dim3(ff, gy), groups * lanes, 0, s>>>(p, input, h);

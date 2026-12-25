@@ -12,15 +12,97 @@ inline bool has_h64_experts(const kernels::cpu::ExpertLayout& layout) {
         [](const auto& f) { return f.gu_type == kernels::kTrellisH64; });
 }
 
+// Validate a contiguous group of whole experts at a time. Each Q4 matrix header
+// must match all 16 bytes, including the reserved bytes.
+inline bool validate_h64_mixed_down(const FileRange& range, const kernels::cpu::ExpertLayout& layout,
+                                    std::string& err) {
+    constexpr int batch = 16;
+    constexpr int count = 256;
+    constexpr size_t matrix = kernels::kH64MatrixBytes;
+    constexpr size_t q4_matrix = kernels::kH64Q4MatrixBytes;
+    std::vector<uint8_t> data(batch * kernels::kH64FullQ4BlobBytes);
+    uint64_t pos = 0;
+    for (int64_t l = 0; l < layout.n_layers; ++l) {
+        const auto& f = layout.fmt[size_t(l)];
+        auto complete = [l](const auto& rows) {
+            return size_t(l) < rows.size() && rows[size_t(l)].size() == count;
+        };
+        const auto slot = layout.blob_bytes(l);
+        if (layout.n_expert != count || layout.layer_offset(l) != pos ||
+            (slot != kernels::kH64MixedBlobBytes && slot != kernels::kH64FullQ4BlobBytes) ||
+            f.gu_type != kernels::kTrellisH64 || f.up_type != f.gu_type || f.d_type != f.gu_type ||
+            f.bytes != 3 * matrix || f.down_off != 2 * matrix || f.up_off != matrix ||
+            !complete(layout.expert_bytes) || !complete(layout.expert_off) || !complete(layout.expert_gu_type) ||
+            !complete(layout.expert_up_type) || !complete(layout.expert_d_type)) {
+            err = "mixed H64: invalid layer " + std::to_string(l);
+            return false;
+        }
+        bool has_full = false;
+        for (int first = 0; first < count; first += batch) {
+            const uint64_t start = pos;
+            for (int e = first; e < first + batch; ++e) {
+                const auto bytes = layout.blob_size(l, e);
+                const auto expected = kernels::h64_v8_blob_bytes(layout.gu_type(l, e), layout.d_type(l, e),
+                                                                 layout.up_type(l, e));
+                has_full |= expected == kernels::kH64FullQ4BlobBytes;
+                if (!expected || bytes != expected || bytes > slot || layout.blob_offset(l, e) != pos ||
+                    bytes > layout.total - pos) {
+                    err = "mixed H64: invalid expert at byte " + std::to_string(pos);
+                    return false;
+                }
+                pos += bytes;
+            }
+            if (!read_range_at(range, start, data.data(), pos - start, err)) return false;
+            for (int e = first; e < first + batch; ++e) {
+                const uint64_t offset = layout.blob_offset(l, e);
+                const auto* p = data.data() + (offset - start);
+                auto scales = [&](size_t begin, size_t end, size_t stride, unsigned limit) {
+                    for (size_t j = begin; j < end; j += stride) {
+                        const unsigned d = p[j] | (unsigned(p[j + 1]) << 8);
+                        if (!d || d > limit) {
+                            err = "mixed H64: invalid or unsafe FP16 scale at byte " + std::to_string(offset + j);
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                auto q4 = [&](size_t begin, const unsigned char (&header)[16]) {
+                    if (!std::equal(header, header + sizeof(header), p + begin)) {
+                        err = "mixed H64: invalid Q4 header at byte " + std::to_string(offset + begin);
+                        return false;
+                    }
+                    return scales(begin + sizeof(header), begin + q4_matrix, 34, kernels::kH64DownQ4MaxScale);
+                };
+                if (layout.gu_type(l, e) == kernels::kH64DownQ4) {
+                    if (!q4(0, kernels::kH64GateQ4Header) || !q4(q4_matrix, kernels::kH64UpQ4Header) ||
+                        !q4(2 * q4_matrix, kernels::kH64DownQ4Header)) return false;
+                } else if (layout.d_type(l, e) == kernels::kH64DownQ4) {
+                    if (!scales(0, 2 * matrix, 18, kernels::kTrellisH64MaxScale) ||
+                        !q4(2 * matrix, kernels::kH64DownQ4Header)) return false;
+                } else if (!scales(0, 3 * matrix, 18, kernels::kTrellisH64MaxScale)) return false;
+            }
+        }
+        if (!has_full && slot == kernels::kH64FullQ4BlobBytes) {
+            err = "mixed H64: full Q4 slot without a full Q4 expert";
+            return false;
+        }
+    }
+    if (pos == layout.total) return true;
+    err = "mixed H64: unclaimed bytes in expert section";
+    return false;
+}
+
 // Check the section before resident or streamed expert addresses become visible.
 // The bounded pass also catches bad scales in experts never selected by a smoke test.
 inline bool validate_h64_experts(const FileRange& range, const kernels::cpu::ExpertLayout& layout, std::string& err) {
-    if (!layout.total || range.bytes != layout.total || layout.version != 7 || !has_h64_experts(layout) ||
+    if (!layout.total || range.bytes != layout.total || (layout.version != 7 && layout.version != 8) ||
+        !has_h64_experts(layout) ||
         layout.n_layers != int64_t(layout.fmt.size()) || layout.offset.size() != layout.fmt.size() ||
         layout.bytes.size() != layout.fmt.size() || layout.n_expert <= 0) {
         err = "circular H64: expert section size does not match the layout";
         return false;
     }
+    if (layout.version == 8) return validate_h64_mixed_down(range, layout, err);
     constexpr uint64_t chunk = 18ull << 19;  // whole 18-byte H64 and 144-byte Q4_K blocks
     std::vector<uint8_t> data(static_cast<size_t>(std::min(chunk, layout.total)));
     auto fp16 = [&](size_t j) { return data[j] | (unsigned(data[j + 1]) << 8); };

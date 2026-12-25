@@ -138,7 +138,19 @@ int run_decode_bench(const cpu::NativeFmt& f, bool timed, const char* path, cons
         basalt::core::FileRange layer(path);
         layer.bytes = layer.size();
         std::string err;
-        if (!basalt::core::validate_h64_experts(layer, 256 * f.bytes, err)) require(false, err.c_str());
+        // A raw bank is exactly one uniform layer. Validate the same geometry
+        // and scales as the production reader before loading the sampled routes.
+        cpu::ExpertLayout bank;
+        bank.native = true;
+        bank.version = 7;
+        bank.n_layers = 1;
+        bank.n_expert = 256;
+        bank.fmt = {f};
+        bank.offset = {0};
+        bank.bytes = {f.bytes};
+        bank.max_blob = f.bytes;
+        bank.total = 256 * f.bytes;
+        if (!basalt::core::validate_h64_experts(layer, bank, err)) require(false, err.c_str());
         for (int i = 0; i < routes; ++i)
             if (!basalt::core::read_range_at(layer, selected[i]*f.bytes,
                     blobs.data() + i*f.bytes, f.bytes, err)) require(false, err.c_str());

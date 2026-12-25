@@ -403,6 +403,120 @@ int main(int argc, char** argv) {
         if (grid > 0) require(!std::memcmp(baseline.data(), actual.data(), actual.size() * sizeof(float)),
                               "grid stride changed output");
     }
+    // Split the first group across full Q4 and H64 with Q4 down. The last
+    // group keeps its H64 weights, token indices and destinations.
+    if (!fixture) {
+        constexpr int header = 16, block = 34;
+        std::vector<uint8_t> mixed(2 * packed + header + matrix / 64 * block);
+        std::copy_n(blobs.data() + f.bytes, 2 * packed, mixed.data());
+        constexpr int wide = header + matrix / 64 * block;
+        std::vector<uint8_t> full(3 * wide);
+        auto make_q4 = [&](uint8_t* d, const char* tag) {
+            std::memcpy(d + 2, tag, 6);
+            std::vector<float> values(matrix);
+            for (int b = 0; b < matrix / 64; ++b) {
+                auto* src = d + header + b * block;
+                const uint16_t bits = 0x1400 + random() % 0x800;
+                std::memcpy(src, &bits, sizeof(bits));
+                const float scale = ggml_fp16_to_fp32(bits);
+                for (int j = 0; j < 64; ++j) {
+                    const int code = random() & 15;
+                    src[2 + j/2] |= code << (4 * (j & 1));
+                    values[64*b + j] = scale * (code - 8);
+                }
+            }
+            return values;
+        };
+        const auto dense = make_q4(mixed.data() + 2 * packed, "H64Q4D");
+        const auto gate = make_q4(full.data(), "H64Q4G");
+        const auto up = make_q4(full.data() + wide, "H64Q4U");
+        const auto down = make_q4(full.data() + 2 * wide, "H64Q4D");
+        Device<uint8_t> q4(mixed.size());
+        q4.upload(mixed.data());
+        Device<uint16_t> half(matrix);
+        check(trellis_h64::dequant_down_f16(q4.p + 2 * packed, matrix, half.p, nullptr));
+        std::vector<uint16_t> prompt(matrix);
+        half.read(prompt.data());
+        for (int i = 0; i < matrix; ++i)
+            require(prompt[i] == ggml_fp32_to_fp16(dense[i]), "Q4 prompt FP16 mismatch");
+
+        Device<uint8_t> all_q4(full.size());
+        all_q4.upload(full.data());
+        Device<uint16_t> fp16(3 * matrix);
+        check(trellis_h64::dequant_gu_f16(all_q4.p, all_q4.p + wide, ff, hidden, fp16.p, nullptr));
+        check(trellis_h64::dequant_down_f16(all_q4.p + 2 * wide, matrix, fp16.p + 2 * matrix, nullptr));
+        prompt.resize(3 * matrix);
+        fp16.read(prompt.data());
+        for (int i = 0; i < matrix; ++i) {
+            const int j = 2 * (i / hidden) * hidden + i % hidden;
+            require(prompt[j] == ggml_fp32_to_fp16(gate[i]) &&
+                    prompt[j + hidden] == ggml_fp32_to_fp16(up[i]) &&
+                    prompt[2 * matrix + i] == ggml_fp32_to_fp16(down[i]), "full Q4 prompt FP16 mismatch");
+        }
+
+        const int32_t split[cap_groups + 1] = {1, 2, 4, 6, -1, -1};
+        starts.upload(split);
+        std::vector<float> expected = out, expected_mid = mid;
+        for (int e = split[0]; e < split[1]; ++e) {
+            for (int r = 0; r < ff; ++r) {
+                double a = 0, b = 0;
+                for (int j = 0; j < hidden; ++j) {
+                    const double v = x[tok[e] * hidden + j];
+                    a += gate[r * hidden + j] * v;
+                    b += up[r * hidden + j] * v;
+                }
+                expected_mid[e * ff + r] = float(a / (1 + std::exp(-a)) * b);
+            }
+        }
+        for (int e = start[0]; e < start[1]; ++e) {
+            for (int r = 0; r < hidden; ++r) {
+                double sum = 0;
+                for (int j = 0; j < ff; ++j)
+                    sum += double((e < split[1] ? down : dense)[r * ff + j]) * expected_mid[e * ff + j];
+                expected[dst[e] * hidden + r] = float(sum);
+            }
+        }
+        const unsigned long long mixed_ptr[cap_groups] = {
+            reinterpret_cast<uintptr_t>(all_q4.p), reinterpret_cast<uintptr_t>(q4.p), ptr[2]};
+        addresses.upload(mixed_ptr);
+        std::vector<float> single_grid;
+        for (int grid : {1, cap_groups}) {
+            output.upload(empty.data());
+            scratch.upload(empty_mid.data(), empty_mid.size());
+            check(launch(grid));
+            output.read(actual.data());
+            scratch.read(actual_mid.data(), actual_mid.size());
+            compare("mixed Q4 SwiGLU", expected_mid, actual_mid);
+            compare("mixed Q4 down", expected, actual);
+            for (int e = start[2]; e < start[3]; ++e) {
+                const int offset = dst[e] * hidden;
+                require(!std::memcmp(actual.data() + offset, baseline.data() + offset, hidden * sizeof(float)),
+                        "Q4 neighbor changed H64 output");
+            }
+            if (grid == 1) single_grid = actual;
+            else require(!std::memcmp(actual.data(), single_grid.data(), actual.size() * sizeof(float)),
+                         "grid stride changed mixed down output");
+        }
+#ifdef BASALT_H64_DIAGNOSTICS
+        if (decode_check) {
+            for (int v = 0; v < variants; ++v) {
+                output.upload(empty.data());
+                scratch.upload(empty_mid.data(), empty_mid.size());
+                const auto status = trellis_h64::expert_grouped_variant(v, L, addresses.p, starts.p,
+                    count.p, destinations.p, ids.p, cap_groups, cap_entries, input.p, scratch.p,
+                    output.p, nullptr, 1);
+                if (v == 3 && status == hipErrorNotSupported) continue;
+                check(status);
+                output.read(actual.data());
+                scratch.read(actual_mid.data(), actual_mid.size());
+                compare("variant mixed Q4 SwiGLU", expected_mid, actual_mid);
+                compare("variant mixed Q4 down", expected, actual);
+            }
+        }
+#endif
+        addresses.upload(ptr);
+        starts.upload(start);
+    }
 #ifdef BASALT_H64_DIAGNOSTICS
     if (decode_check) {
         std::vector<float> control_mid, control_out;

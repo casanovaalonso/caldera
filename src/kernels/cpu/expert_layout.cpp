@@ -186,11 +186,13 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     std::vector<ELine> elines;
     std::string line;
     int headers = 0, markers = 0;
-    bool circular = false, q4_k = false, seen_layer = false;
+    bool circular = false, q4_k = false, seen_layer = false, mixed_down = false;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.starts_with("# format trellis-h64")) {
-            if (line != kTrellisH64Marker || ++markers != 1 || L.version != 7 || seen_layer) {
+            mixed_down = line == kH64MixedDownMarker;
+            if ((!mixed_down && line != kTrellisH64Marker) || ++markers != 1 ||
+                L.version != (mixed_down ? 8 : 7) || seen_layer || !elines.empty()) {
                 err = "expert layout: invalid circular H64 version or codebook";
                 return false;
             }
@@ -232,8 +234,16 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                 err = "expert layout: a per-expert line out of range: " + line;
                 return false;
             }
-            if (gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64) {
-                err = "expert layout: circular H64 requires uniform v7 layers";
+            if (mixed_down) {
+                const auto expected = h64_v8_blob_bytes(int(gt), int(dt), int(ut));
+                if (!expected || blob != expected || e >= 256 || L.offset[size_t(l)] == ~0ull ||
+                    !(ss >> std::ws).eof()) {
+                    err = "expert layout: invalid mixed H64 expert: " + line;
+                    return false;
+                }
+            } else if (gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64 ||
+                       gt == kH64DownQ4 || dt == kH64DownQ4 || ut == kH64DownQ4) {
+                err = "expert layout: per-expert H64 requires the mixed-down v8 marker";
                 return false;
             }
             elines.push_back({l, e, (int) gt, (int) dt, (int) ut, blob});
@@ -247,6 +257,11 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             return false;
         }
         seen_layer = true;
+        if (gt == kH64DownQ4 || dt == kH64DownQ4 || ut == kH64DownQ4 ||
+            (mixed_down && (gt != kTrellisH64 || (blob != kH64MixedBlobBytes && blob != kH64FullQ4BlobBytes)))) {
+            err = "expert layout: invalid H64 layer types or slot size: " + line;
+            return false;
+        }
         // An input offset must never look like an unset slot to the duplicate check.
         if (off == UINT64_MAX) {
             err = "expert layout: invalid offset for layer " + std::to_string(l);
@@ -266,9 +281,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             err = "expert layout: rebuild the HIP engine with BASALT_H64_TABLE for circular H64";
             return false;
 #else
-            if (gt != kTrellisH64 || dt != gt || ut != gt || markers != 1 || L.version != 7 ||
+            if (gt != kTrellisH64 || dt != gt || ut != gt || markers != 1 || L.version != (mixed_down ? 8 : 7) ||
                 !(ss >> std::ws).eof()) {
-                err = "expert layout: expected a marked v7 circular H64 gate/up/down layer";
+                err = "expert layout: expected a marked circular H64 gate/up/down layer";
                 return false;
             }
             circular = true;
@@ -294,7 +309,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         return false;
     }
     if (circular || markers) {
-        if (!circular || L.version != 7 || headers != 1 || !elines.empty() || L.n_expert != n_expert) {
+        if (!circular || headers != 1 || L.n_expert != n_expert ||
+            (mixed_down ? (L.version != 8 || L.n_expert != 256) : (L.version != 7 || !elines.empty()))) {
             err = "expert layout: inconsistent circular H64 metadata";
             return false;
         }
@@ -316,6 +332,10 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         L.expert_up_type.resize((size_t) n_layers);
     }
     for (int64_t l = 0; l < n_layers; ++l) {
+        if (mixed_down && !has_e[size_t(l)]) {
+            err = "expert layout: missing mixed H64 experts in layer " + std::to_string(l);
+            return false;
+        }
         if (!has_e[(size_t) l]) {
             if (L.offset[(size_t) l] != ~0ull && L.fmt[(size_t) l].bytes != L.bytes[(size_t) l]) {
                 err = "expert layout: layer " + std::to_string(l) + " blob is " + std::to_string(L.bytes[(size_t) l]) +
@@ -334,7 +354,7 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         uint64_t max_seen = 0;
         for (const ELine& x : elines) {
             if (x.layer != l) continue;
-            if (seen[(size_t) x.expert]) {
+            if (x.expert >= L.n_expert || seen[(size_t) x.expert]) {
                 err = "expert layout: duplicate expert " + std::to_string(x.expert) + " in layer " + std::to_string(l);
                 return false;
             }
@@ -363,7 +383,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                 return false;
             }
         }
-        if (max_seen != L.bytes[(size_t) l]) {
+        // A down-only layout reserves a fixed maximum even on layers with no Q4 experts.
+        if (max_seen != L.bytes[size_t(l)] && !(mixed_down && L.bytes[size_t(l)] == kH64MixedBlobBytes)) {
             err = "expert layout: layer " + std::to_string(l) + " slot is " + std::to_string(L.bytes[(size_t) l]) +
                   " B but its widest expert is " + std::to_string(max_seen) + " B";
             return false;

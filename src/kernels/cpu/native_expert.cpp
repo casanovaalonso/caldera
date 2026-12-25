@@ -66,6 +66,23 @@ void h64_decode_row(const uint8_t* src, float (&row)[Width]) {
 }
 
 template<unsigned Width>
+void h64_matrix_row(int type, const uint8_t* matrix, size_t stride, int r, float (&row)[Width]) {
+    const auto* src = matrix + size_t(r) * stride;
+    if (type == kTrellisH64) {
+        h64_decode_row(src, row);
+        return;
+    }
+    src += sizeof(kH64DownQ4Header);
+    for (unsigned b = 0; b < Width / 64; ++b, src += 34) {
+        const float scale = ggml_fp16_to_fp32(uint16_t(src[0] | (src[1] << 8)));
+        for (unsigned j = 0; j < 32; ++j) {
+            row[64 * b + 2 * j] = scale * ((src[2 + j] & 15) - 8);
+            row[64 * b + 2 * j + 1] = scale * ((src[2 + j] >> 4) - 8);
+        }
+    }
+}
+
+template<unsigned Width>
 float h64_dot(const float (&row)[Width], const void* act) {
     const auto* x = static_cast<const float*>(act);
     double sum = 0.;
@@ -239,22 +256,26 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
 #if defined(BASALT_TRELLIS_H64)
-    if (gu_type == kTrellisH64 || up_type == kTrellisH64 || d_type == kTrellisH64) {
-        if (gu_type != kTrellisH64 || d_type != kTrellisH64 || (up_type != -1 && up_type != kTrellisH64) ||
-            n_embd != 2048 || n_ff != 512 || swiglu_limit != 0.f) {
-            err = "native experts: circular H64 requires H64 gate/up/down, 2048 x 512 and plain SwiGLU";
+    if (gu_type == kTrellisH64 || up_type == kTrellisH64 || d_type == kTrellisH64 ||
+        gu_type == kH64DownQ4 || up_type == kH64DownQ4 || d_type == kH64DownQ4) {
+        const int up = up_type == -1 ? gu_type : up_type;
+        const auto bytes = h64_v8_blob_bytes(gu_type, d_type, up);
+        if (!bytes || n_embd != 2048 || n_ff != 512 || swiglu_limit != 0.f) {
+            err = "native experts: invalid H64/Q4 geometry or projection types";
             return false;
         }
         f = NativeFmt{};
-        f.gu_type = f.up_type = f.d_type = kTrellisH64;
+        f.gu_type = f.up_type = gu_type;
+        f.d_type = d_type;
         f.gu_act = f.d_act = kNativeActF32;
         f.n_embd = n_embd;
         f.n_ff = f.n_ffk = n_ff;
-        f.gu_row = f.up_row = size_t(n_embd / 64) * 18;
-        f.d_row = size_t(n_ff / 64) * 18;
-        f.up_off = f.gu_row * size_t(n_ff);
+        f.gu_row = f.up_row = size_t(n_embd / 64) * (gu_type == kH64DownQ4 ? 34 : 18);
+        f.d_row = size_t(n_ff / 64) * (d_type == kH64DownQ4 ? 34 : 18);
+        // Offsets always point to the beginning of a matrix, including its optional header.
+        f.up_off = gu_type == kH64DownQ4 ? kH64Q4MatrixBytes : kH64MatrixBytes;
         f.down_off = 2 * f.up_off;
-        f.bytes = f.down_off + f.d_row * size_t(n_embd);
+        f.bytes = bytes;
         f.act_bytes = sizeof(float) * size_t(n_embd);
         f.h_bytes = sizeof(float) * size_t(n_ff);
         return true;
@@ -446,7 +467,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
 #if defined(BASALT_TRELLIS_H64)
-    if (f.gu_type == kTrellisH64) {
+    if (f.gu_type == kTrellisH64 || f.gu_type == kH64DownQ4) {
         if (f.relu2_cap != 0.f || f.gate_softcap != 0.f || f.up_softcap != 0.f || f.swiglu_limit != 0.f || f.gelu) {
             basalt::log::error("basalt", "native_gu_rows: circular H64 requires plain SwiGLU");
             std::abort();
@@ -454,8 +475,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         if (nt <= 0) return;
         float gate[2048], up[2048];
         for (int r = r0; r < r1; ++r) {
-            h64_decode_row(blob + size_t(r) * f.gu_row, gate);
-            h64_decode_row(blob + f.up_off + size_t(r) * f.up_row, up);
+            h64_matrix_row(f.gu_type, blob, f.gu_row, r, gate);
+            h64_matrix_row(f.up_type, blob + f.up_off, f.up_row, r, up);
             for (int t = 0; t < nt; ++t) ff[t][r] = swiglu({}, h64_dot(gate, act[t]), h64_dot(up, act[t]));
         }
         return;
@@ -597,11 +618,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
 #if defined(BASALT_TRELLIS_H64)
-    if (f.d_type == kTrellisH64) {
+    if (f.d_type == kTrellisH64 || f.d_type == kH64DownQ4) {
         if (nt <= 0) return;
         float down[512];
         for (int r = r0; r < r1; ++r) {
-            h64_decode_row(blob + f.down_off + size_t(r) * f.d_row, down);
+            h64_matrix_row(f.d_type, blob + f.down_off, f.d_row, r, down);
             for (int t = 0; t < nt; ++t) out[t][r] = h64_dot(down, hq[t]);
         }
         return;

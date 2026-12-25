@@ -71,6 +71,7 @@ std::string ud_tag(const core::Json& meta) {
 // types share the experts and no one type names the pack: its quant is the UD tag in its name, and a mix whose name
 // carries no tag falls back to the majority type, or stays unnamed when no type holds the majority.
 std::string experts_quant(const std::string& layout, const core::Json& meta) {
+    if (layout.find(kernels::kH64MixedDownMarker) != std::string::npos) return "Trellis-H64-Mixed-Down";
     std::map<std::string, uint64_t> bytes;
     std::istringstream in(layout);
     for (std::string line; std::getline(in, line);) {

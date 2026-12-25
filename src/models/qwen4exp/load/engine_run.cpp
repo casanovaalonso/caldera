@@ -352,9 +352,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the prompt path's fp16 buffer unwritten.
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (basalt::core::has_h64_experts(lay)) {
-            if (lay.version != 7 || lay.n_layers != 40 || lay.n_expert != 256 ||
+            if ((lay.version != 7 && lay.version != 8) || lay.n_layers != 40 || lay.n_expert != 256 ||
                 g0.n_embd != 2048 || g0.n_ff != 512)
-                return fatal_start_error("circular H64 requires the Qwen4-35B-A3B v7 expert layout");
+                return fatal_start_error("circular H64 requires the Qwen4-35B-A3B v7 or mixed-down v8 expert layout");
             if (o.peer_device >= 1 || split_mode)
                 return fatal_start_error("circular H64 currently requires single-GPU placement");
             if (!basalt::core::validate_h64_experts(srcs.experts, lay, err))
@@ -379,7 +379,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               basalt::ggml_type_name((uint32_t) f.d_type), f.gu_type, f.up_type, f.d_type);
                 return fatal_start_error(msg);
             }
-            if (lay.has_per_expert(l)) {
+            // The checked H64 v8 section binds each variant to its own payload length and header.
+            if (lay.has_per_expert(l) && f.gu_type != basalt::kernels::kTrellisH64) {
                 // v8: per-expert mixed rates in qwen4exp require all experts on that layer to be STQ-PAIR1
                 // (covered by exl3_expert_grouped_v8_dev) or uniform plain types matching the layer line.
                 for (int64_t e = 0; e < lay.n_expert; ++e) {
