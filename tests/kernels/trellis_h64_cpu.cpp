@@ -165,6 +165,9 @@ void check_mixed_layout() {
     require(parse(header + marker + "0 224 224 0 884736 224\n1 12 12 226492416 1769472 12\n", 2),
             "valid H64/Q4_K");
     require(!parse(header + marker + q, 1), "marker without H64");
+    // The unset offset sentinel must not let a second row hide the only H64 layer.
+    require(!parse(header + marker + "0 224 224 18446744073709551615 884736 224\n" + q, 1),
+            "duplicate layer using the unset offset");
     require(!parse(header + q + h, 2), "missing marker");
     require(!parse(header + q + marker + h, 2), "late marker");
     require(!parse(header + marker + "0 224 224 0 884736 224\n1 8 8 226492416 3342336 8\n", 2),

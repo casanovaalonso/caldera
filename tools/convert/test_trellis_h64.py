@@ -79,6 +79,15 @@ class H64PackTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "base header"):
             h.build_pack(self.base, self.root, self.out)
 
+    def test_manifest_rejects_duplicate_bindings(self):
+        self.write_layer(0, b"")
+        raw = self.manifest.read_text(encoding="utf-8")
+        for bad in ('{"format": "other", ' + raw[1:],
+                    raw.replace('"layers": {', '"layers": {"0": "wrong", ')):
+            self.manifest.write_text(bad, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+                h.read_manifest(self.root, 0)
+
     def test_manifest(self):
         self.write_layer(0, b"")
         h.read_manifest(self.root, 0)

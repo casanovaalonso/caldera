@@ -247,6 +247,11 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             return false;
         }
         seen_layer = true;
+        // An input offset must never look like an unset slot to the duplicate check.
+        if (off == UINT64_MAX) {
+            err = "expert layout: invalid offset for layer " + std::to_string(l);
+            return false;
+        }
         if (L.offset[(size_t) l] != ~0ull) {
             err = "expert layout: duplicate layer " + std::to_string(l);
             return false;

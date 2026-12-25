@@ -42,8 +42,17 @@ def layout_text(layer_count: int | None = None) -> bytes:
                              for i in range(layer_count))).encode()
 
 
+def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 def read_manifest(source: Path, check_layer: int | None = None, base: Path | None = None) -> dict[str, str]:
-    data = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
+    data = json.loads((source / "manifest.json").read_bytes(), object_pairs_hook=_unique_object)
     if not isinstance(data, dict) or data.get("format") != FORMAT or data.get("table_sha256") != TABLE_SHA256:
         raise ValueError(f"expected {FORMAT} and its pinned table_sha256")
     expected = data.get("base_header_sha256")
@@ -140,7 +149,9 @@ def build_pack(base: Path, source: Path, out: Path) -> None:
     for name in ("meta", "experts.layout"):
         if not mf.verify(name):
             raise ValueError(f"{base}: {name} SHA-256 mismatch")
-    meta = json.loads(mf.read("meta"))
+    meta = json.loads(mf.read("meta"), object_pairs_hook=_unique_object)
+    if not isinstance(meta, dict):
+        raise ValueError("expected base metadata object")
     tensors = meta.get("tensors")
     if not isinstance(tensors, dict) or not {"token_embd.weight", "per_layer_token_embd.weight"} <= tensors.keys():
         raise ValueError("missing Qwen4 embedding tensors")

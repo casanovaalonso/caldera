@@ -1367,6 +1367,8 @@ if(BUILD_TESTING)
   add_executable(layout_check_test tests/core/layout_check_test.cpp)
   target_link_libraries(layout_check_test PRIVATE model_qwen4exp_engine core)
   basalt_cpu_test(NAME layout_check_test COMMAND layout_check_test)
+  endif()
+  if(BASALT_MODEL_QWEN4EXP AND (BASALT_BACKEND STREQUAL "CUDA" OR BASALT_BACKEND STREQUAL "HIP"))
   # the expert layout text: real models' layouts and the refusals
   add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
   target_link_libraries(expert_layout_test PRIVATE model_qwen4exp_engine)
