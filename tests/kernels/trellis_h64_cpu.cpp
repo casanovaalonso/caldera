@@ -614,7 +614,7 @@ int main(int argc, char** argv) {
         for (int nt : {1, tokens}) {
             auto run = [&](bool trial) {
                 if (trial) {
-                    h64_trial::expert(blob.data(), a.data(), trial_h.data(), trial_y.data(), nt);
+                    h64_trial::expert(f, blob.data(), a.data(), trial_h.data(), trial_y.data(), nt);
                 } else {
                     cpu::native_gu_rows(f, blob.data(), act, nt, mid, 0, ff);
                     const void* direct[tokens];
@@ -631,7 +631,7 @@ int main(int argc, char** argv) {
             run(false);
             // Even in an opt-in build, compare native outputs to the portable
             // decoder, with the same ordered double dot and SwiGLU rounding.
-            h64_trial::expert(blob.data(), a.data(), trial_h.data(), trial_y.data(), nt, false);
+            h64_trial::expert(f, blob.data(), a.data(), trial_h.data(), trial_y.data(), nt, false);
             require(!std::memcmp(h.data(), trial_h.data(), nt * ff * sizeof(float)) &&
                     !std::memcmp(y.data(), trial_y.data(), nt * hidden * sizeof(float)),
                     "native and portable H64 outputs differ");

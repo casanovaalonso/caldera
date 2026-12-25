@@ -64,13 +64,4 @@ void expert(const basalt::kernels::cpu::NativeFmt& f, const uint8_t* blob, const
     }
 }
 
-void expert(const uint8_t* blob, const float* x, float* mid, float* y, int nt, bool avx2 = true) {
-    basalt::kernels::cpu::NativeFmt f{};
-    f.gu_type = f.up_type = f.d_type = basalt::kernels::kTrellisH64;
-    f.gu_row = f.up_row = 576;
-    f.d_row = 144;
-    f.up_off = 294912;
-    f.down_off = 2 * f.up_off;
-    expert(f, blob, x, mid, y, nt, avx2);
-}
 } // namespace h64_trial

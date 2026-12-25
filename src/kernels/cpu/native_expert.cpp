@@ -17,7 +17,6 @@
 #if defined(BASALT_TRELLIS_H64)
 #include "basalt/kernels/trellis_h64.hpp"
 #include "basalt/kernels/cpu/trellis_h64.hpp"
-#include "basalt/log.hpp"
 #endif
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
