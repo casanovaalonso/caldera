@@ -3,6 +3,7 @@
 // mapping, so the cache's estimate charges these bytes at the rate a probe measures.
 
 #include "basalt/core/exact_slots.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/program/conv_cache.hpp"
 
 #include <algorithm>
@@ -138,34 +139,50 @@ inline int64_t max_auto_prefill_chunk(size_t card_count, bool experts_in_vram, b
 /// Extra physical RAM and OS commit margin preserved when auto-selecting in-memory PLE storage on an integrated GPU.
 inline constexpr uint64_t kAutoPleMarginBytes = 6ull << 30;
 
-/// Inputs deciding whether an omitted --ple-io flag switches to in-memory storage on an integrated GPU.
-struct AutoPleInputs {
+enum class PleRequest { Auto, Direct, Ram };
+enum class PlePlan { Direct, Ram, ShortRam, ShortCommit };
+
+struct PleInputs {
+    PleRequest request = PleRequest::Auto;
     bool integrated = false;
-    bool ple_io_given = false;
     uint64_t table_bytes = 0;
     uint64_t expert_bytes = 0;
     uint64_t carveout_free = 0;
-    uint64_t ram_available = 0;
+    std::optional<uint64_t> ram_available;
     std::optional<uint64_t> commit_available;
     uint64_t ram_reserve = 0;
-    uint64_t margin_bytes = kAutoPleMarginBytes;
+
+    uint64_t host_experts() const {
+        return integrated && expert_bytes > carveout_free ? expert_bytes - carveout_free : 0;
+    }
+    uint64_t commit_experts() const { return integrated ? expert_bytes : 0; }
+    uint64_t margin() const {
+        if (integrated && request == PleRequest::Auto) return kAutoPleMarginBytes;
+        return ram_reserve ? core::kPostPlanHostBytes : 0;
+    }
 };
 
-inline bool auto_ple_in_ram(const AutoPleInputs& in) {
-    if (!in.integrated || in.ple_io_given || in.table_bytes == 0 || in.ram_available == 0) return false;
-    auto fits = [](uint64_t avail, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-        for (uint64_t part : {a, b, c, d}) {
+/// One decision before the table is allocated. Explicit RAM never silently switches to direct I/O.
+/// Keep the RAM tier's post-load allowance separate so even a very large reserve cannot wrap.
+inline PlePlan plan_ple(const PleInputs& in) {
+    if (in.request == PleRequest::Direct) return PlePlan::Direct;
+    const bool automatic = in.request == PleRequest::Auto;
+    if (!in.table_bytes) return automatic ? PlePlan::Direct : PlePlan::Ram;  // loader diagnoses invalid geometry
+    if (automatic && (!in.ram_available || (!in.integrated && *in.ram_available < (96ull << 30))))
+        return PlePlan::Direct;
+
+    const auto fits = [&](uint64_t avail, uint64_t extra) {
+        for (uint64_t part : {in.table_bytes, extra, in.ram_reserve, in.margin()}) {
             if (avail < part) return false;
             avail -= part;
         }
         return true;
     };
-    const uint64_t host_experts = in.expert_bytes > in.carveout_free ? in.expert_bytes - in.carveout_free : 0;
-    if (!fits(in.ram_available, in.table_bytes, host_experts, in.ram_reserve, in.margin_bytes)) return false;
-    if (in.commit_available.has_value() &&
-        !fits(*in.commit_available, in.table_bytes, in.expert_bytes, in.ram_reserve, in.margin_bytes))
-        return false;
-    return true;
+    if (in.ram_available && !fits(*in.ram_available, in.host_experts()))
+        return automatic ? PlePlan::Direct : PlePlan::ShortRam;
+    if (in.commit_available && !fits(*in.commit_available, in.commit_experts()))
+        return automatic ? PlePlan::Direct : PlePlan::ShortCommit;
+    return PlePlan::Ram;
 }
 
 }  // namespace basalt::models::qwen4exp::generate

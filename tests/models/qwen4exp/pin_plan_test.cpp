@@ -225,7 +225,8 @@ int main() {
 
     // automatic --ple-io ram selection on integrated GPUs
     {
-        AutoPleInputs uma64;
+        const auto auto_ram = [](const PleInputs& in) { return plan_ple(in) == PlePlan::Ram; };
+        PleInputs uma64;
         uma64.integrated = true;
         uma64.table_bytes = 11 * GiB;
         uma64.expert_bytes = 17 * GiB;
@@ -233,50 +234,102 @@ int main() {
         uma64.ram_available = 41 * GiB;
         uma64.commit_available = 43 * GiB;
         uma64.ram_reserve = 4 * GiB;
-        check(auto_ple_in_ram(uma64), "auto PLE ram enabled on 64 GiB unified (8 GiB carve-out) with headroom");
+        check(auto_ram(uma64), "auto PLE ram enabled on 64 GiB unified (8 GiB carve-out) with headroom");
 
-        AutoPleInputs explicit_flag = uma64;
-        explicit_flag.ple_io_given = true;
-        check(!auto_ple_in_ram(explicit_flag), "auto PLE ram never overrides explicit --ple-io");
+        PleInputs explicit_flag = uma64;
+        explicit_flag.request = PleRequest::Direct;
+        check(!auto_ram(explicit_flag), "auto PLE ram never overrides explicit --ple-io");
 
-        AutoPleInputs discrete = uma64;
+        PleInputs discrete = uma64;
         discrete.integrated = false;
-        check(!auto_ple_in_ram(discrete), "auto PLE ram stays off on discrete GPU");
+        check(!auto_ram(discrete), "auto PLE ram stays off on discrete GPU");
 
-        AutoPleInputs tight_commit = uma64;
+        PleInputs tight_commit = uma64;
         tight_commit.commit_available = 37 * GiB;
-        check(!auto_ple_in_ram(tight_commit), "auto PLE ram stays direct when OS commit lacks 6 GiB margin");
+        check(!auto_ram(tight_commit), "auto PLE ram stays direct when OS commit lacks 6 GiB margin");
 
-        AutoPleInputs tight_phys = uma64;
+        PleInputs tight_phys = uma64;
         tight_phys.ram_available = 32 * GiB;
-        check(!auto_ple_in_ram(tight_phys), "auto PLE ram stays direct when physical RAM lacks 6 GiB margin");
+        check(!auto_ram(tight_phys), "auto PLE ram stays direct when physical RAM lacks 6 GiB margin");
 
-        AutoPleInputs tight32 = uma64;
+        PleInputs tight32 = uma64;
         tight32.carveout_free = 2 * GiB;
         tight32.ram_available = 24 * GiB;
         tight32.commit_available = 30 * GiB;
         tight32.ram_reserve = 2 * GiB;
-        check(!auto_ple_in_ram(tight32), "auto PLE ram stays direct on 32 GiB unified machine");
+        check(!auto_ram(tight32), "auto PLE ram stays direct on 32 GiB unified machine");
 
-        AutoPleInputs carve96 = uma64;
+        PleInputs carve96 = uma64;
         carve96.carveout_free = 94 * GiB;
         carve96.ram_available = 24 * GiB;
         carve96.commit_available = 40 * GiB;
         carve96.ram_reserve = 4 * GiB;
-        check(auto_ple_in_ram(carve96), "auto PLE ram enabled on 128 GiB unified (96 GiB carve-out) when commit fits");
+        check(auto_ram(carve96), "auto PLE ram enabled on 128 GiB unified (96 GiB carve-out) when commit fits");
         carve96.commit_available = 30 * GiB;
-        check(!auto_ple_in_ram(carve96), "auto PLE ram stays direct on 96 GiB carve-out when commit is tight");
+        check(!auto_ram(carve96), "auto PLE ram stays direct on 96 GiB carve-out when commit is tight");
 
-        AutoPleInputs unified128 = uma64;
+        PleInputs unified128 = uma64;
         unified128.carveout_free = 0;
         unified128.ram_available = 115 * GiB;
         unified128.commit_available = std::nullopt;
         unified128.ram_reserve = 2 * GiB;
-        check(auto_ple_in_ram(unified128), "auto PLE ram enabled on 128 GiB unified system without commit cap");
+        check(auto_ram(unified128), "auto PLE ram enabled on 128 GiB unified system without commit cap");
 
-        AutoPleInputs overflow = unified128;
+        PleInputs overflow = unified128;
         overflow.ram_reserve = ~uint64_t{0} - GiB;
-        check(!auto_ple_in_ram(overflow), "auto PLE ram guards against unsigned overflow");
+        check(!auto_ram(overflow), "auto PLE ram guards against unsigned overflow");
+
+        // A high physical reading must not select RAM before the unified commit check.
+        PleInputs high = unified128;
+        high.commit_available = 1 * GiB;
+        check(plan_ple(high) == PlePlan::Direct, "high-RAM unified machine still respects commit");
+        high.integrated = false;
+        check(plan_ple(high) == PlePlan::Direct, "discrete auto respects commit too");
+        high.commit_available.reset();
+        high.ram_available = 96 * GiB;
+        check(auto_ram(high), "discrete auto keeps its 96 GiB threshold");
+        high.ram_available = 96 * GiB - 1;
+        check(!auto_ram(high), "discrete below threshold stays direct");
+
+        PleInputs shared = uma64;
+        shared.request = PleRequest::Ram;
+        // 11 GiB table + 12 GiB expert spill + 4 GiB reserve + 2 GiB post-load.
+        shared.ram_available = 29 * GiB;
+        shared.commit_available = 34 * GiB;
+        check(plan_ple(shared) == PlePlan::Ram, "explicit unified RAM fits physical and commit limits exactly");
+        shared.ram_available = 29 * GiB - 1;
+        check(plan_ple(shared) == PlePlan::ShortRam, "explicit unified RAM includes experts outside the carve-out");
+        shared.ram_available = 29 * GiB;
+        shared.commit_available = 34 * GiB - 1;
+        check(plan_ple(shared) == PlePlan::ShortCommit, "unified commit includes experts inside the carve-out");
+
+        PleInputs d;
+        d.request = PleRequest::Ram;
+        d.table_bytes = 11520258048ull;
+        d.ram_reserve = 2 * GiB;
+        const uint64_t need = d.table_bytes + 4 * GiB;
+        d.ram_available = need;
+        d.commit_available = need;
+        check(plan_ple(d) == PlePlan::Ram, "explicit D275 fits exactly with post-load allowance");
+        d.ram_available = need - 1;
+        check(plan_ple(d) == PlePlan::ShortRam, "reject a physical shortage before touching table pages");
+        d.ram_available = need;
+        d.commit_available = need - 1;
+        check(plan_ple(d) == PlePlan::ShortCommit, "commit and physical capacity are independent");
+        d.request = PleRequest::Direct;
+        check(plan_ple(d) == PlePlan::Direct, "explicit direct never allocates the table");
+        d.request = PleRequest::Ram;
+        d.ram_available.reset();
+        d.commit_available.reset();
+        check(plan_ple(d) == PlePlan::Ram, "unknown readings leave explicit allocation to the loader");
+        d.ram_available = 0;
+        check(plan_ple(d) == PlePlan::ShortRam, "known zero is not an unknown reading");
+        d.ram_reserve = 0;
+        d.ram_available = d.table_bytes;
+        check(plan_ple(d) == PlePlan::Ram, "disabled reserve adds no allowance");
+        d.ram_reserve = ~uint64_t{0};
+        d.ram_available = ~uint64_t{0};
+        check(plan_ple(d) == PlePlan::ShortRam, "explicit arithmetic cannot wrap");
     }
 
     check(max_auto_prefill_chunk(1, true, false, 2 * MiB) == 16384 &&

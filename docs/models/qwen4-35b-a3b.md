@@ -40,7 +40,11 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert ind
 | `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.75 | 10.46 GiB | 25.62 GiB | 12 GB |
 | `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB |
 
-Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
+Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct`, host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
+
+The PLE storage decision is made before allocating the n-gram table. With a discrete GPU and less than 96 GiB of available host RAM, automatic selection uses direct reads. An explicit `--ple-io ram` fails early if known free RAM or commit cannot cover the table, `--ram-reserve-mib` and the post-load allowance. For a 10.73 GiB table and the default 2 GiB reserve, the minimum at this check is 10.73 + 2 + 2 = 14.73 GiB. This check cannot guarantee room for later allocations. If it fails, free memory or select `--ple-io direct` explicitly.
+
+On integrated GPUs, the physical budget also includes the experts outside dedicated GPU memory. The commit budget includes all expert bytes. Automatic selection on these devices keeps 6 GiB of margin in addition to the reserve. Missing OS readings leave the corresponding check to the loader.
 
 EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start):
 
@@ -86,7 +90,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 
 | Setting | What it does here |
 | --- | --- |
-| `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
+| `--ple-io direct` or `ram` | `direct` reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `q4_0`, `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default on one card and beside a peer) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |

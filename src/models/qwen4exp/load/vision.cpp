@@ -26,13 +26,6 @@ int vision(Context& context) {
     const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
     basalt::kernels::PleConsts ple_consts;
     if (has_ple) {
-        if (!o.ple_io_given && !o.diag_rows) {
-            basalt::platform::HostMemory hm;
-            if (basalt::platform::host_available_memory(hm) && hm.available >= (96ULL << 30)) {
-                o.ple_io = "ram";
-                basalt::log::info("basalt generate", "ple-io: auto -> ram (%.1f GiB host RAM available)", (double) hm.available / 1073741824.0);
-            }
-        }
         std::string perr;
         try {
             perr = basalt::kernels::ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ple_consts);
@@ -49,31 +42,39 @@ int vision(Context& context) {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (has_ple) {
-        if (!o.ple_io_given && basalt::core::current_device_integrated()) {
-            const uint64_t table_b = basalt::kernels::PleTable::table_bytes(o.model);
-            size_t own_free = 0, own_total = 0;
-            if (!basalt::core::nvml_device_memory(own_free, own_total)) own_free = 0;
-            AutoPleInputs ap;
-            ap.integrated = true;
-            ap.ple_io_given = o.ple_io_given;
-            ap.table_bytes = table_b;
-            ap.expert_bytes = context.expert_total_bytes != nullptr ? *context.expert_total_bytes : 0;
-            ap.carveout_free = own_free;
-            ap.ram_available = basalt::platform::available_memory();
-            ap.commit_available = basalt::platform::available_commit();
+        PleInputs ap;
+        if (o.ple_io_given || o.diag_rows)
+            ap.request = o.ple_io == "ram" ? PleRequest::Ram : PleRequest::Direct;
+        if (ap.request != PleRequest::Direct) {
+            ap.integrated = basalt::core::current_device_integrated();
+            ap.table_bytes = basalt::kernels::PleTable::table_bytes(o.model);
             ap.ram_reserve = basalt::platform::ram_reserve();
-            if (auto_ple_in_ram(ap)) {
-                o.ple_io = "ram";
-                basalt::log::info("basalt generate", "n-gram table: auto-selected --ple-io ram on integrated GPU (%.2f GiB)",
-                                  (double) table_b / 1073741824.0);
-            }
-        } else if (!o.ple_io_given && !o.diag_rows) {
+            ap.commit_available = basalt::platform::available_commit();
             basalt::platform::HostMemory hm;
-            if (basalt::platform::host_available_memory(hm) && hm.available >= (96ULL << 30)) {
-                o.ple_io = "ram";
-                basalt::log::info("basalt generate", "ple-io: auto -> ram (%.1f GiB host RAM available)", (double) hm.available / 1073741824.0);
+            if (basalt::platform::host_available_memory(hm)) ap.ram_available = hm.available;
+            if (ap.integrated) {
+                size_t own_free = 0, own_total = 0;
+                if (basalt::core::nvml_device_memory(own_free, own_total)) ap.carveout_free = own_free;
+                ap.expert_bytes = context.expert_total_bytes ? *context.expert_total_bytes : 0;
             }
         }
+        const PlePlan choice = plan_ple(ap);
+        if (choice == PlePlan::ShortRam || choice == PlePlan::ShortCommit) {
+            const bool physical = choice == PlePlan::ShortRam;
+            const uint64_t available = physical ? *ap.ram_available : *ap.commit_available;
+            const uint64_t experts = physical ? ap.host_experts() : ap.commit_experts();
+            constexpr double gib = 1073741824.0;
+            basalt::log::error("basalt generate",
+                               "--ple-io ram: %.2f GiB of %s available for a %.2f GiB table, %.2f GiB shared experts, "
+                               "%.2f GiB reserve and %.2f GiB post-load allowance. Free memory or use --ple-io direct",
+                               available / gib, physical ? "physical RAM" : "commit", ap.table_bytes / gib,
+                               experts / gib, ap.ram_reserve / gib, ap.margin() / gib);
+            return 1;
+        }
+        o.ple_io = choice == PlePlan::Ram ? "ram" : "direct";
+        if (ap.request == PleRequest::Auto && choice == PlePlan::Ram)
+            basalt::log::info("basalt generate", "ple-io: auto -> ram (%.2f GiB table)",
+                              (double) ap.table_bytes / (1ull << 30));
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
