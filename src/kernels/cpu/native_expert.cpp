@@ -16,7 +16,8 @@
 #include "basalt/kernels/cpu/swiglu.hpp"
 #if defined(BASALT_TRELLIS_H64)
 #include "basalt/kernels/trellis_h64.hpp"
-#include <limits>
+#include "basalt/kernels/cpu/trellis_h64.hpp"
+#include "basalt/log.hpp"
 #endif
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -37,47 +38,31 @@ const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((
 SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
 
 #if defined(BASALT_TRELLIS_H64)
-constexpr float h64_levels[] = {
-#include <trellis_h64_levels.inc>
-};
-static_assert(sizeof(h64_levels) / sizeof(float) == 4096);
+// Record the actual dispatch on the first CPU row, including a runtime fallback.
+bool h64_use_avx2() {
+    static const bool enabled = [] {
+#if defined(BASALT_H64_CPU_AVX2)
+        const bool available = cpu_avx2_ok();
+#else
+        constexpr bool available = false;
+#endif
+        basalt::log::info("basalt cpu", "H64 row decoder: %s", available ? "AVX2" : "portable");
+        return available;
+    }();
+    return enabled;
+}
 
-// Each block interleaves 64 columns at a stride of width/64. Round the scaled
-// coefficients to float before the double Hadamard, then round the weights once.
 template<unsigned Width>
 void h64_decode_row(const uint8_t* src, float (&row)[Width]) {
-    constexpr unsigned stride = Width / 64;
-    for (unsigned b = 0; b < stride; ++b, src += 18) {
-        const uint16_t bits = uint16_t(src[0] | (src[1] << 8));
-        if (!bits || bits >= 0x7c00) {
-            std::fill_n(row, Width, std::numeric_limits<float>::quiet_NaN());
-            return;
-        }
-        const float scale = ggml_fp16_to_fp32(bits);
-        auto code = [src](unsigned i) { return (src[2 + i / 4] >> (2 * (i % 4))) & 3u; };
-        // The circular 12-bit window at symbol 0 begins with symbols 59..63.
-        unsigned state = 0;
-        for (unsigned i = 59; i < 64; ++i) state = (state << 2) | code(i);
-        double v[64];
-        for (unsigned i = 0; i < 64; ++i) {
-            state = ((state << 2) | code(i)) & 4095u;
-            v[i] = scale * h64_levels[state];
-        }
-        for (unsigned step = 1; step < 64; step *= 2) {
-            for (unsigned base = 0; base < 64; base += 2 * step) {
-                for (unsigned i = base; i < base + step; ++i) {
-                    const double a = v[i], c = v[i + step];
-                    v[i] = a + c;
-                    v[i + step] = a - c;
-                }
-            }
-        }
-        for (unsigned j = 0; j < 64; ++j) {
-            const unsigned k = j * stride + b + 1;
-            const bool negative = ((k * 2654435761u) ^ (k * k * 2246822519u)) >> 31;
-            row[k - 1] = float(v[j] * (negative ? -0.125 : 0.125));
-        }
+#if defined(BASALT_H64_CPU_AVX2)
+    if (h64_use_avx2()) {
+        h64_decode_row_avx2(src, row);
+        return;
     }
+#else
+    (void) h64_use_avx2();
+#endif
+    h64_decode_row_scalar(src, row);
 }
 
 template<unsigned Width>

@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__x86_64__) || defined(_M_X64)
 #define H64_TRIAL_AVX2 1
 #include "trellis_h64_trial.hpp"
 #endif
@@ -333,7 +333,8 @@ int main(int argc, char** argv) {
                 gu.absolute, gu.relative, down.absolute, down.relative);
 
 #if defined(H64_TRIAL_AVX2)
-    if (cpu::cpu_avx2_ok()) {
+    {
+        const bool has_avx2 = cpu::cpu_avx2_ok();
         std::vector<float> trial_h(h.size()), trial_y(y.size());
         for (int nt : {1, tokens}) {
             auto run = [&](bool trial) {
@@ -350,7 +351,18 @@ int main(int argc, char** argv) {
             const float poison = std::numeric_limits<float>::quiet_NaN();
             std::fill(trial_h.begin(), trial_h.end(), poison);
             std::fill(trial_y.begin(), trial_y.end(), poison);
+            std::fill(h.begin(), h.end(), poison);
+            std::fill(y.begin(), y.end(), poison);
             run(false);
+            // Even in an opt-in build, compare native outputs to the portable
+            // decoder, with the same ordered double dot and SwiGLU rounding.
+            h64_trial::expert(blob.data(), a.data(), trial_h.data(), trial_y.data(), nt, false);
+            require(!std::memcmp(h.data(), trial_h.data(), nt * ff * sizeof(float)) &&
+                    !std::memcmp(y.data(), trial_y.data(), nt * hidden * sizeof(float)),
+                    "native and portable H64 outputs differ");
+            if (!has_avx2) continue;
+            std::fill(trial_h.begin(), trial_h.end(), poison);
+            std::fill(trial_y.begin(), trial_y.end(), poison);
             run(true);
             require(!std::memcmp(h.data(), trial_h.data(), nt * ff * sizeof(float)) &&
                     !std::memcmp(y.data(), trial_y.data(), nt * hidden * sizeof(float)),
@@ -374,12 +386,13 @@ int main(int argc, char** argv) {
                 }
             }
         }
-    } else {
+    }
+    if (!cpu::cpu_avx2_ok()) {
         require(!bench, "AVX2 unavailable");
         std::puts("Skipping H64 AVX2 trial (CPU or OS support unavailable)");
     }
 #else
-    require(!bench, "H64 AVX2 trial requires x86-64 Clang or GCC");
+    require(!bench, "H64 AVX2 trial requires x86-64");
 #endif
 
     // Split rows at non-block boundaries. Each token alone must retain every bit.

@@ -67,6 +67,10 @@ endif()
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 set(BASALT_H64_TABLE "" CACHE FILEPATH "Pinned 4096-level FP32LE table for circular H64 routed experts")
 option(BASALT_H64_DIAGNOSTICS "Build H64 decode comparison kernels for tests" OFF)
+option(BASALT_H64_CPU_AVX2 "Opt-in AVX2 circular H64 decoder for native CPU experts" OFF)
+if(BASALT_H64_CPU_AVX2 AND NOT BASALT_H64_TABLE)
+  message(FATAL_ERROR "BASALT_H64_CPU_AVX2 requires BASALT_H64_TABLE")
+endif()
 option(BASALT_H64_ROUTE_TRACE "Test-only Qwen4 resident expert ID trace" OFF)
 if(BASALT_H64_ROUTE_TRACE)
   if(NOT BASALT_H64_DIAGNOSTICS)
@@ -2781,6 +2785,22 @@ add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.c
             src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
             src/kernels/cpu/q2_avx2_vnni.cpp)
 target_include_directories(kernels_cpu PUBLIC include)
+# Keep the dispatcher at baseline ISA. The shared decoder also backs the CPU
+# parity/benchmark harness when the serving opt-in is disabled.
+if(BASALT_H64_TABLE AND NOT BASALT_ARM64)
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/trellis_h64_avx2.cpp)
+  if(MSVC)
+    set_source_files_properties(src/kernels/cpu/trellis_h64_avx2.cpp PROPERTIES
+      COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
+  else()
+    set_source_files_properties(src/kernels/cpu/trellis_h64_avx2.cpp PROPERTIES
+      COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
+  endif()
+  if(BASALT_H64_CPU_AVX2)
+    target_compile_definitions(kernels_cpu PRIVATE BASALT_H64_CPU_AVX2=1)
+  endif()
+endif()
+
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
 # `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
