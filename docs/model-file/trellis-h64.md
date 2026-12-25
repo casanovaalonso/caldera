@@ -23,43 +23,31 @@ add `-DBASALT_H64_DECODE=AUTO` when reconfiguring and rebuild. Set
 `-DBASALT_H64_DECODE=0` to reproduce the original reader or
 `-DBASALT_H64_DECODE=1` for the bitwise-matching extraction path.
 
-Use an x64 Visual Studio developer shell with Ninja, Python 3.12, NumPy
-and HIP. These commands target gfx1201. Set `HIP_VISIBLE_DEVICES` if
-the discrete Radeon is not device zero. Select the Python interpreter
-that has NumPy installed.
-
-Save the [pinned reader patch](https://raw.githubusercontent.com/casanovaalonso/quantizame-esta/82e3c39d42a384c8b135d5433f9ddc839f9af655/results/trellis-amd/trellis2-decode.patch)
-as `trellis2-decode.patch` and run the following with Python 3.12.
+Use the Windows x64 ROCm 7.2.1 SDK with HIP runtime 70253211,
+AMD Clang 22, Visual Studio, Ninja, CMake and Python 3.12 with NumPy.
+The H64 engineering build takes the pinned 16 KiB codebook from
+`formats/trellis-h64-v1/levels.f32le` in the companion Quantizame Esta
+checkout. Its SHA-256 is
+`ccf5da1fcfc0fc380f2d51db3054ed2da64ea109a046a8523e7c1946a86d039f`.
+Use a dedicated checkout and a fresh output directory. In a developer
+PowerShell set HIP_PATH to the initialized SDK root and run from Caldera.
 
 ```powershell
-@'
-from pathlib import Path
-import hashlib, struct, sys
-patch = Path(sys.argv[1]).read_text(encoding="utf-8")
-section = patch.split("+++ b/ggml/src/trellis2-table.inc\n", 1)[1].split("\ndiff --git ", 1)[0]
-values = [float(x.strip().removesuffix("f")) for line in section.splitlines()
-          if line.startswith("+    ") for x in line[1:].split(",") if x.strip()]
-data = struct.pack("<4096f", *values)
-if hashlib.sha256(data).hexdigest() != "ccf5da1fcfc0fc380f2d51db3054ed2da64ea109a046a8523e7c1946a86d039f":
-    raise ValueError("unexpected level table")
-Path(sys.argv[2]).write_bytes(data)
-'@ | python - trellis2-decode.patch levels.f32le
-if ($LASTEXITCODE) { throw 'Level table verification failed' }
+$q = (Resolve-Path ../quantizame-esta).Path
+$b = Join-Path $PWD build-h64-721
 $env:PATH = "$env:HIP_PATH\bin;$env:PATH"
-$env:HIPCXX = "$env:HIP_PATH\bin\clang++.exe"
-$python = (Get-Command python).Source
-cmake -S . -B build-h64 -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=qwen4exp -DBASALT_HIP_ARCHES=gfx1201 -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release "-DCMAKE_PREFIX_PATH=$env:HIP_PATH" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_HIP_FLAGS=-DHIP_ENABLE_WARP_SYNC_BUILTINS "-DBASALT_H64_TABLE=$PWD/levels.f32le" "-DIQ_FIXTURE_PYTHON=$python"
-cmake --build build-h64 --target basalt basalt-device trellis_h64_cpu trellis_h64_grouped trellis_h64_parity stq_pair1_parity -j 5
-.\bin\basalt-device.exe --list-devices
-ctest --test-dir build-h64 -R "trellis_h64|stq_pair1_parity" --output-on-failure
-.\build-h64\trellis_h64_grouped.exe --bench
+python -EBs "$q/experiments/trellis_hip/build_qwen_caldera.py" --caldera $PWD --out $b --sdk $env:HIP_PATH
+if ($LASTEXITCODE) { throw 'Caldera H64 build or CPU checks failed' }
 ```
 
-HIP SDK 6.4 on Windows needs the warp-sync define. Its runtime lacks
-reliable external event capture. Qwen4 on HIP 6 commits DFlash and DMTP
-after verification instead of overlapping with the head. The graph
-captures greedy sampling. Wide sampling runs outside capture and rejects
-attempts to capture it. The HIP 7 path retains external events.
+The recipe builds the server and tests, stages the selected HIP runtime
+beside each executable, and records DLL and binary hashes. It runs the
+mode, CPU expert and mapped pick tests in Release. For GPU validation
+select the physical device by PCI address, then run
+`trellis_h64_parity.exe` and `trellis_h64_grouped.exe` from the build
+directory. Follow the companion `experiments/trellis_hip/QWEN_H64_WINDOWS.md`
+for the SDK lock and full model checks. The historical HIP 6.4 greedy
+fixture remains a separate regression check.
 
 ## Pack contract
 
