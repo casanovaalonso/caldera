@@ -23,6 +23,13 @@ add `-DBASALT_H64_DECODE=AUTO` when reconfiguring and rebuild. Set
 `-DBASALT_H64_DECODE=0` to reproduce the original reader or
 `-DBASALT_H64_DECODE=1` for the bitwise-matching extraction path.
 
+For hybrid inference, `-DBASALT_H64_CPU_AVX2=ON` enables the circular
+row decoder on supported x64 CPUs. It needs the table above and defaults
+to OFF. It decodes four blocks at a time for 512- and 2048-column rows.
+The dot products stay in the native expert path. Check stderr for
+`H64 row decoder: AVX2` or `H64 row decoder: portable` when the CPU
+processes H64 experts. A fully resident GPU run may never call it.
+
 Use the Windows x64 ROCm 7.2.1 SDK with HIP runtime 70253211,
 AMD Clang 22, Visual Studio, Ninja, CMake and Python 3.12 with NumPy.
 The H64 engineering build takes the pinned 16 KiB codebook from
