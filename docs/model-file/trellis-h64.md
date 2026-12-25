@@ -1,10 +1,10 @@
 # Circular Trellis H64 on HIP
 
-This fork reads uniform circular H64 banks and experimental mixed H64
-and Q4_K banks of routed Qwen4-35B-A3B experts. The build requires an
-explicit table. Regular STQ packs still
-select PAIR1. Use a single Radeon with CPU and GPU expert tiers.
-Peer and split placement are rejected for H64.
+The Qwen4 HIP reader accepts uniform circular H64 (v7) and
+[D275 with per-expert scalar Q4](../trellis-h64-mixed.md) (v8). Build with the
+explicit H64 level table. Regular STQ packs still select PAIR1.
+Use one Radeon. Peer and split placement are rejected for H64.
+For a first run follow the [Windows setup](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md).
 
 The [full-model pilot](trellis-h64-decode.md#full-model-pilot-on-rx-9070-xt)
 measured 98.32 tokens/s with fused decode and 15.60 with the original
@@ -100,8 +100,9 @@ for gate, up and down. An H64 expert uses 884,736 bytes (type 224) and
 a Q4_K expert uses 1,769,472 bytes (type 12). Use cumulative byte offsets.
 Place the table marker before any layer entries, even if layer 0 is Q4_K.
 The loader checks the two half scales in every 144-byte Q4_K block and
-the single scale in every 18-byte H64 block. A v8 per-expert mix is
-unsupported. The command below continues to create uniform banks.
+the single scale in every 18-byte H64 block. This v7 marker cannot describe a per-expert mix. The separate v8
+marker accepts scalar Q4 (type 225) with [its own converter and rules](../trellis-h64-mixed.md).
+The command below creates uniform banks.
 
 ```powershell
 python tools/convert/trellis_h64.py --source banks --check-layer 0

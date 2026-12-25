@@ -1,5 +1,7 @@
 # Qwen4 H64 with per-expert Q4 projections
 
+[Build and run D275 on Windows](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md) · [Uniform H64](model-file/trellis-h64.md)
+
 The optional HIP reader recognizes the v8 marker
 `trellis-h64-mixed-down-v1` with the same table SHA-256 as circular H64.
 The base layer line has types 224/224/224. Each of its 256 expert lines
@@ -42,7 +44,7 @@ if ($LASTEXITCODE) { throw 'Mixed layout validation failed' }
 
 Set `$build` to the directory containing the compiled test executables.
 For the encoder use `--premium 128 --full 32`. Pass `--premium 128` to
-the converter. The example below describes a smaller configuration.
+the converter. The assembly example below uses the D275 quotas.
 
 ## Assembly and verification
 
@@ -52,14 +54,14 @@ checks the uniform base identity and export hashes. It preserves untouched
 matrices and the router order. Use new paths for output files.
 
 ```text
-python tools/convert/trellis_h64_mixed.py --base UNIFORM.basalt --source EXPORT --premium 64 --out MIXED.basalt
+python tools/convert/trellis_h64_mixed.py --base UNIFORM.basalt --source EXPORT --premium 128 --out MIXED.basalt
 BUILD/trellis_h64_cpu --verify-mixed MIXED.basalt
 BUILD/trellis_h64_grouped
 ```
 
-The example requires 64 down replacements per layer. The manifest's
+The example requires 128 down replacements per layer. The manifest's
 `full` count chooses how many of those replacements include gate and up.
-With 16 full replacements, the expert section is 10066391040 bytes.
+With 32 full replacements, the expert section is 11,073,085,440 bytes.
 The encoder chooses IDs per layer. The placement profile remains independent.
 
 For the comparison kernels configure a separate test build with

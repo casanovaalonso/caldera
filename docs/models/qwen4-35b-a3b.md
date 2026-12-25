@@ -1,14 +1,16 @@
 # Qwen4-35B-A3B
 
-Qwen's first Qwen4 release, on the Qwen4-Exp architecture (`qwen4exp`, the one [Flash-Next](qwen38-flash-next.md) runs) at its own
-widths. Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:
-[models](index.md). Rounding and quality: [precision](../precision/qwen4-35b-a3b.md).
+This model uses the Qwen4-Exp architecture (`qwen4exp`). For the
+**AMD H64 fork**, follow the [Windows walkthrough](https://github.com/casanovaalonso/quantizame-esta/blob/main/docs/qwen4-amd-windows.md).
+The [uniform H64](../model-file/trellis-h64.md) and [D275 mixed](../trellis-h64-mixed.md)
+packs share one HIP build with a pinned level table. STQ uses PAIR1.
+See the [model index](index.md) for other models.
 
 ## Pack
 
-The [experimental circular H64 path](../model-file/trellis-h64.md) uses a
-separate expert layout. Enable it at build time to load H64 packs. The
-standard STQ packs below continue to use PAIR1.
+The following NVFP4 recipe and [precision results](../precision/qwen4-35b-a3b.md)
+describe the original Blackwell configuration. See [community STQ packs](#community-stq-packs)
+for STQ sizes and commands.
 
 One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
 and RadixArk's DFlash 2 drafter:
