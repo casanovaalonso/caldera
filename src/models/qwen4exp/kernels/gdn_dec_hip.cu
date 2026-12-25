@@ -50,6 +50,9 @@ struct HipGdnSm {
 
 template <int MAXT, int NJ>
 __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int T) {
+    // Round each square before its first shuffle-add. Cross-statement contraction
+    // can change the recurrent state and later Q8 codes. Keep explicit fmaf calls.
+#pragma clang fp contract(on)
     __shared__ HipGdnSm<MAXT> sm;
 
     const int head = (int) blockIdx.x;

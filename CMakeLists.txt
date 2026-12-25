@@ -3479,6 +3479,12 @@ if(BUILD_TESTING)
   endif()
 
   if(BASALT_BACKEND STREQUAL "HIP" AND BASALT_MODEL_QWEN4EXP)
+    add_executable(gdn_hip_rounding tests/models/qwen4exp/kernels/gdn_hip_rounding.cpp)
+    target_include_directories(gdn_hip_rounding PRIVATE ${_gpu_include_directories})
+    target_link_libraries(gdn_hip_rounding PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME gdn_hip_rounding COMMAND gdn_hip_rounding)
+    set_tests_properties(gdn_hip_rounding PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
     target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

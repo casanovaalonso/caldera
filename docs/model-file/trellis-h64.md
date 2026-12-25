@@ -56,6 +56,16 @@ directory. Follow the companion `experiments/trellis_hip/QWEN_H64_WINDOWS.md`
 for the SDK lock and full model checks. The historical HIP 6.4 greedy
 fixture remains a separate regression check.
 
+On gfx1201 run `ctest --test-dir $b -R '^gdn_hip_rounding$' --output-on-failure`
+with the intended GPU visible. The test needs no model. It exercises
+the recurrent decoder's query and key normalization with a two-lane
+input whose sum of separately rounded squares is exactly 4096. Fusing
+the first addition with a square increases the result by one FP32 step.
+The HIP kernel limits contraction to a single expression and keeps its
+explicit fused multiply-adds. This prevents a change in the recurrent
+state before expert routing. The rule applies to this shared Qwen4
+kernel regardless of expert format.
+
 ## Pack contract
 
 The routed expert bank contains 40 layers of 256 experts in the base
