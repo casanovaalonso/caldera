@@ -1,5 +1,4 @@
 """JSON response formats: the request is checked here; the engine enforces the schema with a grammar."""
-import json
 
 
 def check_format(response_format) -> bool:

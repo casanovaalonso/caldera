@@ -2,7 +2,6 @@
 
     BASALT_BIN=bin/basalt BASALT_BENCH_BIN=bin/basalt-bench python3 -m unittest tools.test_bench_flags
 """
-import json
 import os
 import re
 import subprocess
