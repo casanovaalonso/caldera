@@ -754,6 +754,7 @@ private:
     // Launching the graph on a helper thread breaks the deadlock; run_end() and ~Verifier() join it.
     std::thread hip_launch_thr_;
     std::atomic<int> hip_launch_err_{0};
+    cudaError_t hip_post_err_ = cudaSuccess;  // read only after joining the launch thread
     std::atomic<bool> hip_launch_done_{true};
 #endif
     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)

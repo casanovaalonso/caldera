@@ -37,6 +37,24 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+#if defined(BASALT_BACKEND_HIP)
+// Only the stream query can legitimately report pending work. A launch error
+// on the submitting thread need not be visible on the thread draining the stream.
+static constexpr cudaError_t post_graph_status(cudaError_t sample, cudaError_t query) {
+    if (sample != cudaSuccess) return sample;
+    return query == cudaErrorNotReady ? cudaSuccess : query;
+}
+static_assert(post_graph_status(cudaSuccess, cudaSuccess) == cudaSuccess);
+static_assert(post_graph_status(cudaSuccess, cudaErrorNotReady) == cudaSuccess);
+static_assert(post_graph_status(cudaSuccess, cudaErrorInvalidValue) == cudaErrorInvalidValue);
+static_assert(post_graph_status(cudaErrorInvalidValue, cudaErrorNotReady) == cudaErrorInvalidValue);
+
+static cudaError_t check_post_graph(cudaStream_t stream, bool sampled) {
+    const cudaError_t sample = sampled ? cudaGetLastError() : cudaSuccess;
+    return post_graph_status(sample, cudaStreamQuery(stream));
+}
+#endif
+
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
@@ -202,6 +220,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
 #if defined(BASALT_BACKEND_HIP)
     if (hip_launch_thr_.joinable()) hip_launch_thr_.join();
     hip_launch_err_.store(0, std::memory_order_relaxed);
+    hip_post_err_ = cudaSuccess;
     hip_launch_done_.store(true, std::memory_order_release);
     const cudaGraphExec_t g_ex = ar_off_ ? exec_nr_[T] : exec_[T];
     cudaError_t le = cudaSuccess;
@@ -238,8 +257,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         const int n_vocab_i = (int) n_vocab_;
         hip_launch_thr_ = std::thread([this, g_ex, g_cs, g_dev, rec_post, early_sample, probe, T, n_vocab_i,
                                        sp_early, taps_fn = std::move(taps_fn)]() mutable {
-            (void) cudaSetDevice(g_dev);
-            const cudaError_t e = cudaGraphLaunch(g_ex, g_cs);
+            const cudaError_t selected = cudaSetDevice(g_dev);
+            const cudaError_t e = selected == cudaSuccess ? cudaGraphLaunch(g_ex, g_cs) : selected;
             if (e != cudaSuccess) {
                 hip_launch_err_.store((int) e, std::memory_order_release);
             } else {
@@ -248,7 +267,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                     sample_tokens_probe(head_logits_, T, n_vocab_i, hist_d_, hist_len_, sp_early, m_out_,
                                         probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, g_cs);
                 }
-                (void) cudaStreamQuery(g_cs);
+                hip_post_err_ = check_post_graph(g_cs, early_sample);
                 if (taps_fn) taps_fn();
             }
             hip_launch_done_.store(true, std::memory_order_release);
@@ -272,7 +291,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp_early, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
         }
+#if defined(BASALT_BACKEND_HIP)
+        hip_post_err_ = check_post_graph(cs_, early_sample);
+#else
         (void) cudaStreamQuery(cs_);
+#endif
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
@@ -507,6 +530,13 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         err = "verify: an error latched at the window's end";
         return false;
     }
+#if defined(BASALT_BACKEND_HIP)
+    // The graph was submitted. Drain it and finish the window before rejecting its picks.
+    if (hip_post_err_ != cudaSuccess) {
+        err = std::string("verify: HIP post-graph: ") + cudaGetErrorString(hip_post_err_);
+        return false;
+    }
+#endif
     if (!ar_plan_intact(err)) return false;
 #ifdef BASALT_H64_ROUTE_TRACE
     // Single-session forced decoding only. Trace copies are excluded from speed measurements.
