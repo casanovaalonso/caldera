@@ -19,9 +19,9 @@ namespace basalt::kernels::cpu {
 /// activation is n_embd floats and can be larger: size a per-token row with `native_act_stride()`.
 inline constexpr size_t kNativeActBytes = 6144;
 /// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
-inline constexpr int kNativeMaxFF = 2304;
-/// Bytes of the largest down activation (2304 values as float for STQ/EXL3, or Q8_K / Q8_0).
-inline constexpr size_t kNativeHBytes = 9216;
+inline constexpr int kNativeMaxFF = 4096;
+/// Bytes of the largest down activation (4096 values as float for H64/STQ/EXL3, or Q8_K / Q8_0).
+inline constexpr size_t kNativeHBytes = 16384;
 /// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
 inline constexpr int kNativeActF32 = 0;
 
