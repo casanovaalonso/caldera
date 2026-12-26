@@ -1,6 +1,7 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
@@ -75,6 +76,14 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
+        if (name == "--decode-timing") {
+            core::diagnostics().decode_timing = true;
+            return true;
+        }
+        if (name == "--draft-log") {
+            core::diagnostics().draft_log = args.next("--draft-log");
+            return true;
+        }
         const model::FlagRow* row = model::find_flag(name, arch());
         if (!row || (row->id != model::Flag::kv && row->id != model::Flag::spec)) return false;
         model::FlagValue value;

@@ -16,6 +16,8 @@ def main():
     cases = [
         (["--kv", "int8", "--spec", "0", "--help"], 0, ""),
         (["--kv", "fp8", "--spec", "4", "--help"], 0, ""),
+        (["--decode-timing", "--draft-log", "windows.log", "--spec", "4", "--help"], 0, ""),
+        (["--draft-log"], 2, "--draft-log"),
         (["--kv", "bogus"], 2, "--kv bogus: invalid value"),
         (["--spec", "oops", "--help"], 2, "--spec needs an integer within range"),
         (["--spec", "-1", "--help"], 2, "--spec needs a nonnegative integer"),

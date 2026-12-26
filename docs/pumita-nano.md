@@ -88,3 +88,15 @@ check ran four fresh processes in order 0, 4, 4, 0. Each emitted the same
 24 warm-up IDs and three sets of 128 generated IDs. A separate pair also
 matched through the stop token. Repeat the check after changing placement,
 drivers or sampling. Matching greedy IDs does not establish logit equality.
+
+For a separate diagnostic run, add `--decode-timing --draft-log windows.log`
+to the serve command. Use a fresh log path for each process. The file is
+opened in append mode. The timing line on stderr separates verification,
+commit and drafting in milliseconds per window. Each `R` starts a request.
+For each `W`, the first three numbers are the number of verified rows
+(including the anchor), accepted drafts and whether suffix lookup supplied
+the proposals. Divide the total generated tokens by the total decode time
+from `DONE` to compare modes. A higher acceptance fraction alone does not
+imply faster generation. Keep timing diagnostics out of headline speed runs.
+`--reproducible` disables the timing-based window policy. Measure interactive
+settings separately without that flag and recheck all output IDs.
