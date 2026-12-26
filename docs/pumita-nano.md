@@ -72,10 +72,19 @@ foreach ($spec in 0,4) {
 }
 ```
 
-Start with `--spec 0` for repeatability. With `--spec 4`, Caldera can propose
+Use `--spec 0` as the greedy control. With `--spec 4`, Caldera can propose
 up to three drafts per window and use suffix lookup. The draft model
 may omit off-card experts. The target verifies the window with the hybrid
-path. Compare all emitted `T` IDs, including thought tokens. A local
-greedy test found different sequences both between modes and across
-speculative runs. Successful kernel tests alone do not certify end-to-end
-parity. Treat throughput as descriptive while this is unresolved.
+path. Check the draft counts in `DONE` and compare every emitted `T` ID,
+including thought tokens. Use the same input IDs and temperature zero.
+
+The Mistral routing observer keeps RAM slots stable while CPU workers
+read them. File-backed misses use the mapped pack and the OS page cache.
+`--diag-tier-frozen` alone does not protect RAM slots against refills.
+
+For a smaller RAM allocation, replace 210 with 86 in both commands.
+With that placement (200 GPU, 86 RAM, 226 file), a local RX 9070 XT
+check ran four fresh processes in order 0, 4, 4, 0. Each emitted the same
+24 warm-up IDs and three sets of 128 generated IDs. A separate pair also
+matched through the stop token. Repeat the check after changing placement,
+drivers or sampling. Matching greedy IDs does not establish logit equality.

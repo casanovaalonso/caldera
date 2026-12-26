@@ -1186,11 +1186,14 @@ void ExpertTier::begin_token(int n_tokens) {
 
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
-bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, HostSlots slots) {
     land(layer);
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (slots == HostSlots::Preserve)
+        std::fill_n(lk.reading, k, false);
+    else if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err))
+        return false;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;

@@ -249,10 +249,15 @@ public:
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
     void forget_use();
+    /// A concurrent observer can stamp the previous window's choices while the CPU
+    /// still owns pointers into this layer. In that case use mapped file bytes
+    /// for misses and never recycle the RAM slots in this lookup.
+    enum class HostSlots { Refill, Preserve };
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
-    /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
+    /// among them normally start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
-    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err,
+                HostSlots slots = HostSlots::Refill);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).

@@ -69,16 +69,22 @@ int main(int argc, char** argv) {
         {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
+        {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},         {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, ""},
     };
     basalt::models::register_model_table();
     size_t n = 0;
     const ModelShape* table = model_shapes(n);
     check(n == sizeof(shapes) / sizeof(shapes[0]), "one test shape per table entry", std::to_string(n));
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t i = 0; i < n && i < sizeof(shapes) / sizeof(shapes[0]); ++i) {
         const Shape& s = shapes[i];
         const PackIdentity id = identify(s.arch, s.prefix, s.layers, s.width, s.experts);
         check(id.known && id.model == s.model && id.model == table[i].model && id.community_kv == s.kv, std::string("identifies ") + s.model, id.model);
     }
+
+    const auto nano = parse(R"({"gguf_kv":{"general.architecture":"mistral5"},"pumita":{"format":"mistral5-nano-h64-v1"}})");
+    check(identify_pack_meta(nano, "0 224 224 0 1769472\n1 39 39 1769472 3342336\n").quant == "Pumita-H64-2.25",
+          "Nano reports H64 target instead of MXFP4 draft");
+    check(identify_pack_meta(nano, "0 39 39 0 3342336\n").quant == "MXFP4", "Nano label requires H64 experts");
 
     // no guessing: a shape no entry has, an architecture without one, and a pack without metadata
     check(!identify("qwen4exp", "qwen4exp", 40, 2048, 512).known, "Qwen4 shape with another expert count is Unknown");

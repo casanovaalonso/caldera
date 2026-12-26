@@ -72,6 +72,9 @@ std::string ud_tag(const core::Json& meta) {
 // carries no tag falls back to the majority type, or stays unnamed when no type holds the majority.
 std::string experts_quant(const std::string& layout, const core::Json& meta) {
     if (layout.find(kernels::kH64MixedDownMarker) != std::string::npos) return "Trellis-H64-Mixed-Down";
+    const auto* info = meta.get("pumita");
+    const auto* format = info ? info->get("format") : nullptr;
+    const bool nano = format && format->is_string() && format->s == "mistral5-nano-h64-v1";
     std::map<std::string, uint64_t> bytes;
     std::istringstream in(layout);
     for (std::string line; std::getline(in, line);) {
@@ -83,6 +86,8 @@ std::string experts_quant(const std::string& layout, const core::Json& meta) {
         char* end = nullptr;
         const unsigned long id = std::strtoul(gu.c_str(), &end, 10);
         if (end == gu.c_str() || *end != '\0') continue;
+        // Nano's last layer is a draft. Label the target experts, even if the draft is MXFP4.
+        if (nano && id == kernels::kTrellisH64 && layer != "e") return "Pumita-H64-2.25";
         const std::string name = id == kernels::kTrellisH64 && layer != "e" &&
                                      layout.find(kernels::kTrellisH64Marker) != std::string::npos
                                  ? "Trellis-H64-2.25"

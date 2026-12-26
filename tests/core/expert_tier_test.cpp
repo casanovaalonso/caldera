@@ -106,6 +106,51 @@ int main() {
     CHECK(fd >= 0);
     if (fd < 0) return 1;
 
+    // Model a window holding one host slot and the next lookup observing a
+    // different (file-backed) expert. A normal refill must reuse the sole
+    // slot, but an observation during CPU execution must preserve its bytes.
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "window";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = 1;
+        spec.diag_tier_vram = kSlots;
+        spec.diag_tier_frozen = true;
+        core::ExpertTier tier(spec);
+        float* host = nullptr;
+        CHECK(cudaHostAlloc((void**) &host, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        if (!tier.open({}, host, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "opening file-backed test tier: %s\n", err.c_str());
+            cudaFreeHost(host);
+            return 1;
+        }
+        CHECK(tier.spill().experts > 0);
+        const int32_t file_id = kExperts - 1;
+        const auto* held = tier.host_blob(0, kSlots);
+        const auto* expected = data.data() + kSlots * blob;
+        CHECK(held && std::memcmp(held, expected, blob) == 0);
+        core::ExpertTier::Lookup lk;
+        lk.reading[0] = true;
+        CHECK(tier.lookup(0, &file_id, 1, lk, err, core::ExpertTier::HostSlots::Preserve));
+        CHECK(!lk.reading[0] && tier.await_reads(err));
+        CHECK(lk.host[0] && std::memcmp(lk.host[0], data.data() + file_id * blob, blob) == 0);
+        CHECK(held == tier.host_blob(0, kSlots) && held && std::memcmp(held, expected, blob) == 0);
+        CHECK(tier.lookup(0, &file_id, 1, lk, err));
+        CHECK(lk.reading[0] && tier.await_reads(err));
+        CHECK(held == tier.host_blob(0, file_id) && held && std::memcmp(held, data.data() + file_id * blob, blob) == 0);
+        cudaFreeHost(host);
+    }
     for (int k : {1, 2, 3}) {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
@@ -214,7 +259,9 @@ int main() {
     // a bounded lend (ExpertTierSpec::lend_segment) with copies weighted by layer: half the arena goes, every layer keeps a
     // prefix of its slots in proportion to its share and its most recently used experts, every slot it says it holds has
     // the pack's bytes, and reclaim maps the slots again
-    {
+    if (!core::vmm::supported()) {
+        std::printf("expert_tier_test: bounded lend skipped (no VMM)\n");
+    } else {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
         spec.name = "test";

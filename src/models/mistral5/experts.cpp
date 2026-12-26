@@ -286,7 +286,10 @@ struct TierExperts::Impl {
             }
             if (nu == 0) continue;
             core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
+            // issue_copies learns the preceding window concurrently with serve().
+            // place() already published the current window's host_blob pointers.
+            // A file refill here could overwrite a live expert before its merge.
+            if (!tier->lookup(l, uniq.data(), nu, lk, err, core::ExpertTier::HostSlots::Preserve)) return false;
             tier->promote(l, lk);
         }
         log_rows = 0;

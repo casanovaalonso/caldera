@@ -1861,13 +1861,14 @@ basalt_embed_manifest(iq_parity)
 # BUILD directory (the source tree is not touched).  The CTest fixture makes generation-to-test order
 # explicit even under parallel execution; a fixture-generation failure fails iq_parity with it.
 
+endif()  # BASALT_BACKEND STREQUAL "CUDA" (route_tail_skip_parity..iq_parity)
+
 # the model registry: models by shape, quants by tensor format (CPU)
 add_executable(model_registry_test tests/program/model_registry_test.cpp)
 target_link_libraries(model_registry_test PRIVATE models engine_session platform warnings)
 basalt_embed_manifest(model_registry_test)
 basalt_cpu_test(NAME model_registry_test COMMAND model_registry_test)
 set_tests_properties(model_registry_test PROPERTIES TIMEOUT 60)
-endif()  # BASALT_BACKEND STREQUAL "CUDA" (route_tail_skip_parity..model_registry_test)
 
 # writing a community run file under docs/community/runs: formatting cases, and a byte comparison with
 # tools/check_benchmarks.py (python3)
@@ -2507,7 +2508,6 @@ target_compile_definitions(file_reads_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_C
 target_link_libraries(file_reads_test PRIVATE platform Threads::Threads)
 basalt_embed_manifest(file_reads_test)
 basalt_cpu_test(NAME file_reads_test COMMAND file_reads_test)
-if(BASALT_BACKEND STREQUAL "CUDA")
 # the shared expert tier on a synthetic pack: slots follow a routing stream with an admission threshold (needs a GPU)
 add_executable(expert_tier_test tests/core/expert_tier_test.cpp)
 target_include_directories(expert_tier_test PRIVATE include ${_gpu_include_directories})
@@ -2516,7 +2516,6 @@ target_link_libraries(expert_tier_test PRIVATE expert_tier ${_gpu_runtime_target
 basalt_embed_manifest(expert_tier_test)
 basalt_gpu_test(NAME expert_tier_test COMMAND expert_tier_test)
 set_tests_properties(expert_tier_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-endif()
 add_executable(exact_slots_test tests/core/exact_slots_test.cpp)
 target_include_directories(exact_slots_test PRIVATE include)
 target_link_libraries(exact_slots_test PRIVATE warnings)

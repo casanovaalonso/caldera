@@ -7,7 +7,7 @@ and exposes Caldera's chat interface and OpenAI-compatible API.
 
 For the experimental [Mistral 5 Nano text path](docs/pumita-nano.md),
 use a Mistral-enabled build. The guide covers conversion, AVX2 + HIP
-generation and the current speculative decoding parity limitation.
+generation and how to verify speculative decoding against greedy output.
 
 **[Build, download and chat on Windows](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md)** ·
 [Pumita 2.25 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.25bpw) · [Pumita 2.75 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.75bpw) ·
