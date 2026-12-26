@@ -96,8 +96,15 @@ int main(int argc, char** argv) {
         float* sp[T]; float* ap[T];
         for (int t = 0; t < T; ++t) { sp[t] = scalar_rows.data() + t * W; ap[t] = avx_rows.data() + t * W; }
         cpu::h64_rotated_rows_scalar<F>(blob.data() + f.down_off, f.d_row, hs, T, sp, 0, W);
-        cpu::h64_rotated_rows_avx2(blob.data() + f.down_off, f.d_row, F, hs, T, ap, 0, W);
-        compare(avx_rows, scalar_rows, "AVX2 vs scalar rotated down");
+        for (int nt = 1; nt <= T; ++nt) {
+            std::fill(avx_rows.begin(), avx_rows.end(), 0.f);
+            cpu::h64_rotated_rows_avx2(blob.data() + f.down_off, f.d_row, F, hs, nt, ap, 0, W);
+            const auto used = nt * W;
+            compare({avx_rows.begin(), avx_rows.begin() + used},
+                    {scalar_rows.begin(), scalar_rows.begin() + used}, "AVX2 vs scalar rotated down");
+            require(std::all_of(avx_rows.begin() + used, avx_rows.end(), [](float v) { return v == 0.f; }),
+                    "AVX2 wrote past active tokens");
+        }
     }
 #endif
 
@@ -127,16 +134,18 @@ int main(int argc, char** argv) {
         // Ten distinct blobs represent actual routed host misses. This measures
         // only expert compute; it makes no end-to-end or memory-traffic claim.
         std::vector<std::vector<uint8_t>> experts(10, blob);
-        const auto start = std::chrono::steady_clock::now();
-        for (int rep = 0; rep < 3; ++rep)
-            for (const auto& expert : experts) {
-                cpu::native_gu_rows(f, expert.data(), acts, T, mids, 0, F);
-                for (int t = 0; t < T; ++t) cpu::native_quant_h(f, mids[t], hq.data() + t * F);
-                cpu::native_down_rows(f, expert.data(), hs, T, ys, 0, W);
-            }
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 3.;
-        std::printf("CPU Nano H64 ten host experts x %d tokens: %.3f ms, %.3f MB compressed weights per pass\n",
-                    T, ms, 10. * double(f.bytes) / 1.e6);
+        for (int nt : {1, T}) {
+            const auto start = std::chrono::steady_clock::now();
+            for (int rep = 0; rep < 3; ++rep)
+                for (const auto& expert : experts) {
+                    cpu::native_gu_rows(f, expert.data(), acts, nt, mids, 0, F);
+                    for (int t = 0; t < nt; ++t) cpu::native_quant_h(f, mids[t], hq.data() + t * F);
+                    cpu::native_down_rows(f, expert.data(), hs, nt, ys, 0, W);
+                }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 3.;
+            std::printf("CPU Nano H64 ten host experts x %d tokens: %.3f ms, %.3f MB compressed weights per pass\n",
+                        nt, ms, 10. * double(f.bytes) / 1.e6);
+        }
     }
     std::printf("Nano H64 CPU parity passed\n");
     return 0;

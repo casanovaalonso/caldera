@@ -114,15 +114,15 @@ void h64_rotate_act_avx2(const float* x, float* rotated, int width) {
 
 void h64_rotated_rows_avx2(const uint8_t* matrix, size_t row_bytes, int width, const void* const* act,
                            int nt, float* const* out, int r0, int r1) {
-    if (nt <= 0) return;
+    if (nt <= 0 || r0 >= r1) return;
     const auto shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
     const auto mask = _mm256_set1_epi32(4095);
-    // Four token accumulators reuse each codebook gather. Each token keeps the
-    // same reduction tree irrespective of token count or row partition.
-    for (int r = r0; r < r1; ++r) {
-        for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int count = std::min(4, nt - t0);
-            __m256d sums[4][2];
+    // A single-token visit should keep both sums in registers. Make the
+    // number of token accumulators constant without duplicating the decoder.
+    // Every specialization uses the same reduction order for each token.
+    const auto tile = [&]<int count>(int t0) {
+        for (int r = r0; r < r1; ++r) {
+            __m256d sums[count][2];
             for (int t = 0; t < count; ++t) sums[t][0] = sums[t][1] = _mm256_setzero_pd();
             bool valid = true;
             for (int b = 0; b < width / 64; ++b) {
@@ -153,6 +153,13 @@ void h64_rotated_rows_avx2(const uint8_t* matrix, size_t row_bytes, int width, c
                                       : std::numeric_limits<float>::quiet_NaN();
             }
         }
+    };
+    int t = 0;
+    for (; t + 4 <= nt; t += 4) tile.template operator()<4>(t);
+    switch (nt - t) {
+        case 3: tile.template operator()<3>(t); break;
+        case 2: tile.template operator()<2>(t); break;
+        case 1: tile.template operator()<1>(t); break;
     }
 }
 
