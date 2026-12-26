@@ -280,6 +280,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
+    if (g.h64 && req.gpus.cards.size() > 1)
+        return fail("Pumita Nano supports a single GPU with optional host experts");
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
         return fail("a second card runs in --gpu-mode peer only");
     desc_.arch = "mistral5";
@@ -379,7 +381,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         return fail("invalid MXFP4 expert geometry or activation clamp");
     const uint64_t expert_bytes = pack_.experts_range.size();
     for (const ExpertLayer& el : pack_.experts) {
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+        if (!g.h64 && el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
         if (el.offset > expert_bytes || el.blob_bytes > (expert_bytes - el.offset) / (uint64_t) g.n_expert)
             return fail("experts.layout: a layer extends past the experts section");
@@ -427,9 +429,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (%s) %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
-                      (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+                      (double) weight_bytes_ / (double) kGiB, g.h64 ? "Pumita H64" : "MXFP4", (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
@@ -501,7 +503,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     core::ExpertTier::Reserve res;
     res.copies = need;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
+    // H64 uses only windows (Session::chunk_from); no staging copies or chunk workspace.
+    const uint64_t prompt_room = g.h64 ? 0 : PromptPath::reserve_bytes(g, ctx_);
     res.homes = need + prompt_room;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
@@ -527,7 +530,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     tier_->expert_map(hm_tot, hm_vec, rt_vec);
     bool has_main_homes = false;
     for (uint8_t v : hm_vec) if (v == 1) { has_main_homes = true; break; }
-    if (has_main_homes) {
+    if (has_main_homes && !pack_.geo.h64) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();
         for (int l = 0; l < layers; ++l) {

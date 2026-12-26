@@ -2,6 +2,7 @@
 #include "models/mistral5/pack.hpp"
 
 #include "basalt/model/pack_json.hpp"
+#include "basalt/kernels/trellis_h64.hpp"
 
 #include <sstream>
 
@@ -11,7 +12,7 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
-constexpr int kTypeMxfp4 = 39;
+constexpr int kTypeMxfp4 = 39, kTypeH64 = kernels::kTrellisH64;
 
 }  // namespace
 
@@ -152,8 +153,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != dt ||
+            (gu != kTypeMxfp4 && gu != kTypeH64)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
@@ -165,6 +166,46 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    g.h64 = g.n_moe > 0 && p.experts.front().gu_type == kTypeH64;
+    for (int l = 0; l < n_layers; ++l) {
+        if (p.experts[l].gu_type != (g.h64 && l < g.n_moe ? kTypeH64 : kTypeMxfp4)) {
+            err = "experts.layout: expected uniform target experts and an MXFP4 drafter";
+            return false;
+        }
+    }
+    if (g.h64) {
+#ifndef BASALT_TRELLIS_H64
+        err = "Pumita experts require a HIP build with BASALT_H64_TABLE";
+        return false;
+#else
+        const Json* info = meta.get("pumita");
+        const auto matches = [info](const char* key, const char* value) {
+            const Json* j = info && info->is_object() ? info->get(key) : nullptr;
+            return j && j->is_string() && j->s == value;
+        };
+        if (!matches("format", "mistral5-nano-h64-v1") || !matches("expert_order", "up|down") ||
+            !matches("table_sha256", "ccf5da1fcfc0fc380f2d51db3054ed2da64ea109a046a8523e7c1946a86d039f")) {
+            err = "missing or incompatible Pumita format, expert order or codebook";
+            return false;
+        }
+        if (g.n_latent != 768 || g.n_ff_exp != 4096 || g.clamp != 16.f || g.n_expert != 512 || g.n_used != 10 ||
+            g.n_moe != 28 || g.vision) {
+            err = "expected Mistral 5 Nano text-only Pumita geometry";
+            return false;
+        }
+        uint64_t end = 0;
+        for (const auto& layer : p.experts) {
+            const uint64_t bytes = 2ull * 768 * 4096 * (layer.gu_type == kTypeH64 ? 18 : 34) / 64;
+            const uint64_t span = bytes * g.n_expert;
+            if (layer.blob_bytes != bytes || layer.offset < end || layer.offset > p.experts_range.size() ||
+                span > p.experts_range.size() - layer.offset) {
+                err = "invalid Pumita expert size, order or extent";
+                return false;
+            }
+            end = layer.offset + span;
+        }
+#endif
+    }
     return true;
 }
 

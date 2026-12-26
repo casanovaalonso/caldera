@@ -17,6 +17,7 @@
 #if defined(BASALT_TRELLIS_H64)
 #include "basalt/kernels/trellis_h64.hpp"
 #include "basalt/kernels/cpu/trellis_h64.hpp"
+#include "basalt/kernels/cpu/trellis_nano.hpp"
 #endif
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -49,6 +50,28 @@ bool h64_use_avx2() {
         return available;
     }();
     return enabled;
+}
+
+bool h64_nano(const NativeFmt& f) {
+    return f.gu_type == kTrellisH64 && f.up_type == kTrellisH64 && f.d_type == kTrellisH64 &&
+           f.n_embd == 768 && f.n_ff == 4096;
+}
+
+template<unsigned Width>
+void h64_rotate_act(const float* x, void* dst) {
+#if defined(BASALT_H64_CPU_AVX2)
+    if (h64_use_avx2()) return h64_rotate_act_avx2(x, static_cast<float*>(dst), Width);
+#endif
+    h64_rotate_act_scalar<Width>(x, static_cast<float*>(dst));
+}
+
+template<unsigned Width>
+void h64_rotated_rows(const uint8_t* matrix, size_t stride, const void* const* act,
+                      int nt, float* const* out, int r0, int r1) {
+#if defined(BASALT_H64_CPU_AVX2)
+    if (h64_use_avx2()) return h64_rotated_rows_avx2(matrix, stride, Width, act, nt, out, r0, r1);
+#endif
+    h64_rotated_rows_scalar<Width>(matrix, stride, act, nt, out, r0, r1);
 }
 
 template<unsigned Width>
@@ -259,7 +282,9 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         gu_type == kH64DownQ4 || up_type == kH64DownQ4 || d_type == kH64DownQ4) {
         const int up = up_type == -1 ? gu_type : up_type;
         const auto bytes = h64_v8_blob_bytes(gu_type, d_type, up);
-        if (!bytes || n_embd != 2048 || n_ff != 512 || swiglu_limit != 0.f) {
+        const bool nano = gu_type == kTrellisH64 && d_type == kTrellisH64 && up == kTrellisH64 &&
+                          n_embd == 768 && n_ff == 4096;
+        if ((!nano && (!bytes || n_embd != 2048 || n_ff != 512)) || swiglu_limit != 0.f) {
             err = "native experts: invalid H64/Q4 geometry or projection types";
             return false;
         }
@@ -272,9 +297,12 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.gu_row = f.up_row = size_t(n_embd / 64) * (gu_type == kH64DownQ4 ? 34 : 18);
         f.d_row = size_t(n_ff / 64) * (d_type == kH64DownQ4 ? 34 : 18);
         // Offsets always point to the beginning of a matrix, including its optional header.
-        f.up_off = gu_type == kH64DownQ4 ? kH64Q4MatrixBytes : kH64MatrixBytes;
+        f.up_off = nano ? f.up_row * size_t(n_ff) :
+                   gu_type == kH64DownQ4 ? kH64Q4MatrixBytes : kH64MatrixBytes;
         f.down_off = 2 * f.up_off;
-        f.bytes = bytes;
+        f.bytes = nano ? f.down_off + f.d_row * size_t(n_embd) : bytes;
+        // Nano must next be finalized with native_fmt_gateless. Its resulting
+        // blob is [up | down], with no gate matrix or role-specific header.
         f.act_bytes = sizeof(float) * size_t(n_embd);
         f.h_bytes = sizeof(float) * size_t(n_ff);
         return true;
@@ -441,6 +469,9 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+#if defined(BASALT_TRELLIS_H64)
+    if (h64_nano(f)) { h64_rotate_act<768>(x, dst); return; }
+#endif
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
         return;
@@ -449,6 +480,9 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+#if defined(BASALT_TRELLIS_H64)
+    if (h64_nano(f)) { h64_rotate_act<4096>(h, dst); return; }
+#endif
     if (f.d_act == kNativeActF32) {
         std::memcpy(dst, h, f.h_bytes);
         return;
@@ -466,6 +500,24 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
 #if defined(BASALT_TRELLIS_H64)
+    if (h64_nano(f)) {
+        if (!(f.relu2_cap > 0.f) || !std::isfinite(f.relu2_cap) || f.gate_softcap != 0.f ||
+            f.up_softcap != 0.f || f.swiglu_limit != 0.f || f.gelu || f.up_off != 0) {
+            basalt::log::error("basalt", "native_gu_rows: Nano H64 requires gateless capped squared ReLU");
+            std::abort();
+        }
+        if (nt <= 0) return;
+        h64_rotated_rows<768>(blob + f.up_off, f.up_row, act, nt, ff, r0, r1);
+        const float cap = f.relu2_cap;
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; ++r) {
+                const float x = ff[t][r];
+                // Preserve NaNs from an invalid packed scale.
+                const float v = x <= 0.f ? 0.f : cap * std::tanh(x / cap);
+                ff[t][r] = v * v;
+            }
+        return;
+    }
     if (f.gu_type == kTrellisH64 || f.gu_type == kH64DownQ4) {
         if (f.relu2_cap != 0.f || f.gate_softcap != 0.f || f.up_softcap != 0.f || f.swiglu_limit != 0.f || f.gelu) {
             basalt::log::error("basalt", "native_gu_rows: circular H64 requires plain SwiGLU");
@@ -617,6 +669,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
 #if defined(BASALT_TRELLIS_H64)
+    if (h64_nano(f)) {
+        h64_rotated_rows<4096>(blob + f.down_off, f.d_row, hq, nt, out, r0, r1);
+        return;
+    }
     if (f.d_type == kTrellisH64 || f.d_type == kH64DownQ4) {
         if (nt <= 0) return;
         float down[512];

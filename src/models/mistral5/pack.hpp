@@ -38,6 +38,7 @@ struct Geometry {
     float max_forget = 0.1f;
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
+    bool h64 = false;  ///< Pumita up/down in every target layer; the optional drafter stays MXFP4
     float routed_scale = 1.f, clamp = 16.f;
     // MTP
     int mtp_layers = 0, mtp_depth = 0;

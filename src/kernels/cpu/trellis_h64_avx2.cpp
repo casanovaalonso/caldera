@@ -79,3 +79,81 @@ void decode_row(const uint8_t* src, float (&row)[Width]) {
 void h64_decode_row_avx2(const uint8_t* src, float (&row)[512]) { decode_row(src, row); }
 void h64_decode_row_avx2(const uint8_t* src, float (&row)[2048]) { decode_row(src, row); }
 } // namespace basalt::kernels::cpu
+
+// Nano's two-projection experts use widths 768/4096. Rotate the activation,
+// rather than every matrix row, then gather codebook coefficients directly.
+namespace basalt::kernels::cpu {
+
+void h64_rotate_act_avx2(const float* x, float* rotated, int width) {
+    const int stride = width / 64;
+    for (int b = 0; b < stride; b += 4) {
+        __m256d v[64];
+        for (int j = 0; j < 64; ++j) {
+            const int k = j * stride + b;
+            double signs[4];
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                const unsigned n = unsigned(k) + lane + 1;
+                signs[lane] = (((n * 2654435761u) ^ (n * n * 2246822519u)) >> 31) ? -0.125 : 0.125;
+            }
+            v[j] = _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + k)), _mm256_loadu_pd(signs));
+        }
+        for (int step = 1; step < 64; step *= 2)
+            for (int base = 0; base < 64; base += 2 * step)
+                for (int j = base; j < base + step; ++j) {
+                    const auto a = v[j], c = v[j + step];
+                    v[j] = _mm256_add_pd(a, c);
+                    v[j + step] = _mm256_sub_pd(a, c);
+                }
+        for (int j = 0; j < 64; ++j) {
+            float values[4];
+            _mm_storeu_ps(values, _mm256_cvtpd_ps(v[j]));
+            for (int lane = 0; lane < 4; ++lane) rotated[(b + lane) * 64 + j] = values[lane];
+        }
+    }
+}
+
+void h64_rotated_rows_avx2(const uint8_t* matrix, size_t row_bytes, int width, const void* const* act,
+                           int nt, float* const* out, int r0, int r1) {
+    if (nt <= 0) return;
+    const auto shifts = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const auto mask = _mm256_set1_epi32(4095);
+    // Four token accumulators reuse each codebook gather. Each token keeps the
+    // same reduction tree irrespective of token count or row partition.
+    for (int r = r0; r < r1; ++r) {
+        for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int count = std::min(4, nt - t0);
+            __m256d sums[4][2];
+            for (int t = 0; t < count; ++t) sums[t][0] = sums[t][1] = _mm256_setzero_pd();
+            bool valid = true;
+            for (int b = 0; b < width / 64; ++b) {
+                const auto* p = matrix + size_t(r) * row_bytes + b * 18;
+                const unsigned scale_bits = p[0] | (p[1] << 8);
+                if (!scale_bits || scale_bits >= 0x7c00) { valid = false; break; }
+                const auto scale = _mm256_set1_ps(ggml_fp16_to_fp32(uint16_t(scale_bits)));
+                unsigned previous = (p[16] | (p[17] << 8)) >> 6;
+                for (int i = 0; i < 64; i += 8) {
+                    const unsigned next = p[2 + i / 4] | (p[3 + i / 4] << 8);
+                    const auto bits = _mm256_set1_epi32(int(previous | (next << 10)));
+                    previous = next >> 6;
+                    const auto index = _mm256_and_si256(_mm256_srlv_epi32(bits, shifts), mask);
+                    const auto coeff = _mm256_mul_ps(_mm256_i32gather_ps(windows, index, 4), scale);
+                    const auto lo = _mm256_cvtps_pd(_mm256_castps256_ps128(coeff));
+                    const auto hi = _mm256_cvtps_pd(_mm256_extractf128_ps(coeff, 1));
+                    for (int t = 0; t < count; ++t) {
+                        const float* x = static_cast<const float*>(act[t0 + t]) + b * 64 + i;
+                        sums[t][0] = _mm256_add_pd(sums[t][0], _mm256_mul_pd(lo, _mm256_cvtps_pd(_mm_loadu_ps(x))));
+                        sums[t][1] = _mm256_add_pd(sums[t][1], _mm256_mul_pd(hi, _mm256_cvtps_pd(_mm_loadu_ps(x + 4))));
+                    }
+                }
+            }
+            for (int t = 0; t < count; ++t) {
+                double lanes[4];
+                _mm256_storeu_pd(lanes, _mm256_add_pd(sums[t][0], sums[t][1]));
+                out[t0 + t][r] = valid ? float(((lanes[0] + lanes[1]) + lanes[2]) + lanes[3])
+                                      : std::numeric_limits<float>::quiet_NaN();
+            }
+        }
+    }
+}
+
+} // namespace basalt::kernels::cpu

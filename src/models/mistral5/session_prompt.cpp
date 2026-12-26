@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace basalt::models::mistral5 {
 
@@ -115,6 +116,8 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
+    // The staged large-chunk path assumes MXFP4. Windowed reads use the same hybrid kernels as decode.
+    if (g_.h64) return std::numeric_limits<int>::max();
     constexpr int kCopiedFrom = 320;
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }

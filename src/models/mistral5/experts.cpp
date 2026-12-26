@@ -73,6 +73,9 @@ struct TierExperts::Impl {
     std::vector<int> job_of;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
+    // Written by the server alone, read only after join. Includes prompt and verification rows.
+    uint64_t host_pairs = 0, local_pairs = 0;
+    bool h64 = false;
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -90,6 +93,9 @@ struct TierExperts::Impl {
                 nap_cv.notify_all();
             }
             server.join();
+            if (h64) basalt::log::info("basalt mistral5", "Pumita pairs in mixed/host windows: CPU %llu, GPU %llu "
+                                       "(excludes GPU-only visits)", (unsigned long long) host_pairs,
+                                       (unsigned long long) local_pairs);
         }
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
@@ -131,12 +137,14 @@ struct TierExperts::Impl {
                 return;
             }
         }
+        const uint64_t previous = host_pairs;
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            if (h64) ++host_pairs;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -148,6 +156,7 @@ struct TierExperts::Impl {
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
         }
+        if (h64) local_pairs += n - (host_pairs - previous);
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
@@ -339,6 +348,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     }
     // RAM promotions can wait for several merges, saving external event nodes in the graph.
     // Keep the peer refill and doorbell order unchanged, with a release at every layer.
+    p.h64 = g.h64;
     p.learn_layers = g.n_moe;
     p.layers_per_event = tier.peers().empty() ? 4 : 1;
     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);

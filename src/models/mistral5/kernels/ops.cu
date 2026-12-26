@@ -6,6 +6,7 @@
 #include "basalt/kernels/pdl.hpp"
 #if defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
+#include "basalt/kernels/native_mmvq.hpp"
 #else
 #include <cuda_pipeline.h>
 #endif
@@ -995,9 +996,32 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
                    float* y, void* yq, void* stream) {
     if (rows <= 0) return;
+#if defined(__HIPCC__)
+    // Quantize the materialized FP32 rows, exactly as native_quantize_q8_1
+    // does. HIP's fused register expression can round the q8_1 sum differently
+    // from a subsequent read of y, even when the normed values agree.
+    bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, nullptr);
+    check("gdp_gate_norm");
+    if (yq) {
+        // The native API requires an explicit stream. A null model stream is
+        // HIP's legacy default stream, not a request for a separate queue.
+        void* quant_stream = stream ? stream : static_cast<void*>(hipStreamLegacy);
+        // Flatten complete 32-value blocks, avoiding the native API's column
+        // limit for callers that request codes for a long prompt window.
+        const int64_t total = int64_t(rows) * s.heads * kGdpV;
+        for (int64_t offset = 0; offset < total;) {
+            const int count = (int) std::min<int64_t>(total - offset, int64_t(1) << 30);
+            bk::native_quantize_q8_1(y + offset, static_cast<Q81*>(yq) + offset / 32,
+                                     count, 1, quant_stream);
+            offset += count;
+        }
+    }
+#else
     bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
         (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
     check("gdp_gate_norm");
+#endif
 }
 
 }  // namespace basalt::models::mistral5

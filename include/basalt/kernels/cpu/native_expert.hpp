@@ -22,7 +22,8 @@ inline constexpr size_t kNativeActBytes = 6144;
 inline constexpr int kNativeMaxFF = 4096;
 /// Bytes of the largest down activation (4096 values as float for H64/STQ/EXL3, or Q8_K / Q8_0).
 inline constexpr size_t kNativeHBytes = 16384;
-/// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
+/// `NativeFmt::gu_act` / `d_act` of F32 activation storage (ggml F32). Nano H64
+/// stores the signed/interleaved Hadamard activation in these floats; other formats keep raw values.
 inline constexpr int kNativeActF32 = 0;
 
 /// One layer's native expert geometry.  Gate and up usually share a type; a layer whose up rows have their own type
@@ -59,9 +60,9 @@ void native_fmt_gateless(NativeFmt& f, float cap);
 /// or the widest `act_bytes` of the layout's layers when that is more (EXL3), rounded up to 64.  Valid once the layout is loaded.
 size_t native_act_stride();
 
-/// x (n_embd floats) -> the gate/up activation (act_bytes).
+/// x (n_embd floats) -> the gate/up activation (act_bytes); Nano H64 rotates it once.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
-/// h (n_ff floats) -> the down activation (h_bytes; zeros past n_ff up to n_ffk).
+/// h (n_ff floats) -> the down activation (h_bytes; zeros past n_ff up to n_ffk). Nano H64 rotates it once.
 void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 
 /// NVFP4 blobs end in FP32 {s_gate, s_up, s_down, 0}: the scale tail's byte count.

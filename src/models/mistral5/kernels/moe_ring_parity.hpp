@@ -44,8 +44,19 @@ inline bool test_moe_ring() {
         std::fill_n(h->ids, r * K, -1);
         publish(r, v, off);
         const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!ring.load(std::memory_order_acquire))
-            if (std::chrono::steady_clock::now() > end) throw std::runtime_error("moe_ring timed out");
+        while (!ring.load(std::memory_order_acquire)) {
+            // A pure host spin can leave an asynchronous HIP launch buffered on
+            // Windows. Query the stream without synchronizing: the payload must
+            // still become visible through the ring's system-scope acquire.
+            const cudaError_t status = cudaStreamQuery(nullptr);
+            if (status != cudaSuccess && status != cudaErrorNotReady)
+                throw std::runtime_error(std::string("moe_ring stream query: ") + cudaGetErrorString(status));
+            if (status == cudaSuccess && !ring.load(std::memory_order_acquire))
+                throw std::runtime_error("moe_ring stream completed without publishing ring at visit " + std::to_string(v));
+            if (std::chrono::steady_clock::now() > end && !ring.load(std::memory_order_acquire))
+                throw std::runtime_error("moe_ring timed out with stream pending at visit " + std::to_string(v) +
+                                         ", rows " + std::to_string(r));
+        }
         ok &= ring.load() == (1u | (uint32_t) v << 8 | (uint32_t) r << 16);
         ok &= ticket.load(std::memory_order_relaxed) == (uint32_t) v + 1;
         ok &= std::equal(h->ids, h->ids + r * K, ids.data() + off * K);

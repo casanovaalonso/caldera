@@ -1,6 +1,10 @@
 // src/models/mistral5/session_forward.cpp - a Mistral 5 session's forward: a call's staging, the window's graph, the
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
+#ifdef BASALT_TRELLIS_H64
+#include "kernels/hip/trellis_h64/nano.h"
+#include <stdexcept>
+#endif
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -290,8 +294,18 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+    const bool h64 = g_.h64 && mw.layer < g_.n_moe;
+    if (!h64) bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
     bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+#ifdef BASALT_TRELLIS_H64
+    if (h64) {
+        const int n = rows * k;
+        const auto rc = trellis_h64::nano_grouped(w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+                                                   std::min(n, g_.n_expert), n, w.lat, w.ex_scr, w.ex_rows, stream_);
+        if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc));
+        return;
+    }
+#endif
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;

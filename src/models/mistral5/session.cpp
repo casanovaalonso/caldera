@@ -1,6 +1,10 @@
 // src/models/mistral5/session.cpp - a Mistral 5 session's buffers, the settling of a window's kept rows, make_session and
 // session_bytes.
 #include "models/mistral5/session_internal.hpp"
+#ifdef BASALT_TRELLIS_H64
+#include "kernels/hip/trellis_h64/nano.h"
+#include <stdexcept>
+#endif
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
@@ -105,7 +109,11 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     {
         bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
         bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
+        size_t bytes = bk::native_expert_scratch_bytes(L, RW * g.n_used);
+#ifdef BASALT_TRELLIS_H64
+        if (g.h64) bytes = std::max(bytes, sizeof(float) * RW * g.n_used * trellis_h64::nano_scratch_floats_per_entry);
+#endif
+        w.ex_scr = a(bytes);
     }
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
