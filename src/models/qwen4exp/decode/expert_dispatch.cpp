@@ -84,6 +84,14 @@ constexpr int64_t kMaxWindowRows = basalt::kernels::kVerifyMaxT;
 constexpr int64_t kMaxWindowEntries = kMaxWindowRows * 10;
 // entries of one group the grouped GPU kernels take (s2_expert_grouped.cu's GMAX)
 constexpr int kGroupMaxEntries = 8;
+
+// A pending event is normal overlap; every other query failure is a failed dispatch.
+constexpr bool hit_event_ok(cudaError_t status) {
+    return status == cudaSuccess || status == cudaErrorNotReady;
+}
+static_assert(hit_event_ok(cudaSuccess));
+static_assert(hit_event_ok(cudaErrorNotReady));
+static_assert(!hit_event_ok(cudaErrorInvalidValue));
 }  // namespace
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
@@ -401,6 +409,16 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;
     cudaStream_t cs = (cudaStream_t) stream;
+    const auto fail_hit = [&](const char* message, cudaError_t status = cudaSuccess) {
+        d.hit_pending = false;
+        d.hit_fail = message;
+        d.failed = true;
+        d.fail = message;
+        d.fail_layer = d.layers;
+        if (status != cudaSuccess)
+            basalt::log::error("basalt", "%s (layer %lld): %s", message, (long long) d.layers,
+                               cudaGetErrorString(status));
+    };
 
     if (phase == HitPhase::Launch) {
         d.decided = false;
@@ -430,10 +448,11 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
                 if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(d.layers, e))) {
-                    d.failed = true;
-                    d.fail = "the expert cache could not fill a slot";
-                    d.fail_layer = d.layers;
+                    fail_hit("the expert cache could not fill a slot");
                     d.fail_expert = e;
+                    if (!ferr.empty())
+                        basalt::log::error("basalt", "%s (layer %lld, expert %lld)", ferr.c_str(),
+                                           (long long) d.layers, (long long) e);
                     return;
                 }
                 ++d.cache_admitted;
@@ -453,12 +472,13 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // `hit_out` is ZEROED rather than overwritten: the kernel writes only the rows this layer's hits own,
         // so a row that was a hit last layer and a miss this one would still hold last layer's expert and
         // `add_inplace` would sum it in.  Finite, plausible, wrong.
-        if (cudaMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs) != cudaSuccess ||
-            cudaMemcpyAsync(d.d_slot, d.h_slot.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-            cudaMemcpyAsync(d.d_dst, d.h_dst.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
-            d.hit_fail = "the hit list could not be staged";
-            d.failed = true;
-            d.fail = d.hit_fail;
+        cudaError_t staged = cudaMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs);
+        if (staged == cudaSuccess)
+            staged = cudaMemcpyAsync(d.d_slot, d.h_slot.data(), list_bytes, cudaMemcpyHostToDevice, cs);
+        if (staged == cudaSuccess)
+            staged = cudaMemcpyAsync(d.d_dst, d.h_dst.data(), list_bytes, cudaMemcpyHostToDevice, cs);
+        if (staged != cudaSuccess) {
+            fail_hit("the hit list could not be staged", staged);
             return;
         }
         // The activation is quantized HERE rather than reused from `s.moe.x_q8_0`, which `post[l-1]` wrote from
@@ -470,8 +490,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // the CPU's rule and scale, and the kernel takes the fp32 array.  Falling back to fp16 `d` would
         // reintroduce the divergence, so the scales are required here rather than optional.
         if (d.x_q8_0_hit_scale == nullptr) {
-            d.failed = true;
-            d.fail = "the hit path has no fp32 activation scales";
+            fail_hit("the hit path has no fp32 activation scales");
             return;
         }
         // the layer's width: its activation row, the q8_0 blocks and the scales are sized by it (token_path.cpp)
@@ -479,13 +498,26 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                                               (int64_t) basalt::kernels::cpu::expert_layout().fmt[(size_t) d.layers].n_embd, cs);
         basalt::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
-        d.hit_pending = true;
+        const cudaError_t launched = cudaPeekAtLastError();
+        if (launched != cudaSuccess) {
+            fail_hit("the hit kernels could not be launched", launched);
+            return;
+        }
         if (d.hit_done != nullptr) {
-            cudaEventRecord((cudaEvent_t) d.hit_done, cs);
+            const cudaError_t recorded = cudaEventRecord((cudaEvent_t) d.hit_done, cs);
+            if (recorded != cudaSuccess) {
+                fail_hit("the hit completion event could not be recorded", recorded);
+                return;
+            }
             // ONE driver entry here: if the work was waiting for the host to enter the driver, this is what lets it
             // start while the pool runs.
-            (void) cudaEventQuery((cudaEvent_t) d.hit_done);
+            const cudaError_t queried = cudaEventQuery((cudaEvent_t) d.hit_done);
+            if (!hit_event_ok(queried)) {
+                fail_hit("the hit completion event could not be queried", queried);
+                return;
+            }
         }
+        d.hit_pending = true;
         return;
     }
 
@@ -496,10 +528,17 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     // so it is the LAST chance to observe a late start: a NOT-READY here means the work had not finished by the
     // time the pool returned, and with no poke in front of it that can only be because it began after.
     if (d.hit_done != nullptr) {
-        if (cudaEventQuery((cudaEvent_t) d.hit_done) == cudaSuccess) ++d.hit_ready;
+        const cudaError_t queried = cudaEventQuery((cudaEvent_t) d.hit_done);
+        if (!hit_event_ok(queried)) {
+            fail_hit("the hit completion event could not be queried", queried);
+            return;
+        }
+        if (queried == cudaSuccess) ++d.hit_ready;
         else ++d.hit_late;
     }
     basalt::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
+    const cudaError_t combined = cudaPeekAtLastError();
+    if (combined != cudaSuccess) fail_hit("the hit results could not be combined", combined);
 }
 
 // ================================ THE RESIDENT ARENA ================================
