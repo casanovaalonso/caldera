@@ -89,11 +89,10 @@ inference parity.
 
 `.github/workflows/pumita-cpu.yml` runs standalone converter, H64, Nano format
 and tokenizer, and release packaging tests on Windows with Python 3.12. The
-separate Pumita-dependent Nano orchestration and publication integration job
-runs only when repository variable `PUMITA_REV` is set to a full lowercase
-40-character SHA of an accessible compatible companion commit. An unset
-variable skips that job; a passing standalone job does not cover it. The
-checks use synthetic CPU inputs and no GPU, SDK or model download. See
+separate Nano orchestration and publication job uses the Pumita revision
+pinned in the workflow unless the repository supplies a full commit SHA in
+`PUMITA_REV`. Both jobs use synthetic CPU inputs and need no GPU, SDK or
+model download. See
 [CONTRIBUTING](../CONTRIBUTING.md#pumita-fork-checks) for local commands.
 
 # Windows H64 release profile

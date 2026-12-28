@@ -8,11 +8,10 @@ For changes to the H64/Q4 converter, follow [the export contract](docs/pumita-ex
 Use a clean Python 3.12 x64 environment on Windows. The second command
 runs the standalone checks. The third adds the companion checkout's Nano
 and publication contracts.
-For CI, the standalone job always runs on matching workflow triggers. The
-separate companion integration job is skipped unless `PUMITA_REV` is set to
-a full 40-character lowercase SHA of an accessible compatible Pumita commit.
-Record both revisions: setting the variable does not publish a branch or
-establish GPU or model parity.
+On matching triggers, CI runs the standalone and integration jobs separately.
+The [workflow](.github/workflows/pumita-cpu.yml) pins a public Pumita commit.
+To test another compatible revision, set the repository variable `PUMITA_REV`
+to its full 40-character lowercase SHA. Record both revisions with the results.
 
 ```powershell
 python -m pip install --only-binary=:all: --require-hashes -r requirements-pumita-cpu.lock

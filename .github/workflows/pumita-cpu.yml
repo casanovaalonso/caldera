@@ -39,14 +39,14 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pinned CPU dependencies
-        run: python -m pip install --require-hashes --only-binary=:all: -r requirements-pumita-cpu.lock
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-pumita-cpu.lock
       - name: CPU checks
         run: python tools/check_pumita_cpu.py
 
-  # Enable after publishing a compatible Pumita commit and setting PUMITA_REV
-  # to its full 40-character SHA in repository variables.
   nano-integration:
-    if: ${{ vars.PUMITA_REV != '' }}
+    env:
+      PUMITA_REV: ${{ vars.PUMITA_REV || 'd035ef6f9a634215bf3294bb9a7870a22ea68e83' }}
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -55,19 +55,20 @@ jobs:
           persist-credentials: false
       - name: Validate Pumita revision
         shell: pwsh
-        env:
-          PUMITA_REV: ${{ vars.PUMITA_REV }}
-        run: if ($env:PUMITA_REV -cnotmatch '^[0-9a-f]{40}$') { throw 'PUMITA_REV must be a full lowercase commit SHA' }
+        run: |
+          if ($env:PUMITA_REV -cnotmatch '^[0-9a-f]{40}$') { throw 'PUMITA_REV must be a full lowercase commit SHA' }
+          Write-Host "Pumita revision $env:PUMITA_REV"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: casanovaalonso/pumita
-          ref: ${{ vars.PUMITA_REV }}
+          ref: ${{ env.PUMITA_REV }}
           path: .pumita-cpu-checkout
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
       - name: Install pinned CPU dependencies
-        run: python -m pip install --require-hashes --only-binary=:all: -r requirements-pumita-cpu.lock
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-pumita-cpu.lock
       - name: Mistral Nano integration
         run: python tools/check_pumita_cpu.py --pumita .pumita-cpu-checkout --integration-only
