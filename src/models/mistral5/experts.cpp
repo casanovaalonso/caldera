@@ -259,8 +259,7 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
-        tier->settle();
-        return place(stream, err, window);
+        return tier->settle(err) && place(stream, err, window);
     }
 
     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
@@ -362,7 +361,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         }
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
-    tier.settle();
+    if (!tier.settle(err)) return nullptr;
     if (!tier.peers().empty()) {
         std::string why;
         p.pd = PeerDirect::make(tier, g, why);
@@ -434,7 +433,10 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
               p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
+    if (const auto ce = cudaStreamIsCapturing(stream, &cs); ce != cudaSuccess) {
+        p.fail(std::string("merge capture status: ") + cudaGetErrorString(ce));
+        return;
+    }
     const cudaEvent_t done = p.done_ev[(size_t) (l / p.layers_per_event)];
     if (const cudaError_t ce = cudaEventRecordWithFlags(done, stream,
                                                        cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
@@ -446,7 +448,9 @@ void TierExperts::issue_copies() {
     Impl& p = *impl_;
     if (!p.off) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
-    if (std::string err; !p.learn(err)) p.fail(err);
+    std::string err;
+    if (failed(err)) return;
+    if (!p.learn(err)) return p.fail(err);
     for (int l = 0; l < p.learn_layers; ++l)
         p.tier->issue_after(l, p.done_ev[(size_t) (l / p.layers_per_event)]);
 }
@@ -483,6 +487,7 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
 }
 
 bool TierExperts::failed(std::string& err) const {
+    if (impl_->tier->failed(err)) return true;
     if (impl_->pd) {
         if (const int word = impl_->pd->lost(); word != 0) {
             const int layer = (word >> 8) - 1;   // the wait's number in the low byte, its layer plus one above it

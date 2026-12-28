@@ -284,31 +284,33 @@ bool PeerExperts::open_slots(const std::vector<int64_t>& slot_bytes, std::string
     return ck(cudaDeviceSynchronize(), "slots", err);
 }
 
-void PeerExperts::exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes) {
-    slot_out(slot, out, 0, bytes);
-    slot_in(slot, in, 0, bytes);
+cudaError_t PeerExperts::exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes) {
+    const auto rc = slot_out(slot, out, 0, bytes);
+    return rc == cudaSuccess ? slot_in(slot, in, 0, bytes) : rc;
 }
 
-void PeerExperts::slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n) {
+cudaError_t PeerExperts::slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n) {
     On on(device_);
-    cudaMemcpyAsync(out + off, cache_.device_slot(slot) + off, n, cudaMemcpyDeviceToHost, refill_);
+    return cudaMemcpyAsync(out + off, cache_.device_slot(slot) + off, n, cudaMemcpyDeviceToHost, refill_);
 }
 
-void PeerExperts::slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n) {
+cudaError_t PeerExperts::slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n) {
     On on(device_);
-    cudaMemcpyAsync(const_cast<uint8_t*>(cache_.device_slot(slot)) + off, in + off, n, cudaMemcpyHostToDevice, refill_);
+    return cudaMemcpyAsync(const_cast<uint8_t*>(cache_.device_slot(slot)) + off, in + off, n, cudaMemcpyHostToDevice, refill_);
 }
 
-int64_t PeerExperts::mark_in() {
-    if (marks_.empty()) return -1;
+cudaError_t PeerExperts::mark_in(int64_t& mark) {
+    mark = -1;
+    if (marks_.empty()) return cudaSuccess;
     On on(device_);
-    cudaEventRecord(marks_[(size_t) (marks_made_ % (int64_t) marks_.size())], refill_);
-    return marks_made_++;
+    const auto rc = cudaEventRecord(marks_[(size_t) (marks_made_ % (int64_t) marks_.size())], refill_);
+    if (rc == cudaSuccess) mark = marks_made_++;
+    return rc;
 }
 
-void PeerExperts::copies_after(cudaEvent_t ev) {
+cudaError_t PeerExperts::copies_after(cudaEvent_t ev) {
     On on(device_);
-    cudaStreamWaitEvent(refill_, ev, 0);
+    return cudaStreamWaitEvent(refill_, ev, 0);
 }
 
 bool PeerExperts::read_wait(std::string& err) {

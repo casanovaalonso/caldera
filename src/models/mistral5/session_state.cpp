@@ -80,7 +80,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             lent = true;
             attempt = 2;
         }
-        tier->settle();   // the slots given up are unmapped once their experts' copies landed
+        if (!tier->settle(err)) return false;
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;

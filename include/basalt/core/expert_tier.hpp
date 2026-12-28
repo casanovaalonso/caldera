@@ -27,6 +27,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/tier_error.hpp"
 
 #include "basalt/gpu/runtime.hpp"
 
@@ -305,6 +306,11 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
+    bool failed(std::string& err) const { return error_.failed(err); }
+    bool settle(std::string& err) {
+        settle();
+        return !failed(err);
+    }
     /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
     /// when only the file has it. Read-only: no stamp, no promotion.
     struct Source {
@@ -386,6 +392,7 @@ public:
     void expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
 
 private:
+    TierError error_;
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.

@@ -44,7 +44,7 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
     check(peer.slot_stats().unaccounted == 2, "slots without an owner");
     for (int e = 0; e < 2; ++e) {
         peer.admit(0, e, e);
-        peer.slot_in(e, src.blob(0, e), 0, bytes);
+        check(peer.slot_in(e, src.blob(0, e), 0, bytes) == cudaSuccess, "upload peer slot");
     }
     check(peer.read_wait(err), err);
     if (exclusive) peer.set_exclusive(&src);
@@ -58,7 +58,7 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
               std::count_if(r.begin(), r.end(), [](int s) { return s >= 0; }) == 2, "lost or aliased peer slot");
         std::vector<uint8_t> read(bytes);
         for (int i : {a, b}) {
-            peer.slot_out(r[i], read.data(), 0, bytes);
+            check(peer.slot_out(r[i], read.data(), 0, bytes) == cudaSuccess, "download peer slot");
             check(peer.read_wait(err), err);
             check(std::all_of(read.begin(), read.end(), [i](uint8_t v) { return v == i + 1; }), "wrong slot bytes");
         }

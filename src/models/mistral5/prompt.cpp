@@ -250,7 +250,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (err.empty()) err = "the session stream failed";
         return false;
     }
-    tier->settle();
+    if (!tier->settle(err)) return false;
     const auto fallback = [&] {
         free_all();
         if (!restore_tier(st, err)) return false;
@@ -308,7 +308,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                               (unsigned long long) (short_b >> 20), round, most);
             return fallback();
         }
-        tier->settle();
+        if (!tier->settle(err)) return false;
         most = most_off();
     }
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
