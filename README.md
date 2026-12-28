@@ -9,9 +9,15 @@ For the experimental [Mistral 5 Nano text path](docs/pumita-nano.md),
 use a Mistral-enabled build. The guide covers conversion, AVX2 + HIP
 generation and how to verify speculative decoding against greedy output.
 
-**[Build, download and chat on Windows](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md)** ·
+**[Pumita companion repository](https://github.com/casanovaalonso/pumita)** ·
 [Pumita 2.25 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.25bpw) · [Pumita 2.75 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.75bpw) ·
 [General Caldera documentation](docs/caldera.md)
+
+For an extracted Pumita Windows kit, start with `docs/pumita-windows.md`
+in the matching Pumita checkout. For a source build, use its
+`docs/qwen4-amd-windows.md`; for Python callers and model identities, see
+`docs/pumita-api.md` and `docs/pumita-models.md` in that checkout. These
+paths describe the accompanying source tree, not availability of a published kit.
 
 ## Which reader do I need?
 
@@ -21,28 +27,57 @@ generation and how to verify speculative decoding against greedy output.
 | `Qwen4-35B-A3B-Pumita-2.75bpw.basalt` | [D275](docs/trellis-h64-mixed.md), H64 and scalar Q4 selected per expert and projection | 10.31 GiB |
 | [Caldera STQ packs](docs/models/qwen4-35b-a3b.md#community-stq-packs) | Existing STQ PAIR1 path | Varies by pack |
 
+`qwen4:2.25` and `qwen4:2.75` are the CLI names; the numeric aliases still
+work. The catalog in Pumita records the full pack sizes, pinned SHA-256 values,
+download revisions and tested engine requirements. The table above describes
+only the routed expert sections, not the size of the full model files.
+Nano is a separate experimental text path, not one of these official Qwen4
+packs; it needs the [Mistral-enabled reader and conversion](docs/pumita-nano.md).
+
 Caldera already provides AMD inference, expert caching, model tokenization and
 the server. **Use this fork for the H64 formats.** It checks the layout,
 codebook and scales, and dispatches HIP kernels that read the compressed
 experts. The companion repository supplies the BF16 quantizer, the required
-16 KiB level table and the [regression tests](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_H64_WINDOWS.md).
+16 KiB level table and regression fixtures.
 A generic build without the H64 table cannot load these files.
+This guide describes the fork's H64 reader. General upstream Caldera build
+instructions and other GPU targets do not by themselves establish support for
+these packs. Use compatible Pumita and Caldera revisions together, and record
+both revisions when reporting a result; an arbitrary `main` or upstream build
+is not an interoperability guarantee.
 
 For new quantizations, see [Pumita export and the Windows H64 release profile](docs/pumita-export.md).
 
 ## Start a local chat server
 
-If the companion Pumita CLI is installed with its chat dependencies and
-HIP 7.2.1 is configured, register this built checkout once from its root.
-Use `pumita install 2.75 --caldera .` (add `--file PATH` for a local pack),
-then `pumita verify` and `pumita chat`. Subsequent launches need only
-`pumita chat`. The manual invocation follows for direct engine users.
+With an extracted kit, follow the companion kit guide above and use its
+`pumita.cmd`; setup installs the chat dependencies and keeps the SDK path and
+state with that kit unless `PUMITA_HOME` is explicitly set. For the standalone
+CLI, install its chat dependencies, configure HIP 7.2.1, and register this
+built checkout from its root:
 
-The [Windows walkthrough](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md)
-sets up Python 3.12, the ROCm/HIP **7.2.1 development SDK**, the H64 build and
-a verified pack. The tested host had an RX 9070 XT (gfx1201, 16 GiB) and
-32 GiB of RAM. Use the walkthrough first. For subsequent launches, from
-this checkout with the same SDK in PATH and the walkthrough's sibling folders:
+```powershell
+pumita install qwen4:2.75 --caldera .
+pumita verify --mode integrity
+pumita verify --mode load
+pumita verify
+pumita chat
+```
+
+Use `--offline --file PATH` with `install` for an existing official pack.
+`models` reports registration and file presence/size, not a verified hash.
+`verify --mode integrity` checks the pinned bytes without a GPU; `--mode load`
+starts and stops the engine; bare `verify` runs the pinned greedy regression.
+Local custom packs support integrity and load checks but have no pinned
+regression oracle. `benchmark` reports the verified panel's timings, not a
+comparison. See the companion API and models guides for details.
+
+The manual walkthrough sets up Python 3.12, the ROCm/HIP **7.2.1 development
+SDK**, the H64 build and a verified pack. The tested host had an RX 9070 XT
+(gfx1201, 16 GiB) and 32 GiB of RAM. After following its manual download steps,
+use the actual path of that downloaded file below. A CLI download instead lives
+under `PUMITA_HOME/weights` (or `~/.pumita/weights` for the standalone CLI);
+`pumita models` shows the registered path. From this checkout:
 
 ```powershell
 $python = (Resolve-Path ../pumita/.venv/Scripts/python.exe).Path
@@ -55,7 +90,9 @@ $env:HIP_VISIBLE_DEVICES = '0' # Replace with the physical HIP ordinal of the Ra
 For uniform H64, change only the model filename to the first row above.
 Keep the executable under `bin` and the Python server sources in place.
 Once the weights load, open [localhost](http://127.0.0.1:8080/) or send a
-request to [the chat API](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md#chat-over-http).
+request to the OpenAI-compatible API. `pumita serve` starts the API without
+opening a browser; `pumita chat` opens the local UI. See the companion
+`docs/pumita-api.md` for the CLI and HTTP examples.
 Stop with Ctrl+C. The separate `--serve` flag starts the engine's internal
 stdio protocol.
 
@@ -81,8 +118,7 @@ stdio protocol.
 | Run on AMD | [HIP kernels](src/kernels/hip/trellis_h64/) · [kernel selection](cmake/trellis_h64_mode.cmake) | [Decode parity](tests/kernels/trellis_h64_parity.hip) · [grouped experts](tests/kernels/trellis_h64_grouped.hip) |
 | Fit the host memory budget | [PLE planner](src/models/qwen4exp/load/pin_plan.hpp) · [CPU decoder](src/kernels/cpu/trellis_h64_avx2.cpp) | [Memory limits](tests/models/qwen4exp/pin_plan_test.cpp) · [CPU parity](tests/kernels/trellis_h64_cpu.cpp) |
 
-[Quality and timing evidence](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_D275.md#development-measurements)
-· [Build internals](docs/model-file/trellis-h64.md)
+[Build internals](docs/model-file/trellis-h64.md)
 · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## Credits

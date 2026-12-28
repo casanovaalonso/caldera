@@ -4,6 +4,10 @@ Experimental text-only path for the NemoChonk Nano 95B A7B Preview checkpoint at
 `001e8a39c5a0559a4da5683056bcc5547f0a2a18`. Use the Pumita adapter and
 its matching calibration captures. The 2.25 bits per weight apply to the routed
 target matrices. The resulting pack is about 31.06 GiB.
+This is a distinct reader and conversion path from the two official Qwen4
+Pumita packs. The Qwen4 kit's registered-model CLI and regression panel do not
+validate a Nano pack. Use the commands below with a compatible Pumita source
+checkout and a Caldera build containing `mistral5`; record both revisions.
 
 ## Build and convert
 

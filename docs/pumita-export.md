@@ -87,9 +87,14 @@ These tests verify packing, headers, offsets, copied section identity, hash
 and scale refusal, all 40 router pins, and cleanup. They do not establish model quality or GPU
 inference parity.
 
-`.github/workflows/pumita-cpu.yml` runs these CPU tests and release packaging
-tests on the standard `windows-2022` public runner, with Python 3.12 and
-NumPy. It uses no GPU, SDK, model download, cache or artifact upload.
+`.github/workflows/pumita-cpu.yml` runs standalone converter, H64, Nano format
+and tokenizer, and release packaging tests on Windows with Python 3.12. The
+separate Pumita-dependent Nano orchestration and publication integration job
+runs only when repository variable `PUMITA_REV` is set to a full lowercase
+40-character SHA of an accessible compatible companion commit. An unset
+variable skips that job; a passing standalone job does not cover it. The
+checks use synthetic CPU inputs and no GPU, SDK or model download. See
+[CONTRIBUTING](../CONTRIBUTING.md#pumita-fork-checks) for local commands.
 
 # Windows H64 release profile
 
