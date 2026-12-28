@@ -2,6 +2,27 @@
 
 Caldera is a local LLM inference engine for AMD Radeon RDNA 2, RDNA 3, RDNA 3.5, and RDNA 4 GPUs on Linux (ROCm) and Windows (HIP SDK). Every rule below keeps its models fast and correct across those targets.
 
+## Pumita fork checks
+
+For changes to the H64/Q4 converter, follow [the export contract](docs/pumita-export.md).
+Use a clean Python 3.12 x64 environment on Windows. The second command
+runs the standalone checks. The third adds the companion checkout's Nano
+and publication contracts.
+
+```powershell
+python -m pip install --only-binary=:all: --require-hashes -r requirements-pumita-cpu.lock
+python tools/check_pumita_cpu.py
+python tools/check_pumita_cpu.py --pumita ../pumita
+```
+
+For engine changes build the native CPU tests with `BUILD_TESTING=ON`
+and run `ctest -L cpu --no-tests=error --output-on-failure` in the build
+directory. Include the protocol helper executable. On Windows the SDK
+runtime libraries must be discoverable and the memory test needs working
+set privileges. Run GPU tests serially on an idle device, report skips and
+record both repository revisions, model and binary hashes. Preserve the
+first failing trace. A one-device result leaves peer transfers untested.
+
 ## Scope
 
 - **HIP on AMD Radeon GPUs:** Supported targets are RDNA 4 (`gfx1200`, `gfx1201`), RDNA 3.5 (`gfx1150`, `gfx1151`), RDNA 3 (`gfx1100`, `gfx1101`, `gfx1102`), and RDNA 2 (`gfx1030`, `gfx1031`, `gfx1032`). No CPU-only main path (CPU fallback is fine where the GPU path is the default, such as MoE experts held in system RAM or `--vision cpu`).
