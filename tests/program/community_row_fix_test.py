@@ -6,7 +6,6 @@ and with the id the checker computes, and the checker's rules hold.
 
 The rows built here must match plain_row()/odd_row() in community_row_test.cpp.
 """
-import copy
 import json
 import os
 import subprocess

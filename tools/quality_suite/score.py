@@ -5,7 +5,6 @@ reference order. Everything is computed over scored rows; error bars bootstrap w
 import argparse, json, re, sys
 from pathlib import Path
 import numpy as np
-from safetensors import safe_open
 from safetensors.numpy import load_file
 
 def load(ref, test, sel=None):

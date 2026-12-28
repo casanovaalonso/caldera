@@ -7,7 +7,6 @@ The golden ids are made here, with the reference tokenizer, from the pack's voca
 Needs the `regex` package; without it the test is skipped (exit 77).
 """
 import json
-import os
 import pathlib
 import random
 import subprocess

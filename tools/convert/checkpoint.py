@@ -25,7 +25,6 @@ import hashlib
 import json
 import pathlib
 import re
-import struct
 
 import numpy as np
 

@@ -17,7 +17,6 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
-import stq  # noqa: E402
 import verify_museglimmer_stq as V  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
 

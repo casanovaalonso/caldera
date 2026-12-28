@@ -39,7 +39,7 @@ sys.path.insert(0, str(HERE.parent))
 import ggufq  # noqa: E402
 from gguf_reader import BLOCK_GEOMETRY, GGUFFile, TensorInfo  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
-from model_file import ModelFile, TENSOR_ALIGN, Stream  # noqa: E402
+from model_file import ModelFile  # noqa: E402
 
 ARCH = "inkling2"
 TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40}

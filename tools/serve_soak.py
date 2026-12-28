@@ -7,7 +7,7 @@ random OpenAI/Anthropic streaming traffic with cancels, near-limit and over-long
 
 Both print a time series of the total tokens/s and the failures; `soak` also samples /slots, GPU memory and the
 resident memory of the server's process group, and flags requests that stop producing."""
-import argparse, base64, http.client, json, os, random, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, zlib
+import argparse, base64, http.client, json, random, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, zlib
 
 TOPICS = {
     "code": ["Write a complete Python module that implements an LRU cache, a rate limiter and a retry decorator, with docstrings and unit tests.",

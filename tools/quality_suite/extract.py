@@ -1,7 +1,7 @@
 """Reference extraction: vLLM prompt_logprobs over corpus.jsonl -> reference safetensors (top-K log-probs).
   extract.py CORPUS.jsonl OUT.safetensors --model BF16_CHECKPOINT_DIR [--offload-gb N] [--max-model-len N] [--moe-backend NAME]
              [--model-name NAME] [--model-sha HEX] [--limit N]"""
-import argparse, json, sys, time, hashlib, os
+import argparse, json, time, hashlib, os
 import numpy as np
 from safetensors.numpy import save_file
 from transformers import AutoTokenizer

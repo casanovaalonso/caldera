@@ -5,7 +5,7 @@ DATA_DIR holds the six public datasets (see docs/precision/quality-suite.md). Ou
 with --smoke), one conversation per line: {id, source, ids}. Token ids are exact (prompt ids from the chat template +
 generated ids), never re-tokenized. The chat markup follows the checkpoint's family (common.chat_family): Gemma 4's
 chat template, or Qwen4's own encoder (encoding_qwen4.py in the checkpoint) with reasoning effort off."""
-import argparse, glob, gzip, importlib, json, os, random, re, sys, time
+import argparse, glob, importlib, json, os, random, re, time
 import pandas as pd
 from transformers import AutoTokenizer
 from common import chat_family, qwen4_special_ids, special_ids

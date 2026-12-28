@@ -27,7 +27,6 @@ No existing section moves or changes; `--roll-back` restores the pack bit for bi
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import multiprocessing
 import os
