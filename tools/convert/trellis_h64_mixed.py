@@ -42,7 +42,7 @@ def _sha256(path: Path) -> str:
 
 
 def read_manifest(source: Path, premium: int | None = None) -> dict:
-    data = json.loads((source / "manifest.json").read_bytes(), object_pairs_hook=H._unique_object)
+    data = H.receipt_json((source / "manifest.json").read_bytes())
     if not isinstance(data, dict) or data.get("format") != FORMAT or data.get("table_sha256") != TABLE_SHA256:
         raise ValueError(f"expected {FORMAT} and its pinned table_sha256")
     count = data.get("premium")
@@ -132,7 +132,7 @@ def check_base(base: Path):
                 for i in range(LAYERS))
     if mf.section("experts")[1] != expected_size or mf.read("experts.layout") != ("\n".join(rows) + "\n").encode():
         raise ValueError("expected uniform circular H64 v7 base layout")
-    meta = json.loads(mf.read("meta"), object_pairs_hook=H._unique_object)
+    meta = H.receipt_json(mf.read("meta"))
     if not isinstance(meta, dict):
         raise ValueError("expected base metadata object")
     kv = meta.get("gguf_kv")

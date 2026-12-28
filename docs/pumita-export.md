@@ -16,10 +16,9 @@ Required inputs:
   `path`, lowercase `sha256` and integer `bytes`.
 - `--base`: a complete `.basalt` pack from the **same checkpoint and router
   order**. This provides dense weights, attention, embeddings, tokenizer and
-  optional sections. Dimensions and `top_k` must match the source. Geometry
-  alone cannot prove checkpoint identity; the caller must select the matching
-  checkpoint. Base expert sections are replaced; preserved sections are
-  copied with their hashes checked.
+  optional sections. Dimensions and `top_k` must match the source. Publication
+  requires the pinned STQ3 base. The converter replaces its expert sections
+  and checks the hashes of all preserved sections during copying.
 - `--table`: Pumita's `formats/trellis-h64-v1/levels.f32le`, exactly 16,384
   bytes, SHA-256
   `ccf5da1fcfc0fc380f2d51db3054ed2da64ea109a046a8523e7c1946a86d039f`.
@@ -27,10 +26,18 @@ Required inputs:
   parent directory must exist when calling the converter directly.
 
 ```powershell
-python tools/convert/pumita_moe.py --source ../pumita/output --base models/base.basalt --table ../pumita/formats/trellis-h64-v1/levels.f32le --out models/pumita.basalt
+python tools/convert/pumita_moe.py --publishable --source ../pumita/output --base models/base.basalt --table ../pumita/formats/trellis-h64-v1/levels.f32le --out models/pumita.basalt
 ```
 
-The Pumita Python bridge calls this converter with the active Python:
+Install the matching Pumita package in the converter's Python environment.
+Use `--publishable` for both calibration and quantization in Pumita. The
+converter verifies the run, plan, capture identity, BF16 checkpoint,
+router, block format, encoder and HIP runtime receipts. It requires the
+STQ3 base header SHA-256 over the first 65,536 bytes to be
+`e4a5e833d00a5ab76a8179b61ea30707bae0999deb68bd9b3a9ca4d1a17d2700`.
+These checks establish consistency. Keep trusted artifact hashes separately.
+
+The Pumita Python bridge requests publication checks by default.
 
 ```python
 from pathlib import Path
@@ -41,14 +48,19 @@ pack = export(Path("output"), Path("models/pumita.basalt"),
               table=Path("formats/trellis-h64-v1/levels.f32le"))
 ```
 
-When the source manifest supplies `router_sha256`, the converter requires
+Publication requires `router_sha256`. The converter checks it for
 an exact match against the concatenation of the base's original BF16
 `blk.0.ffn_gate_inp.weight` through the final layer's router tensor, in layer
 order with padding excluded. The ranges and shapes come from the verified
 v3 `dense.index`; wrong dtype, missing/duplicate routers, invalid ranges or a
 hash mismatch are refused. For the Qwen4 adapter this binds all 40 routers
-to the source checkpoint's expert order. A generic manifest without that
-optional pin remains the caller's responsibility to pair with its checkpoint.
+to the source checkpoint's expert order.
+
+For legacy or experimental artifacts only, omit `--publishable` when calling
+the converter directly, or use `pumita export ... --experimental` or
+`export(..., experimental=True)`. This path accepts an absent router pin
+and checks it when supplied. The caller must select a matching checkpoint.
+The resulting pack records experimental usage.
 
 Caldera's existing H64 runtime supports Qwen4 projections with width 2048 and
 expert intermediate width 512. Each raw H64 matrix is 294,912 bytes; each raw

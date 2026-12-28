@@ -19,6 +19,8 @@ import trellis_h64 as H
 import trellis_h64_mixed as M
 
 FORMAT = "pumita-moe-v1"
+# The STQ3 header binds all preserved section hashes, including dense weights and tokenizer.
+BASE_HEADER_SHA256 = "e4a5e833d00a5ab76a8179b61ea30707bae0999deb68bd9b3a9ca4d1a17d2700"
 ROLES = ("gate", "up", "down")
 TIERS = {("h64", "h64", "h64"), ("h64", "h64", "q4"), ("q4", "q4", "q4")}
 HEADERS = dict(gate=M.Q4_GATE_HEADER, up=M.Q4_UP_HEADER, down=M.Q4_HEADER)
@@ -41,7 +43,7 @@ def matrix_path(source: Path, entry: dict) -> Path:
 
 
 def read_manifest(source: Path) -> dict:
-    data = json.loads((source / "manifest.json").read_bytes(), object_pairs_hook=H._unique_object)
+    data = H.receipt_json((source / "manifest.json").read_bytes())
     if not isinstance(data, dict) or data.get("format") != FORMAT:
         raise ValueError(f"expected {FORMAT}")
     if data.get("table_sha256") != H.TABLE_SHA256:
@@ -96,7 +98,7 @@ def check_base(base: Path, spec: dict):
             raise ValueError(f"{base}: missing {name}")
     if not mf.verify("meta"):
         raise ValueError("base meta SHA-256 mismatch")
-    meta = json.loads(mf.read("meta"), object_pairs_hook=H._unique_object)
+    meta = H.receipt_json(mf.read("meta"))
     if not isinstance(meta, dict):
         raise ValueError("expected base metadata object")
     kv = meta.get("gguf_kv")
@@ -200,23 +202,63 @@ def expert_chunks(source: Path, manifest: dict):
             yield raw if h64 else HEADERS[role] + raw
 
 
-def build_pack(base: Path, source: Path, out: Path, table: Path) -> None:
+def publication_receipt(source: Path, manifest: dict) -> dict:
+    """Use the installed producer's verifier, then enforce this reader's Qwen4 pins."""
+    try:
+        from pumita.adapters import qwen4
+        from pumita.adapters.qwen4 import _shards
+        from pumita.core import ModelSpec
+        from pumita.pipeline import verify_export
+        from pumita.storage import fingerprint, read
+    except ImportError as exc:
+        raise ValueError("publication requires the matching Pumita package") from exc
+    try:
+        if ModelSpec(**manifest["spec"]) != qwen4.SPEC or manifest.get("router_sha256") != _shards.ROUTER_SHA256:
+            raise ValueError("publication requires the pinned Qwen4 geometry and router")
+        run = read(source / "run.json")
+        if fingerprint(run) != manifest["fingerprint"] or verify_export(source, publishable=True) != manifest:
+            raise ValueError("publication receipts disagree with the manifest")
+        stats = run["calibration"]
+        checkpoint = fingerprint(stats["provenance"]["checkpoint"])
+        if checkpoint != _shards.CHECKPOINT_SHA256 or not stats["identity"].startswith("qwen4-bf16:"):
+            raise ValueError("publication requires the pinned Qwen4 BF16 checkpoint and captures")
+        enc = run["encoder_provenance"]
+        codecs = {m["codec"] for e in manifest["experts"] for m in e["matrices"].values()}
+        libraries = {"h64": "trellis_tiled.dll", "q4": "qwen_mixed_probe.dll"}
+        if set(enc["artifacts"]) != {"hip-runtime", *(libraries[c] for c in codecs)}:
+            raise ValueError("publication encoder artifacts disagree with the selected codecs")
+        return dict(checkpoint_sha256=checkpoint, capture_identity=stats["identity"],
+                    encoder_provenance=enc, block_format=run["block_format"], run_sha256=manifest["fingerprint"])
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError(f"invalid or incompatible Pumita publication receipt: {exc}") from exc
+
+
+def build_pack(base: Path, source: Path, out: Path, table: Path, *, publishable=False) -> None:
     if out.exists():
         raise FileExistsError(out)
     if table.stat().st_size != 4096 * 4 or M._sha256(table) != H.TABLE_SHA256:
         raise ValueError("expected pinned 4096-level FP32LE H64 table")
+    manifest_hash = M._sha256(source / "manifest.json")
     manifest = read_manifest(source)
+    usage = manifest.get("usage", "experimental")
+    if publishable and usage != "publishable":
+        raise ValueError("publication requires a publishable manifest")
+    if not publishable and usage != "experimental":
+        raise ValueError("expected an experimental source or explicit --publishable")
+    with base.open("rb") as stream:
+        base_header_sha256 = hashlib.sha256(stream.read(H.HEADER_BYTES)).hexdigest()
+    if publishable and base_header_sha256 != BASE_HEADER_SHA256:
+        raise ValueError("publication requires the pinned STQ3 base header")
+    provenance = publication_receipt(source, manifest) if publishable else {}
     mf, meta = check_base(base, manifest["spec"])
     if "router_sha256" in manifest:
         check_router(base, mf, manifest["spec"], manifest["router_sha256"])
     meta.pop("stq", None)
     meta["name"] = meta["gguf_kv"]["general.name"] = "Pumita MoE"
-    with base.open("rb") as stream:
-        base_header_sha256 = hashlib.sha256(stream.read(H.HEADER_BYTES)).hexdigest()
     meta.setdefault("checkpoint", {})["experts"] = {
         "format": FORMAT, "table_sha256": H.TABLE_SHA256,
         "base_header_sha256": base_header_sha256,
-        "manifest_sha256": M._sha256(source / "manifest.json"), "spec": manifest["spec"],
+        "manifest_sha256": manifest_hash, "spec": manifest["spec"], "usage": usage, **provenance,
     }
     if "router_sha256" in manifest:
         meta["checkpoint"]["experts"]["router_sha256"] = manifest["router_sha256"]
@@ -230,7 +272,9 @@ def build_pack(base: Path, source: Path, out: Path, table: Path) -> None:
             writer.add_file(name, str(base), offset, size)
             if writer.entries[-1][3] != digest:
                 raise ValueError(f"{base}: {name} SHA-256 mismatch")
-        writer.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
+        if manifest_hash != M._sha256(source / "manifest.json"):
+            raise ValueError("manifest changed during export")
+        writer.add_bytes("meta", json.dumps(meta, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
         writer.close()
     except BaseException:
         writer.f.close()
@@ -241,11 +285,12 @@ def build_pack(base: Path, source: Path, out: Path, table: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--publishable", action="store_true", help="Require a verified Qwen4 publication receipt")
     for name in ("base", "source", "out", "table"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
     try:
-        build_pack(args.base, args.source, args.out, args.table)
+        build_pack(args.base, args.source, args.out, args.table, publishable=args.publishable)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(args.out)

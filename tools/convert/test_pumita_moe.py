@@ -45,6 +45,28 @@ class PumitaPackTest(unittest.TestCase):
     def save(self):
         (self.root / "manifest.json").write_text(json.dumps(self.data), encoding="utf-8")
 
+    def test_nonfinite_json_never_enters_a_pack(self):
+        for token in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):
+            text = json.dumps(self.data)[:-1] + ', "extra": [' + token + ']}'
+            (self.root / "manifest.json").write_text(text, encoding="utf-8")
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "finite"):
+                P.read_manifest(self.root)
+
+    def test_publication_requires_receipts_and_no_silent_downgrade(self):
+        with self.assertRaisesRegex(ValueError, "publication"):
+            P.build_pack(self.base, self.root, self.out, self.table, publishable=True)
+        self.data["usage"] = "publishable"
+        self.save()
+        with self.assertRaisesRegex(ValueError, "publishable"):
+            P.build_pack(self.base, self.root, self.out, self.table)
+        self.assertFalse(self.out.exists())
+
+    def test_experimental_pack_has_no_release_claim(self):
+        P.build_pack(self.base, self.root, self.out, self.table)
+        receipt = json.loads(ModelFile(str(self.out)).read("meta"))["checkpoint"]["experts"]
+        self.assertEqual(receipt["usage"], "experimental")
+        self.assertNotIn("encoder_provenance", receipt)
+
     def write_base(self, router_bytes=None, router_rows=None, **overrides):
         kv = {"general.architecture": "qwen4exp", "qwen4exp.block_count": self.spec["layers"],
               "qwen4exp.expert_count": self.spec["experts"], "qwen4exp.embedding_length": self.spec["width"],

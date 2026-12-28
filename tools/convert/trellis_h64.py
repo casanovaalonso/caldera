@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -42,6 +43,17 @@ def layout_text(layer_count: int | None = None) -> bytes:
                              for i in range(layer_count))).encode()
 
 
+def receipt_json(raw: bytes):
+    """Reject duplicate keys, non-standard constants and overflowing exponents."""
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite JSON number: {token}")
+        return value
+
+    return json.loads(raw, object_pairs_hook=_unique_object, parse_float=finite, parse_constant=finite)
+
+
 def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in items:
@@ -52,7 +64,7 @@ def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def read_manifest(source: Path, check_layer: int | None = None, base: Path | None = None) -> dict[str, str]:
-    data = json.loads((source / "manifest.json").read_bytes(), object_pairs_hook=_unique_object)
+    data = receipt_json((source / "manifest.json").read_bytes())
     if not isinstance(data, dict) or data.get("format") != FORMAT or data.get("table_sha256") != TABLE_SHA256:
         raise ValueError(f"expected {FORMAT} and its pinned table_sha256")
     expected = data.get("base_header_sha256")
@@ -149,7 +161,7 @@ def build_pack(base: Path, source: Path, out: Path) -> None:
     for name in ("meta", "experts.layout"):
         if not mf.verify(name):
             raise ValueError(f"{base}: {name} SHA-256 mismatch")
-    meta = json.loads(mf.read("meta"), object_pairs_hook=_unique_object)
+    meta = receipt_json(mf.read("meta"))
     if not isinstance(meta, dict):
         raise ValueError("expected base metadata object")
     tensors = meta.get("tensors")
