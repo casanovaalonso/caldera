@@ -1,0 +1,4 @@
+# Windows x64, CPython 3.12. Hashes pin the published wheels.
+numpy==2.4.1 --hash=sha256:e1a27bb1b2dee45a2a53f5ca6ff2d1a7f135287883a1689e930d44d1ff296c87
+regex==2026.9.10 --hash=sha256:4db7d00c4afbfbb55b8e17b1e371da11418ea9389b030acec63c1fa4c7ad4b86
+ruff==0.17.8 --hash=sha256:8113402adfdac5d658656755bc8c56f457d28a9396aa6668c97d14df7f6a46d2
