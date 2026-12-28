@@ -40,7 +40,9 @@ $env:HIP_VISIBLE_DEVICES = '0' # Replace with the physical HIP ordinal of the Ra
 & ./bin/basalt.exe serve $model --python $python --host 127.0.0.1 --port 8080 --gpu 0 --expert-profile $experts --max-context 1024 --prefill 256 --prompt-cache 0 --spec 0 --ple-io direct --alias qwen4
 ```
 
-For uniform H64, change only the model filename to the first row above.
+For uniform H64, change the model filename to the first row above.
+If you [reused an existing download](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md#existing-installations),
+set `$model` to the verified absolute path, even if the file still has its original name.
 Keep the executable under `bin` and the Python server sources in place.
 Once the weights load, open [localhost](http://127.0.0.1:8080/) or send a
 request to [the chat API](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md#chat-over-http).

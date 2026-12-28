@@ -27,19 +27,19 @@ Caldera is a local LLM inference engine for AMD Radeon RDNA 2, RDNA 3, RDNA 3.5,
 - **Adding a GPU target (`gfx*`):**
   1. Add the target to `CMakePresets.json`, `CMakeLists.txt` (`BASALT_HIP_ARCHES`), and `scripts/install.sh` / `scripts/install.ps1` if needed.
   2. Gate ISA-specific instructions (for example WMMA on RDNA 3/3.5/4 vs `v_dot2_f32_f16` on RDNA 2) behind explicit architecture guards in the HIP kernels.
-  3. Verify with `bin/caldera doctor`, kernel parity tests, and `bin/caldera-bench` on real hardware.
+  3. Build the `basalt-device` and `basalt-bench` targets. Verify with `bin/basalt-device --list-devices`, kernel parity tests, and `bin/basalt-bench` on real hardware.
 - **Adding a model:**
-  1. Implement the model adapter under `src/models/<model>/` and register it in `cmake/models.cmake` and `src/models/registry.cpp`.
+  1. Implement the model adapter under `src/models/<model>/`, add its library to the build and list its ID in `cmake/models.cmake`. `src/models/builtin.cpp` registers the selected adapters.
   2. Keep shared code model-agnostic and document the pack layout under `docs/model-file/` and `docs/models/`.
   3. Note on catalog packs: Caldera's official catalog only ships verified upstream `.basalt` packs. Users can convert local GGUF or EXL3 checkpoints with `tools/convert/convert.py` (see [docs/model-file.md](docs/model-file.md)).
 - **Adding or optimizing a kernel:**
   1. Keep kernels as `__device__` stage functions with thin `__global__` wrappers.
-  2. Provide a parity test, a microbenchmark, and an ABBA `caldera-bench` run on target hardware.
+  2. Provide a parity test, a microbenchmark, and an ABBA `basalt-bench` run on target hardware.
 
 ## What every change must include
 
 1. **A parity test** for every new or changed kernel: random inputs plus real model geometry, compared against (a) the current kernel it replaces and (b) a double-precision CPU reference. Report max absolute and relative error against both, and verify invariance across batch/window width and token position.
-2. **A profile.** Report microbench numbers (us per call and achieved GB/s or TFLOP/s against theoretical bytes or FLOPs) and end-to-end `bin/caldera-bench` numbers (`pp4096`, `pp16384`, `tg conv`, `tg struct`, ms per decode window, and passes/s).
+2. **A profile.** Report microbench numbers (us per call and achieved GB/s or TFLOP/s against theoretical bytes or FLOPs) and end-to-end `bin/basalt-bench` numbers (`pp4096`, `pp16384`, `tg conv`, `tg struct`, ms per decode window, and passes/s).
 3. **A quality check:**
    - **Bitwise-neutral changes:** run the greedy-identity check against the baseline build with expert tiers pinned.
    - **Changed numerics:** run the [quality suite](docs/precision/quality-suite.md) against the BF16 reference in paired mode. Report mean KLD, top-1 agreement, and PPL ratio with error bars, and update the relevant `docs/precision/` page.
@@ -63,7 +63,7 @@ You can contribute benchmark rows from your Radeon hardware to `docs/community/r
 
 1. Stop any running Caldera server so the GPU is idle, then run:
    ```sh
-   bin/caldera-bench --community --model PACK --submitter YourName
+   bin/basalt-bench --community --model PACK --submitter YourName
    ```
    Set `HIP_VISIBLE_DEVICES=0` for a single-card run on multi-GPU systems.
 2. Review the generated JSON under `docs/community/runs/`, then validate formatting with:

@@ -1,10 +1,14 @@
 # Building and testing
 
-The build commands are in the [README](../README.md). Windows: [platforms](platforms.md).
+For Pumita Qwen4 packs on Radeon, use the [Windows H64 build](model-file/trellis-h64.md#build-and-test).
+For other packs, see the [general HIP quick start](caldera.md#quick-start) and
+[platform requirements](platforms.md#amd-radeon).
+The main executables go in `bin/` at the repository root. The test executables
+for a Ninja build go in its build directory.
 
 ## What is in the repository
 
-- `src/`, `include/`: the engine (`caldera` / `basalt`, `caldera-bench` / `basalt-bench`, `basalt-vision`).
+- `src/`, `include/`: the engine (`basalt`), `basalt-device`, `basalt-bench` and `basalt-vision`. The install scripts also create `caldera` and `caldera-bench` wrappers or symlinks.
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
 - `tools/`: the converter (`tools/convert/convert.py`), the `.basalt` reader (`model_file.py`), the quality suite (`quality_suite/`), the wikitext KLD gate (`ppl_gate.py`), the
   greedy-identity check and the tokenizer.
@@ -44,16 +48,19 @@ all: its C++ and HIP/CUDA sources, its kernels and its tests are skipped, which 
 | ERNIE-5.5-Flash | `ernie55` |
 | Gemma 4 | `gemma4` |
 | GLM-5.3-Flash | `glm5next` |
+| Mistral 5 | `mistral5` |
+| Muse Glimmer | `museglimmer` |
+
+These are [build IDs](https://github.com/casanovaalonso/caldera/blob/main/cmake/models.cmake). Each pack still needs a compatible reader.
+For a general HIP build, replace `gfx1201` with the target for your GPU.
+CMake defaults to CUDA in a fresh build directory unless you select HIP.
 
 ```sh
-cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next and Qwen4-35B-A3B only
-cmake -S . -B build -DBASALT_MODELS=deepseek41                # DeepSeek only
-cmake -S . -B build -DBASALT_MODELS=qwen35                    # the 27B only
-cmake -S . -B build -DBASALT_MODELS=hy4flash                  # Hy4-flash only
-cmake -S . -B build -DBASALT_MODELS=inkling2                  # Inkling 2 Mini only
-cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash only
-cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon
+cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_HIP_ARCHES=gfx1201 -DBASALT_MODELS=qwen4exp
+cmake --build build --target basalt basalt-device basalt-bench
 ```
+
+For several architectures, quote the list, e.g. `"-DBASALT_MODELS=qwen4exp;deepseek41"`.
 
 For single-configuration generators, Basalt defaults to `Release` when no build type is set. Pass `-DCMAKE_BUILD_TYPE=Debug` to build with debug settings.
 
@@ -70,6 +77,8 @@ Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 - Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.
 - Tokenizer parity: register `tokenizer_parity` with `-DBASALT_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
 
+### CUDA memory checks
+
 A tail over-read is a read past the last byte a tensor owns, and the driver hands out device memory in slabs, so a plain
 `compute-sanitizer --tool memcheck` misses one that lands in a neighbouring allocation's bytes. `tools/run_sanitizer.sh`
 runs a parity test under `--tool memcheck --padding 65536`, which puts a guard band after every allocation, and first
@@ -77,4 +86,6 @@ runs two controls that plant an over-read and must fault: without them a green r
 the target's own exit status, so the gate reads the error count the sanitizer prints as well: a target that trips an
 over-read and still exits 0 is not a pass.
 
-`caldera-bench` (and `basalt-bench`) reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).
+### Benchmark fixtures
+
+`bin/basalt-bench` reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).

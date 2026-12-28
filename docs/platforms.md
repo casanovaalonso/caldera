@@ -1,12 +1,68 @@
 # Platforms
 
-Linux x64 and Windows x64 with NVIDIA Blackwell (sm_120), and Arm64 with an integrated Blackwell GPU (sm_121): Linux on the DGX
-Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Linux x64 is where the engine is tested and
-benchmarked. CI builds all four and runs the CPU tests on each. The GPU tests and the quality suite need a card.
+## AMD Radeon
 
-The main card is this build's Blackwell (sm_120 on x86-64, sm_121 on Arm64), with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON`, a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) can be a Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer that holds and
-computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
-architecture is Blackwell-only.
+Caldera uses HIP on Linux and Windows x64. Pick the build for your pack.
+
+| Pack | Build and hardware |
+| --- | --- |
+| Pumita Qwen4 2.25 (H64) or 2.75 (D275) | Follow the [Windows walkthrough](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md). The reference setup uses Windows 11 x64, one RX 9070 XT (`gfx1201`, 16 GiB), 32 GiB of RAM, Python 3.12 and the ROCm/HIP 7.2.1 development SDK. |
+| General Caldera packs, including Qwen4 STQ | See the [Radeon targets](caldera.md#supported-gpus) and [Linux and Windows quick start](caldera.md#quick-start). The install scripts check for CMake 3.30 or later. |
+
+Both Pumita packs require the [H64 reader](model-file/trellis-h64.md#build-and-test)
+with the matching 16 KiB level table. The general HIP presets omit this table.
+The [fork guide](../README.md) gives the tested 1,024-token configuration
+and the size of each routed expert section.
+
+For manual builds, select `-DBASALT_BACKEND=HIP` explicitly. A fresh CMake
+configuration defaults to CUDA. See [building and testing](building.md)
+for model selection and executable paths.
+
+## Container image
+
+This fork's [Dockerfile](https://github.com/casanovaalonso/caldera/blob/main/Dockerfile) builds a general ROCm/HIP image
+without the H64 table. The host needs a compatible Radeon and ROCm driver.
+For example, to build for `gfx1201` and serve a configured model locally,
+place `basalt_config.json` in `appdata/basalt/` and the pack in `models/`.
+Use an absolute path such as `/models/pack.basalt` in the configuration.
+
+```sh
+docker build --build-arg BASALT_HIP_ARCHES=gfx1201 -t caldera-hip .
+docker run --rm --device=/dev/kfd --device=/dev/dri \
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" \
+    -p 127.0.0.1:8080:8080 caldera-hip
+```
+
+The entrypoint starts `basalt serve --config /data/basalt_config.json --host 0.0.0.0`.
+The example publishes port 8080 on the host's loopback interface. Match
+the container port to `server.port` if you change the default.
+
+## Platform code
+
+OS code lives only behind the [platform layer](architecture/platform-code.md).
+
+## FFmpeg for video
+
+[Video input](running.md#video) loads FFmpeg 6, 7, 8 or 9 shared libraries at
+run time (`libavformat`, `libavcodec`, `libavutil` and `libswscale`). On Linux
+install the distribution's runtime packages. On Windows put the shared DLLs
+beside `basalt.exe` or in a `PATH` directory. The server reports why video
+is off if libraries are missing. HIP uses CPU frame decoding. NVDEC applies
+to NVIDIA builds.
+
+## Upstream Basalt CUDA reference
+
+The remaining sections describe the upstream NVIDIA builds and their
+release archives. For Caldera on Radeon, use the [HIP instructions](#amd-radeon).
+
+Basalt's CUDA configurations target Linux x64 and Windows x64 with NVIDIA
+Blackwell (sm_120), and Arm64 with an integrated Blackwell GPU (sm_121)
+on Linux DGX Spark and Windows RTX Spark laptops. See [Arm64](arm64.md).
+
+These CUDA builds require a Blackwell primary card. With `-DPEER_ADA=ON` or
+`-DPEER_AMPERE=ON`, a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) can
+hold and compute experts for Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash
+in [peer mode](configuration/gpus.md#an-older-peer-card).
 
 | | Linux | Windows | Linux Arm64 | Windows Arm64 |
 | --- | --- | --- | --- | --- |
@@ -14,9 +70,9 @@ architecture is Blackwell-only.
 | Compiler, build | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.24+, Ninja |
 | CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ | 13.4+, 3.12+ |
 
-## Release archives
+### Release archives
 
-Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1),
+Upstream Basalt's CUDA archives are `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1),
 `basalt-vX.Y.Z-windows-x64.zip` and `basalt-vX.Y.Z-windows-arm64.zip` (the RTX Spark's, likewise built for 12.1):
 `bin/` (`basalt`, `basalt-bench`, `basalt-device`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`,
 `docs/`, `requirements.txt` and the licences.
@@ -43,44 +99,11 @@ cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Win
 python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
-On Windows: `py -3.12 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. Then follow the README's quick start from the
-model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
+On Windows, run `py -3.12 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`. With a configured model,
+run `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
 reads the archive's `data/bench`.
 
-## Container image
-
-`Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
-with the venv and FFmpeg runtime libraries already installed. Building it needs no GPU.
-
-```sh
-docker build -t basalt .
-docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
-    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models" -p 8080:8080 basalt
-```
-
-`/data` holds `basalt_config.json` (v2; `tools/migrations/config_v1_to_v2.py` converts an older file) and takes the server's
-folder per model under `~/.cache/basalt`, where `HOME` points: its engine log and, when the conversation disk tier is on, that
-tier. A pack is read where it lies, so the packs go on `/models` and the config names them by their mount path
-(`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
-`basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
-The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
-
-Benchmark and quality numbers describe native runs, not the container.
-
-## Platform code
-
-OS code lives only behind the platform layer: [platform code](architecture/platform-code.md).
-
-## FFmpeg for video
-
-Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec, libavutil and libswscale of release 6, 7, 8 or 9;
-the release archives do not include them). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
-on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
-`basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
-GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
-frames decode on the CPU.
-
-## WSL2
+### WSL2
 
 The Linux archive runs under WSL2 on the Windows driver's CUDA libraries (`/usr/lib/wsl/lib`, which forwards to the driver store
 under `/usr/lib/wsl/drivers/`).
@@ -98,7 +121,9 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
 
-## Windows limitations
+### Windows limitations
+
+These notes and measurements apply to upstream CUDA builds on Windows.
 
 - Portable host registrations stay within the visible adapters' DXGI non-local allowances, leaving driver headroom.
   Whole-expert slices retain their own device aliases; the unregistered tail is locked in the working set.
@@ -126,13 +151,16 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   other two launch sites put a device synchronize first for that reason. #2085 queued the three copies on the launch's own
   stream and the check passes; no engine path was involved.
 
-## Building on Windows
+### Building on Windows
+
+For a Radeon build, use the [AMD Radeon section](#amd-radeon). The upstream
+CUDA build uses the following procedure.
 
 From a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`, `vcvarsall.bat arm64` on an Arm64
 machine):
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
+cmake -S . -B build -G Ninja -DBASALT_BACKEND=CUDA -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
 cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
@@ -147,7 +175,7 @@ The executables land in `bin/` whatever the generator is (a Visual Studio genera
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.
 
-## Numerics across the two builds
+### Numerics across the two builds
 
 The CPU expert kernels are compiled by MSVC on Windows and GCC on Linux, AVX2 and AVX-512 on x86-64 and NEON on Arm64. On one
 commit, `expert_parity` and `pool_test` give 0 failures on both, and the pool output matches the serial run bit for bit.

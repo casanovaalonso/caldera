@@ -54,6 +54,12 @@ On 16 GB Radeon cards (`RX 9070 XT`, `RX 7800 XT`), Caldera runs **+44% to +67% 
 
 ## Quick Start
 
+These commands build a general HIP reader for packs such as STQ. For Pumita
+2.25 or 2.75, follow the [Qwen4 guide](../README.md) to include the H64 table.
+For the examples below, put the STQ pack in `models/` and install the
+[server dependencies](../requirements.txt) in a Python 3.12 environment
+at `.venv/` in the checkout. Run commands from the repository root.
+
 ### Linux (ROCm 6.3+ / 7.x / Core SDK 10.x)
 
 Requires CMake 3.30+, Ninja, and `hipcub`/`rocprim` headers (on Ubuntu 24.04 you can install newer CMake and Ninja without root via `pipx install cmake` and `pipx install ninja`; minimal ROCm Core SDK installs may need `hipcub` and `rocprim` installed into a prefix on `CMAKE_PREFIX_PATH`).
@@ -61,7 +67,7 @@ Requires CMake 3.30+, Ninja, and `hipcub`/`rocprim` headers (on Ubuntu 24.04 you
 The fastest way to build for your local GPU (auto-detects your `gfx*` target via `rocminfo`):
 
 ```sh
-git clone https://github.com/yassinsolim/caldera.git
+git clone https://github.com/casanovaalonso/caldera.git
 cd caldera
 ./scripts/install.sh
 ```
@@ -82,7 +88,7 @@ cmake --build build --target basalt basalt-bench basalt-device -j
 Run the server and open `http://127.0.0.1:8080`:
 
 ```sh
-./build/bin/basalt serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
+./bin/basalt serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
 ```
 
 ### Windows (AMD HIP SDK)
@@ -90,7 +96,7 @@ Run the server and open `http://127.0.0.1:8080`:
 ```powershell
 cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_HIP_ARCHES="gfx1201;gfx1100"
 cmake --build build --target basalt basalt-bench basalt-device
-.\build\bin\basalt.exe serve models\Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
+.\bin\basalt.exe serve models\Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --port 8080
 ```
 
 See [docs/building.md](../docs/building.md) and [docs/running.md](../docs/running.md) for full build flags, CLI options, and API usage.

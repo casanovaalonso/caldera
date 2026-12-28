@@ -1,8 +1,11 @@
 # Arm64 and the integrated Blackwell GPU
 
+This page covers upstream Basalt CUDA builds. For Caldera on AMD Radeon, see
+[HIP platforms](platforms.md#amd-radeon).
+
 Basalt builds for Arm64 with an integrated Blackwell GPU of compute capability 12.1: on Linux, the GB10 of the DGX Spark and the
 machines built on it; on Windows on Arm, the N1X of the RTX Spark laptops. A build is for one CPU architecture and one compute
-capability. x86-64 with 12.0 is the default and is described in [platforms](platforms.md).
+capability. x86-64 with 12.0 is the default and is described in the [CUDA reference](platforms.md#upstream-basalt-cuda-reference).
 
 ## Building
 

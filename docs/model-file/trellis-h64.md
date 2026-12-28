@@ -42,7 +42,7 @@ PowerShell set HIP_PATH to the initialized SDK root and run from Caldera.
 ```powershell
 $q = (Resolve-Path ../pumita).Path
 $b = Join-Path $PWD build-h64-721
-$env:PATH = "$env:HIP_PATH\bin;$env:PATH"
+$env:PATH = "$env:HIP_PATH\bin;$env:HIP_PATH\lib\llvm\bin;$env:PATH"
 python -EBs "$q/experiments/trellis_hip/build_qwen_caldera.py" --caldera $PWD --out $b --sdk $env:HIP_PATH
 if ($LASTEXITCODE) { throw 'Caldera H64 build or CPU checks failed' }
 ```
@@ -102,7 +102,7 @@ Place the table marker before any layer entries, even if layer 0 is Q4_K.
 The loader checks the two half scales in every 144-byte Q4_K block and
 the single scale in every 18-byte H64 block. This v7 marker cannot describe a per-expert mix. The separate v8
 marker accepts scalar Q4 (type 225) with [its own converter and rules](../trellis-h64-mixed.md).
-The command below creates uniform banks.
+The commands below check one encoded layer and assemble a uniform pack.
 
 ```powershell
 python tools/convert/trellis_h64.py --source banks --check-layer 0
@@ -164,14 +164,37 @@ This is a structural check only.
 
 The optional layer fixture contains one routed bank in slot zero. It
 has no attention, shared expert or model architecture and cannot serve
-requests. To reproduce the reference results below, build with
-`-DBASALT_H64_DECODE=0`. For source layer 3, take these steps with an encoded
-bank and frozen inputs. Use new paths for the output files.
+requests. The [build recipe](#build-and-test) sets `BASALT_H64_DECODE=AUTO`,
+which selects fused decode on `gfx1201`. For the reference replay use a fresh
+test directory. In the same developer PowerShell at the Caldera root,
+configure the SDK with the companion script, then explicitly select mode 0
+and build just the grouped test. Running the script again resets the mode to
+`AUTO`.
+
+```powershell
+$replay = Join-Path $PWD build-h64-721-reference
+$env:ROCM_PATH = $env:HIP_PATH
+$env:HIP_PLATFORM = 'amd'
+python -EBs "$q/experiments/trellis_hip/build_qwen_caldera.py" --caldera $PWD --out $replay --sdk $env:HIP_PATH --configure-only
+if ($LASTEXITCODE) { throw 'Reference configuration failed' }
+cmake -S . -B $replay -DBASALT_H64_DECODE=0 "-DCMAKE_PREFIX_PATH=$env:HIP_PATH"
+if ($LASTEXITCODE) { throw 'Reference mode selection failed' }
+cmake --build $replay --target trellis_h64_grouped -j 3
+if ($LASTEXITCODE) { throw 'Reference build failed' }
+$grouped = Join-Path $replay trellis_h64_grouped.exe
+```
+
+For source layer 3, supply the encoded bank and manifest in `banks/`,
+the frozen inputs and routes below, and new paths for the output files.
+Run with the intended Radeon visible.
 
 ```powershell
 python tools/convert/trellis_h64_fixture.py --source banks --layer 3 --out layer.basalt
-.\build-h64\trellis_h64_grouped.exe --real-layer layer.basalt --inputs banks/inputs.f32 --dump output.f32
-.\build-h64\trellis_h64_grouped.exe --routes layer.basalt capture.f32 banks/routes.i32 routed.f32
+if ($LASTEXITCODE) { throw 'Fixture creation failed' }
+& $grouped --real-layer layer.basalt --inputs banks/inputs.f32 --dump output.f32
+if ($LASTEXITCODE) { throw 'Layer replay failed' }
+& $grouped --routes layer.basalt capture.f32 banks/routes.i32 routed.f32
+if ($LASTEXITCODE) { throw 'Route replay failed' }
 ```
 
 The first check takes one 2,048-element FP32 input per expert in expert
