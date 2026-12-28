@@ -17,7 +17,6 @@ from typing import NamedTuple
 from serve.engine import lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.process import frame_pipes
-from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
 # Generous: a cold model load or a slow encode is not a hang. A silent encoder is killed and the next request

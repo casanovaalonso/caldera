@@ -2,8 +2,6 @@
 While the model sleeps (its process suspended) the engine is not told: the reserve applies at the wake."""
 import http.client
 import json
-import threading
-import unittest
 from unittest import mock
 
 from serve.engine.errors import EngineDied

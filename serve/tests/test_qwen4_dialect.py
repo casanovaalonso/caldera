@@ -1,7 +1,6 @@
 """The Qwen4 dialect: a template that writes thinking compactly (`<think>reasoning</think>answer`), its effort in the system turn
 and tool results in a role of their own, selected by what the template does; the reply parsed into reasoning, content and the
 `<tool_call><function=...>` calls Qwen3.5 writes too. Text only: no engine, no pack."""
-import json
 import os
 import unittest
 

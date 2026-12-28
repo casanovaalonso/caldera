@@ -7,7 +7,6 @@ import socket
 import unittest
 from pathlib import Path
 
-from serve import handler
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
