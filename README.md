@@ -9,6 +9,20 @@ and exposes Caldera's chat interface and OpenAI-compatible API.
 [Pumita 2.25 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.25bpw) · [Pumita 2.75 files](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.75bpw) ·
 [General Caldera documentation](docs/caldera.md)
 
+## Continuous integration
+
+Each pull request and push to main runs [ci](.github/workflows/ci.yml).
+Linux checks the server, tools, converters and migrations. Windows x64
+builds the gfx1201 Qwen4 reader with the pinned Pumita H64 table and
+ROCm 7.2.1, checks the executable imports and runs five CPU tests.
+The hosted runner compiles GPU parity tests. Running them or measuring
+throughput requires a Radeon. No model download is needed for CI.
+
+The upstream [CUDA diagnostic](.github/workflows/cuda-diagnostic.yml)
+is available under Actions → CUDA diagnostic → Run workflow. It checks
+the NVIDIA builds separately and reports their failures independently
+of the HIP reader.
+
 ## Which reader do I need?
 
 | Model file | What this fork reads | Expert section |
