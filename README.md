@@ -26,6 +26,25 @@ A generic build without the H64 table cannot load these files.
 
 ## Speculative decoding on RX 9070 XT
 
+Median decode tok/s for the five Qwen4-HIP greedy tasks, with natural
+stopping and three fresh processes per build. MTP preserved all greedy
+output IDs. Sharing weights across pairs of entries of one H64 expert
+improved speed on all five tasks with both packs.
+
+| Pack | Original MTP | Paired H64 MTP | Gain, tok/s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Pumita 2.25 | 123.90 | **140.96** | +17.06 | +13.8% |
+| Pumita 2.75 | 135.46 | **145.86** | +10.40 | +7.7% |
+
+See the [kernel, validation and reproduction details](docs/model-file/trellis-h64-pairs.md).
+The original build on these prompts with speculation off measured
+106.39 tok/s for 2.25 and 107.71 for 2.75 in a separate series.
+
+### Earlier fixed-length regression
+
+The older 512-token runs include repeated output that favors speculation.
+Use the five-task test above to estimate performance with natural stopping.
+
 Qwen4-35B-A3B, Windows 11, HIP 7.2.1, gfx1201 (16 GiB), 32 GiB RAM.
 Each rate pools two fresh processes, four 128-token inputs per process,
 512 greedy tokens per input, one request at a time. Both modes used direct

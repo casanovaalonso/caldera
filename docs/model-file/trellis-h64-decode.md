@@ -12,6 +12,11 @@ with `-DBASALT_H64_DECODE=AUTO` and rebuild to adopt the default.
 For exact comparisons use 0 or 1. Only variant 1 matched the control
 bit for bit in the routed GPU replay below.
 
+The [paired H64 update](trellis-h64-pairs.md) shares each decoded weight
+across two entries of one expert in the rows kernels. Its bitwise checks
+compare against the previous fused variant 4. The variant comparisons
+below use a different reference.
+
 ## Frequency profile for uniform H64
 
 The [frequency profile](../../data/profiles/qwen4-h64-frequency.prof) was
