@@ -115,7 +115,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             native_quantize_q8_1(en_, xqe, (int) N, T, ce);
             native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), xqe, e2_, (int) N, (int) N, T, ce);
             pscope_off();
-            if (!(have_pre_ && xstream && full)) record_hidden(Rin_, T, xq_, cs);
+            // Only catch-up and prefill consume the target rows. A serial chain step
+            // reads the preceding draft's residual before add_streams_broadcast replaces it.
+            if (!(have_pre_ && xstream && full)) record_hidden(full ? R_ : Rin_, T, xq_, cs);
             if (xstream) join(cs);
             // the round's catch-up brings the attention weights into L2; a chain step prefetches none, so with its
             // query and head weights streamed the layer's other weights stay in L2 from step to step
