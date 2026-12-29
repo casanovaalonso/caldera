@@ -10,6 +10,7 @@ The default MTP path reads Q2_0 experts from the pack. With the HIP
 H64 build, an absolute path in `BASALT_QWEN4_MTP_BANK` selects a
 separate bank for the draft layer only. Leave it unset for published
 packs. Use an external bank with its matching rebuilt MTP layer.
+[Download the ready-made pair and start chat](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md).
 The [Pumita replay tool](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_MTP.md)
 checks SHA-256 for the pack and bank, then sets the variable for its
 child process. Clear any manual override before using another model.

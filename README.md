@@ -43,7 +43,8 @@ Use `--spec 4 --drafter mtp --mtp-max-t 4 --suffix-draft 0` for this
 test. Both downloads already contain a drafter. Rebuilding the MTP
 layer from Qwen BF16 and loading a separately calibrated H64 bank
 gave **195.23** and **208.51 tok/s** respectively in the same check.
-Those experimental weights are separate from the published packs.
+The [ready-to-run MTP downloads](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md)
+include the complete rebuilt model and a separate 216 MiB bank.
 See [commands, hashes, acceptance and held-out results](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_MTP.md).
 
 ### Earlier paired-kernel comparison
@@ -83,6 +84,16 @@ To use it, replace `--spec 0` in the server command below with
 Keep `--spec 0` for the published regression. With `--spec 8` alone,
 this setup selects DFlash 2, which changed seven of eight continuations.
 See the [paired measurements and replay instructions](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_SPEC.md).
+
+## Calibrated MTP downloads
+
+Choose [Pumita 2.25](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.25bpw/tree/5e4038829f3f8d83bb398ef0e1d9bfaf59db66f0/mtp)
+or [Pumita 2.75](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.75bpw/tree/09ecdc699bf9fc3da37c81871ecc34e1f95c0733/mtp).
+Download both files from that folder. Use the rebuilt `.basalt` and set
+`BASALT_QWEN4_MTP_BANK` to the absolute path of `cal.bin` for the
+server process. The [Windows instructions](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md) verify
+both files, set the draft flags and show how to check the engine log.
+The standard launch below is for the original downloads.
 
 ## Start a local chat server
 

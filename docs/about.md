@@ -4,13 +4,15 @@ Caldera is a local LLM inference engine for AMD Radeon RDNA 2, RDNA 3, RDNA 3.5,
 
 Each model is one `.basalt` file; [models](models/index.md) lists the supported architectures and [model-file](model-file.md) documents the pack format. To start, see the [README](../README.md), [running](running.md), and [configuration](configuration/index.md).
 
-## Origin and attribution
+## Who developed Caldera and founded Basalt?
 
 Caldera is ported and optimized for AMD Radeon GPUs by Yassin Soliman ([@yassinsolim](https://github.com/yassinsolim)) and [contributors](https://github.com/yassinsolim/caldera/graphs/contributors).
 
 It is ported from [Basalt](https://github.com/jesdga95/basalt) (MIT), founded by Jesus Gulfo ([@jesdga95](https://github.com/jesdga95)), which started as a fork of [Strata](https://github.com/Niko1221/Strata) (MIT) and adapts work from other open-source projects. See the README's Credits and `THIRD_PARTY_LICENSES` for full notices.
 
 ## Where to find Caldera
+
+For this fork's Qwen4 packs, see the [Pumita downloads and calibrated MTP setup](../README.md#calibrated-mtp-downloads).
 
 - Code and releases: [github.com/yassinsolim/caldera](https://github.com/yassinsolim/caldera)
 - Models: [Caldera Models on Hugging Face](https://huggingface.co/collections/yassinsolim/caldera-models-6b207be73ce4a32cf3c4767b)
