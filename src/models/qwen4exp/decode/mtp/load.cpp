@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "expert_bank.hpp"
 
 namespace basalt::core {
 
@@ -34,6 +35,13 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
     max_t_ = max_t;
     draft_vocab_ = files.draft_vocab;
+    DraftBank bank;
+    if (!bank.resolve(g, err) || (bank.stride && !bank.validate(err))) return false;
+    bank_stride_ = bank.stride;
+    const uint64_t expert_bytes = (uint64_t) g.n_expert *
+        (bank_stride_ ? bank_stride_ : kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff));
+    if (bank_stride_) basalt::log::info("basalt mtp", "external %s expert bank, %u bytes per expert",
+        bank_stride_ == kernels::kH64FullQ4BlobBytes ? "Q4" : "H64", bank_stride_);
     if (max_t < 1 || max_t > kMtpChainMax) { err = "mtp: max_t out of range"; return false; }
     // the two reads below are the whole "drafter files" cost; reported apart from the rest of the stage
     const auto t_files = std::chrono::steady_clock::now();
@@ -100,17 +108,18 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the routed experts, one Q2_0 blob each
+    // ---- the routed experts
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
-        if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
-            err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
+        const uint64_t bytes = expert_bytes;
+        const FileRange& experts = bank_stride_ ? bank.file : files.experts;
+        if (experts.empty() || !experts.exists() || experts.size() < bytes) {
+            err = "mtp: " + experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
-        it.file = plan.file(files.experts.path);
-        it.off = files.experts.offset;
+        it.file = plan.file(experts.path);
+        it.off = experts.offset;
         it.bytes = bytes;
         it.dev = experts_;
         it.device = device_;
@@ -266,7 +275,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        hit_scratch_ = b.take<uint8_t>(bank_stride_ ? kernels::native_expert_scratch_bytes(draft_bank_layout(), T * K) :
+            kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(basalt::kernels::shared_expert_scratch_bytes(g.n_ff));
         out_ids_ = b.take<int32_t>(T + 4);
         probs_ = b.take<float>(T + 4);
@@ -353,10 +363,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         cudaMemset(gstamp_, 0, 16);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
-                 (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
-                                   1048576.0 / files_s : 0.0);
+                 (double) vram_ / 1048576.0, (double) expert_bytes / 1048576.0,
+                 (double) dense_bytes_ / 1048576.0, files_s,
+                 files_s > 0 ? (double) (expert_bytes + dense_bytes_) / 1048576.0 / files_s : 0.0);
     return true;
 }
 

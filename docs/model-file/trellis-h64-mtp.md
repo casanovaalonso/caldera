@@ -4,6 +4,24 @@ The first proposal uses the row selected by the verifier. Later proposals
 consume the previous draft's token **and** residual. Reusing the token
 while normalizing a row of the target window gives an inconsistent pair.
 
+## Selecting MTP experts
+
+The default MTP path reads Q2_0 experts from the pack. With the HIP
+H64 build, an absolute path in `BASALT_QWEN4_MTP_BANK` selects a
+separate bank for the draft layer only. Leave it unset for published
+packs. Use an external bank with its matching rebuilt MTP layer.
+The [Pumita replay tool](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_MTP.md)
+checks SHA-256 for the pack and bank, then sets the variable for its
+child process. Clear any manual override before using another model.
+
+The reader expects 256 consecutive gate, up and down triples for
+hidden width 2,048 and intermediate width 512. H64 uses 226,492,416
+bytes. Full Q4 uses 256 × 3 matrices of 16 + 16,384 × 34 bytes, each
+with a role-specific header. The reader accounts for the selected
+stride in VRAM planning, checks sizes, Q4 headers and scale bounds at
+load time and uses grouped native expert dispatch. These format checks
+cannot establish provenance. Verify the digest before manual use.
+
 ## Where the state lives
 
 [record_round and record_step](../../src/models/qwen4exp/decode/mtp/graphs.cpp)

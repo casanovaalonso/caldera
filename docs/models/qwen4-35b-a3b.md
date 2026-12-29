@@ -141,7 +141,9 @@ On the [Pumita HIP path](../../README.md#speculative-decoding-on-rx-9070-xt),
 MTP matched the plain run on both packs across four fixed prefixes.
 DFlash 2 changed seven of the eight continuations. Use
 `--spec 8 --drafter mtp` for that MTP configuration and `--spec 0` for
-the published Pumita regression fixtures.
+the published Pumita regression fixtures. The five-task test uses
+`--spec 4 --drafter mtp --mtp-max-t 4 --suffix-draft 0` with natural stopping.
+See [serial MTP state and optional expert banks](../model-file/trellis-h64-mtp.md).
 
 The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list

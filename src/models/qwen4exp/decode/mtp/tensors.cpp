@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "expert_bank.hpp"
 
 namespace basalt::core {
 
@@ -60,7 +61,10 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         }
         dense = kept;
     }
-    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    DraftBank bank;
+    if (!bank.resolve(g, err)) return false;
+    out = dense + (uint64_t) g.n_expert *
+        (bank.stride ? bank.stride : kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff));
     return true;
 }
 

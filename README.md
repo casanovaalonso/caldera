@@ -26,6 +26,28 @@ A generic build without the H64 table cannot load these files.
 
 ## Speculative decoding on RX 9070 XT
 
+### Current reader and published packs
+
+| Pack | Plain tok/s | Built-in MTP tok/s | Gain in tok/s | Drafts accepted |
+| --- | ---: | ---: | ---: | ---: |
+| Pumita 2.25 | 106.77 | **165.57** | +58.79 | 359/516 (69.57%) |
+| Pumita 2.75 | 107.76 | **167.61** | +59.85 | 342/495 (69.09%) |
+
+These are local RX 9070 XT results with the paired H64 kernel and the
+serial MTP state fix. We ran the five Qwen4-HIP tasks once per mode,
+greedy, with natural stopping, context 1,024 and all experts resident.
+Rates exclude prefill, the first visible token and stop IDs. Gains use
+unrounded rates. Every generated ID matched plain decoding within each pack.
+
+Use `--spec 4 --drafter mtp --mtp-max-t 4 --suffix-draft 0` for this
+test. Both downloads already contain a drafter. Rebuilding the MTP
+layer from Qwen BF16 and loading a separately calibrated H64 bank
+gave **195.23** and **208.51 tok/s** respectively in the same check.
+Those experimental weights are separate from the published packs.
+See [commands, hashes, acceptance and held-out results](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_MTP.md).
+
+### Earlier paired-kernel comparison
+
 Median decode tok/s for the five Qwen4-HIP greedy tasks, with natural
 stopping and three fresh processes per build. MTP preserved all greedy
 output IDs. Sharing weights across pairs of entries of one H64 expert
