@@ -24,6 +24,25 @@ experts. The companion repository supplies the BF16 quantizer, the required
 16 KiB level table and the [regression tests](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_H64_WINDOWS.md).
 A generic build without the H64 table cannot load these files.
 
+## Speculative decoding on RX 9070 XT
+
+Qwen4-35B-A3B, Windows 11, HIP 7.2.1, gfx1201 (16 GiB), 32 GiB RAM.
+Each rate pools two fresh processes, four 128-token inputs per process,
+512 greedy tokens per input, one request at a time. Both modes used direct
+PLE reads, context 1,024 and all 10,240 experts on the GPU.
+
+| Pack | Decode tok/s, off | Decode tok/s, MTP (spec 8) | Gain in tok/s | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Pumita 2.25 · H64 | 108.44 | **150.16** | +41.72 | +38.5% |
+| Pumita 2.75 · D275 | 108.15 | **182.22** | +74.07 | +68.5% |
+
+**MTP matched all greedy output IDs on these four prompts for both packs.**
+To use it, replace `--spec 0` in the server command below with
+`--spec 8 --drafter mtp`. The weights are already in each pack.
+Keep `--spec 0` for the published regression. With `--spec 8` alone,
+this setup selects DFlash 2, which changed seven of eight continuations.
+See the [paired measurements and replay instructions](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_SPEC.md).
+
 ## Start a local chat server
 
 The [Windows walkthrough](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md)

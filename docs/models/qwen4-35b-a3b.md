@@ -135,8 +135,15 @@ structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 ## Drafting
 
 On by default (`--spec` default 8; `--spec 0` turns it off): on one card or beside a peer with the pack's DFlash 2 block drafter when it has
-one (below), else, and with a layer split, with its MTP drafter. Greedy output is bitwise the same
-with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
+one (below), else, and with a layer split, with its MTP drafter.
+The upstream greedy parity result does not extend to every reader.
+On the [Pumita HIP path](../../README.md#speculative-decoding-on-rx-9070-xt),
+MTP matched the plain run on both packs across four fixed prefixes.
+DFlash 2 changed seven of the eight continuations. Use
+`--spec 8 --drafter mtp` for that MTP configuration and `--spec 0` for
+the published Pumita regression fixtures.
+
+The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
 head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
