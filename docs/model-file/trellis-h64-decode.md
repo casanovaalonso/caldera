@@ -1,5 +1,8 @@
 # Circular H64 decode experiments on AMD
 
+See [serial MTP state on Radeon](trellis-h64-mtp.md) for the draft
+chain fix and greedy regression checks on both Pumita packs.
+
 These changes affect the grouped HIP reader for Qwen4 routed experts.
 The pack stays at 18 bytes per 64 weights (2.25 bits per weight **inside
 these matrices**). The encoder, scales, model file, router, shared experts,
