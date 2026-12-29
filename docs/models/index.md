@@ -2,7 +2,9 @@
 
 A model is one `.basalt` file, mixture-of-experts or dense. The server reads the architecture from the
 file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)).
-[models.json](models.json) lists the same models for programs to read. What each model supports:
+[models.json](models.json) lists the registered models for programs to read.
+See [Mistral 5 Nano](mistral5.md) and [Muse Glimmer 1.5 30B](museglimmer.md)
+for the two additional adapters outside the comparison below.
 
 | | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.6-35B-A3B | Hy4-flash | Inkling 2 Mini | ERNIE-5.5-Flash | Gemma 4 | GLM-5.3-Flash |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

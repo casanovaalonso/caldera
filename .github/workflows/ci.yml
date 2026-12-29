@@ -46,7 +46,9 @@ jobs:
         run: python -m unittest discover -s tools/migrations -p "test_*.py"
 
   hip-h64:
-    runs-on: windows-2025
+    # ROCm 7.2.1 Clang conflicts with the MSVC 14.52 cmath overloads on
+    # windows-2025. Use VS 2022 and keep the SDK pin used by the reader.
+    runs-on: windows-2022
     timeout-minutes: 60
     defaults:
       run:
@@ -84,9 +86,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'MSVC x64 build tools not found' }
           & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Write-Host "MSVC $env:VCToolsVersion, Windows SDK $env:WindowsSDKVersion"
           $py = (Resolve-Path .venv/Scripts/python.exe).Path
           $sdk = (& $py -B -m rocm_sdk path --root).Trim()
           if ($LASTEXITCODE -or !$sdk) { throw 'SDK discovery failed' }
