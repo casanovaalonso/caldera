@@ -60,15 +60,21 @@ __global__ void rotate_kernel(Plan p, const float* src, const float* up, float* 
     rotate_stage<width, combine>(p, src, up, mid, rotated);
 }
 
-__device__ __forceinline__ float dot8(const unsigned char* block, unsigned word,
-                                       float4 lo, float4 hi, float sum) {
+template<unsigned entries>
+__device__ __forceinline__ void dot8(const unsigned char* block, unsigned word,
+                                      const float4 (&lo)[entries], const float4 (&hi)[entries],
+                                      float (&sum)[entries]) {
     const unsigned window = window26(block, word);
     const float scale = scale16(block);
-    const float x[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     #pragma unroll
-    for (unsigned j = 0; j < 8; ++j)
-        sum = fmaf(level(window >> (2*j)) * scale, x[j], sum);
-    return sum;
+    for (unsigned j = 0; j < 8; ++j) {
+        const float weight = level(window >> (2*j)) * scale;
+        #pragma unroll
+        for (unsigned k = 0; k < entries; ++k) {
+            const float x[8] = {lo[k].x, lo[k].y, lo[k].z, lo[k].w, hi[k].x, hi[k].y, hi[k].z, hi[k].w};
+            sum[k] = fmaf(weight, x[j], sum[k]);
+        }
+    }
 }
 
 __device__ __forceinline__ float4 vector_load(const float* src) {
@@ -112,18 +118,60 @@ __device__ inline void q4_rows(Plan p, int64_t g, const unsigned char* matrix,
     }
 }
 
-// Each CTA owns four rows. A wave covers four 64-symbol blocks at a
-// time. The first two waves stage 256 FP32 values in coalesced float4
-// loads. Reuse those activations across the other waves and both maps.
+// One wave per row. Pair only entries in the same H64 expert. Each
+// half of the CTA loads one activation tile, shared by all four waves.
+// Keep the original accumulation and shuffle order for each token.
+template<bool gu, bool fused, unsigned entries>
+__device__ __forceinline__ void apply_rows(Plan p, const unsigned char* w, const float* rotated,
+                                            float* mid, float* up, float* out, unsigned row,
+                                            unsigned map, int e, float4 (&tiles)[2][128]) {
+    constexpr unsigned width = gu ? hidden : ff;
+    constexpr unsigned chunks = width / 256;
+    const unsigned t = threadIdx.x, lane = t & 31;
+    const int load_entry = e + (entries == 2 ? t / 64 : 0);
+    const float* x = rotated + Index(gu ? owner(p, load_entry) : load_entry) * width + 4*(t & 63);
+    if (t < 64*entries) tiles[0][t] = vector_load(x);
+    float a[entries]{}, b[entries]{};
+    #pragma unroll 1
+    for (unsigned i = 0; i < chunks; ++i) {
+        __syncthreads();
+        float4 next{};
+        if (i + 1 < chunks && t < 64*entries) next = vector_load(x + (i+1)*256);
+        float4 lo[entries], hi[entries];
+        #pragma unroll
+        for (unsigned k = 0; k < entries; ++k) {
+            lo[k] = tiles[i & 1][64*k + 2*lane];
+            hi[k] = tiles[i & 1][64*k + 2*lane + 1];
+        }
+        const auto* block = w + (i*4 + lane/8)*18;
+        dot8(block, lane & 7, lo, hi, a);
+        if constexpr (gu && fused) dot8(block + matrix_bytes, lane & 7, lo, hi, b);
+        if (i + 1 < chunks && t < 64*entries) tiles[(i+1) & 1][t] = next;
+    }
+    // The last read uses tile 1. The next group can overwrite tile 0.
+    static_assert(chunks % 2 == 0);
+    #pragma unroll
+    for (unsigned k = 0; k < entries; ++k) {
+        #pragma unroll
+        for (unsigned delta = 16; delta; delta /= 2) {
+            a[k] += __shfl_down(a[k], delta, 32);
+            if constexpr (gu && fused) b[k] += __shfl_down(b[k], delta, 32);
+        }
+        if (!lane) {
+            if constexpr (!gu) out[Index(p.dst[e+k])*hidden + row] = a[k];
+            else if constexpr (fused) mid[Index(e+k)*ff + row] = (a[k] / (1.f + expf(-a[k]))) * b[k];
+            else (map ? up : mid)[Index(e+k)*ff + row] = a[k];
+        }
+    }
+}
+
 template<bool gu, bool fused>
 __device__ inline void rows_stage(Plan p, const float* rotated, float* mid, float* up, float* out) {
     constexpr unsigned width = gu ? hidden : ff;
     constexpr unsigned nrows = gu ? ff : hidden;
-    constexpr unsigned chunks = width / 256;
-    const unsigned t = threadIdx.x, lane = t & 31;
-    const unsigned row = (blockIdx.x % (nrows / 4)) * 4 + t / 32;
+    const unsigned row = (blockIdx.x % (nrows / 4)) * 4 + threadIdx.x / 32;
     const unsigned map = gu ? blockIdx.x / (nrows / 4) : 2;
-    __shared__ float4 tiles[2][64];
+    __shared__ float4 tiles[2][128];
     for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
         if (p.start[g] >= p.start[g+1]) continue;
         const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
@@ -136,36 +184,12 @@ __device__ inline void rows_stage(Plan p, const float* rotated, float* mid, floa
             continue;
         }
         const auto* w = blob + map * matrix_bytes + row * (width / 64) * 18;
-        for (int e = p.start[g]; e < p.start[g+1]; ++e) {
-            const float* x = rotated + Index(gu ? owner(p, e) : e) * width;
-            if (t < 64) tiles[0][t] = vector_load(x + 4*t);
-            float a = 0.f, b = 0.f;
-            #pragma unroll 1
-            for (unsigned i = 0; i < chunks; ++i) {
-                __syncthreads();
-                float4 next{};
-                if (i + 1 < chunks && t < 64) next = vector_load(x + (i+1)*256 + 4*t);
-                const float4 lo = tiles[i & 1][2*lane], hi = tiles[i & 1][2*lane+1];
-                const auto* block = w + (i*4 + lane/8)*18;
-                a = dot8(block, lane & 7, lo, hi, a);
-                if constexpr (gu && fused)
-                    b = dot8(block + matrix_bytes, lane & 7, lo, hi, b);
-                if (i + 1 < chunks && t < 64) tiles[(i+1) & 1][t] = next;
-            }
-            // Both widths have even chunk counts. The last read is
-            // from tile 1, so that the next entry can overwrite tile 0.
-            static_assert(chunks % 2 == 0);
-            #pragma unroll
-            for (unsigned delta = 16; delta; delta /= 2) {
-                a += __shfl_down(a, delta, 32);
-                if constexpr (gu && fused) b += __shfl_down(b, delta, 32);
-            }
-            if (!lane) {
-                if constexpr (!gu) out[Index(p.dst[e])*hidden + row] = a;
-                else if constexpr (fused) mid[Index(e)*ff + row] = (a / (1.f + expf(-a))) * b;
-                else (map ? up : mid)[Index(e)*ff + row] = a;
-            }
-        }
+        int e = p.start[g];
+        const int end = p.start[g+1];
+        for (; e < end - 1; e += 2)
+            apply_rows<gu, fused, 2>(p, w, rotated, mid, up, out, row, map, e, tiles);
+        if (e < end)
+            apply_rows<gu, fused, 1>(p, w, rotated, mid, up, out, row, map, e, tiles);
     }
 }
 

@@ -19,7 +19,7 @@ namespace {
 namespace cpu = basalt::kernels::cpu;
 namespace gpu = basalt::kernels;
 constexpr int hidden = 2048, ff = 512, matrix = hidden * ff, packed = matrix / 64 * 18;
-constexpr int cap_groups = 5, cap_entries = 8, tokens = 4;
+constexpr int cap_groups = 5, cap_entries = 8, tokens = 8;
 constexpr float sentinel = 12345.f;
 
 void require(bool ok, const char* message) {
@@ -402,6 +402,45 @@ int main(int argc, char** argv) {
         if (grid == 0) baseline = actual;
         if (grid > 0) require(!std::memcmp(baseline.data(), actual.data(), actual.size() * sizeof(float)),
                               "grid stride changed output");
+    }
+    // Compare every speculative width against the same expert run one
+    // token at a time. Use different permutations for inputs and outputs.
+    {
+        const int32_t one_group = 1;
+        const int32_t order[cap_entries] = {6, 3, 5, 0, 4, 7, 1, 2};
+        const int32_t scatter[cap_entries] = {1, 7, 3, 4, 2, 0, 6, 5};
+        std::vector<float> solo_mid(mid.size()), solo_out(out.size());
+        count.upload(&one_group);
+        ids.upload(order);
+        destinations.upload(scatter);
+        for (int e = 0; e < cap_entries; ++e) {
+            const int32_t single[] = {e, e + 1};
+            starts.upload(single, 2);
+            check(launch(1));
+        }
+        output.read(solo_out.data());
+        scratch.read(solo_mid.data(), solo_mid.size());
+        for (int n = 1; n <= cap_entries; ++n) {
+            const int32_t group[] = {0, n};
+            starts.upload(group, 2);
+            output.upload(empty.data());
+            scratch.upload(empty_mid.data(), empty_mid.size());
+            check(launch(1));
+            output.read(actual.data());
+            scratch.read(actual_mid.data(), actual_mid.size());
+            for (int e = 0; e < cap_entries; ++e) {
+                const int offset = scatter[e] * hidden;
+                require(!std::memcmp(actual_mid.data() + e*ff, (e < n ? solo_mid : empty_mid).data() + e*ff,
+                                     ff * sizeof(float)), "group changed SwiGLU bits");
+                require(!std::memcmp(actual.data() + offset, (e < n ? solo_out : empty).data() + offset,
+                                     hidden * sizeof(float)), "group changed down bits");
+            }
+        }
+        std::printf("bitwise_groups=1..%d SwiGLU+down\n", cap_entries);
+        count.upload(&active);
+        starts.upload(start);
+        ids.upload(tok);
+        destinations.upload(dst);
     }
     // Split the first group across full Q4 and H64 with Q4 down. The last
     // group keeps its H64 weights, token indices and destinations.
