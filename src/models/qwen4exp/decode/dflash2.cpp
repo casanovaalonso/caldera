@@ -925,9 +925,27 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         std::lock_guard<std::mutex> guard(from_mu_);
         if (from_[(size_t) sess] > 0 && pos - c_.window < from_[(size_t) sess]) pos_ok = false;
     }
+    kernels::CandidateDraw draw;
+    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
+        draw = *draw_in;
+        draw.q_ids = q_ids_;
+        draw.q_p = q_p_;
+    }
+    // A greedy block can follow just the chosen predecessor at each position in one CTA.
+    // Keep stochastic draws (position and seed change each round) outside the graph.
+#if defined(BASALT_BACKEND_HIP)
+    const bool direct = draw.temperature == 0.0f && B == 8 && c_.top_k <= 16;
+#else
+    const bool direct = false;
+#endif
+    auto select_path = [&] {
+        kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1,
+                                ids_, conf_, draw, s, nullptr, nullptr, direct ? nullptr : pairs_,
+                                {col_of_, pred_all_, succ_all_});
+    };
     bool launched_graph = false;
     if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
-        const std::vector<int> key{-1, sess};
+        const std::vector<int> key{direct ? -2 : -1, sess};
         BatchGraph* bg = nullptr;
         for (BatchGraph& g : batch_graphs_)
             if (g.key == key) { bg = &g; break; }
@@ -959,6 +977,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
                        cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 kernels::pdl_count() = 0;
                 emit_solo_draft(sess, pos, true, s);
+                if (direct) select_path();
                 const long pdl_n = kernels::pdl_count();
                 cudaGraph_t graph = nullptr;
                 const cudaError_t ce = cudaStreamEndCapture(s, &graph);
@@ -990,14 +1009,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         }
     }
     if (!launched_graph) emit_solo_draft(sess, pos, false, s);
-    kernels::CandidateDraw draw;
-    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
-        draw = *draw_in;
-        draw.q_ids = q_ids_;
-        draw.q_p = q_p_;
-    }
-    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
-                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
+    if (!launched_graph || !direct) select_path();
     cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }

@@ -60,15 +60,16 @@ __global__ void rotate_kernel(Plan p, const float* src, const float* up, float* 
     rotate_stage<width, combine>(p, src, up, mid, rotated);
 }
 
-template<unsigned entries>
+template<bool cached, unsigned entries>
 __device__ __forceinline__ void dot8(const unsigned char* block, unsigned word,
                                       const float4 (&lo)[entries], const float4 (&hi)[entries],
-                                      float (&sum)[entries]) {
+                                      float (&sum)[entries], const float* table) {
     const unsigned window = window26(block, word);
     const float scale = scale16(block);
     #pragma unroll
     for (unsigned j = 0; j < 8; ++j) {
-        const float weight = level(window >> (2*j)) * scale;
+        const unsigned raw = window >> (2*j);
+        const float weight = (cached ? table[raw & 4095u] : level(raw)) * scale;
         #pragma unroll
         for (unsigned k = 0; k < entries; ++k) {
             const float x[8] = {lo[k].x, lo[k].y, lo[k].z, lo[k].w, hi[k].x, hi[k].y, hi[k].z, hi[k].w};
@@ -118,78 +119,112 @@ __device__ inline void q4_rows(Plan p, int64_t g, const unsigned char* matrix,
     }
 }
 
-// One wave per row. Pair only entries in the same H64 expert. Each
-// half of the CTA loads one activation tile, shared by all four waves.
-// Keep the original accumulation and shuffle order for each token.
+// One wave computes a gate/up pair or two adjacent down rows. Read each
+// activation vector once for both products. Keep dot and shuffle order per
+// token, including the three-entry tail with a duplicated register row.
 template<bool gu, bool fused, unsigned entries>
 __device__ __forceinline__ void apply_rows(Plan p, const unsigned char* w, const float* rotated,
                                             float* mid, float* up, float* out, unsigned row,
-                                            unsigned map, int e, float4 (&tiles)[2][128]) {
+                                            unsigned map, int e, const float* table, unsigned live = entries) {
     constexpr unsigned width = gu ? hidden : ff;
-    constexpr unsigned chunks = width / 256;
-    const unsigned t = threadIdx.x, lane = t & 31;
-    const int load_entry = e + (entries == 2 ? t / 64 : 0);
-    const float* x = rotated + Index(gu ? owner(p, load_entry) : load_entry) * width + 4*(t & 63);
-    if (t < 64*entries) tiles[0][t] = vector_load(x);
+    constexpr unsigned second = gu ? matrix_bytes : (ff / 64) * 18;
+    const unsigned lane = threadIdx.x & 31;
+    const float* x[entries];
+    #pragma unroll
+    for (unsigned k = 0; k < entries; ++k) {
+        const int r = e + (k == 3 && live == 3 ? 2 : k);
+        x[k] = rotated + Index(gu ? owner(p, r) : r) * width + 8*lane;
+    }
     float a[entries]{}, b[entries]{};
     #pragma unroll 1
-    for (unsigned i = 0; i < chunks; ++i) {
-        __syncthreads();
-        float4 next{};
-        if (i + 1 < chunks && t < 64*entries) next = vector_load(x + (i+1)*256);
+    for (unsigned i = 0; i < width / 256; ++i) {
         float4 lo[entries], hi[entries];
         #pragma unroll
         for (unsigned k = 0; k < entries; ++k) {
-            lo[k] = tiles[i & 1][64*k + 2*lane];
-            hi[k] = tiles[i & 1][64*k + 2*lane + 1];
+            lo[k] = vector_load(x[k] + i*256);
+            hi[k] = vector_load(x[k] + i*256 + 4);
         }
         const auto* block = w + (i*4 + lane/8)*18;
-        dot8(block, lane & 7, lo, hi, a);
-        if constexpr (gu && fused) dot8(block + matrix_bytes, lane & 7, lo, hi, b);
-        if (i + 1 < chunks && t < 64*entries) tiles[(i+1) & 1][t] = next;
+        dot8<gu>(block, lane & 7, lo, hi, a, table);
+        if constexpr (!gu || fused) dot8<gu>(block + second, lane & 7, lo, hi, b, table);
     }
-    // The last read uses tile 1. The next group can overwrite tile 0.
-    static_assert(chunks % 2 == 0);
     #pragma unroll
     for (unsigned k = 0; k < entries; ++k) {
         #pragma unroll
         for (unsigned delta = 16; delta; delta /= 2) {
             a[k] += __shfl_down(a[k], delta, 32);
-            if constexpr (gu && fused) b[k] += __shfl_down(b[k], delta, 32);
+            if constexpr (!gu || fused) b[k] += __shfl_down(b[k], delta, 32);
         }
-        if (!lane) {
-            if constexpr (!gu) out[Index(p.dst[e+k])*hidden + row] = a[k];
-            else if constexpr (fused) mid[Index(e+k)*ff + row] = (a[k] / (1.f + expf(-a[k]))) * b[k];
-            else (map ? up : mid)[Index(e+k)*ff + row] = a[k];
+        if (!lane && k < live) {
+            if constexpr (!gu) {
+                float* dst = out + Index(p.dst[e+k])*hidden + row;
+                dst[0] = a[k];
+                dst[1] = b[k];
+            } else if constexpr (fused) {
+                mid[Index(e+k)*ff + row] = (a[k] / (1.f + expf(-a[k]))) * b[k];
+            } else {
+                (map ? up : mid)[Index(e+k)*ff + row] = a[k];
+            }
         }
     }
 }
 
+constexpr unsigned row_threads = 128;
+constexpr unsigned row_waves = row_threads / 32;
+constexpr unsigned gu_tiles = 4;
+constexpr unsigned gu_blocks = ff / (row_waves * gu_tiles);
+constexpr unsigned down_blocks = hidden / (2 * row_waves);
+static_assert(ff % (row_waves * gu_tiles) == 0 && hidden % (2 * row_waves) == 0);
+
 template<bool gu, bool fused>
 __device__ inline void rows_stage(Plan p, const float* rotated, float* mid, float* up, float* out) {
     constexpr unsigned width = gu ? hidden : ff;
-    constexpr unsigned nrows = gu ? ff : hidden;
-    const unsigned row = (blockIdx.x % (nrows / 4)) * 4 + threadIdx.x / 32;
-    const unsigned map = gu ? blockIdx.x / (nrows / 4) : 2;
-    __shared__ float4 tiles[2][128];
+    constexpr unsigned tiles = gu ? gu_tiles : 1;
+    constexpr unsigned rows = gu ? 1 : 2;
+    const unsigned lane_row = threadIdx.x / 32;
+    if (blockIdx.y >= *p.count) return;
+
+    // Amortize one 16 KiB LDS fill over 16 long gate/up rows. The
+    // shorter down products access the original table directly.
+    __shared__ float table[gu ? 4096 : 1];
+    if constexpr (gu) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4096; i += row_threads)
+            table[i + threadIdx.x] = window_levels[i + threadIdx.x];
+        __syncthreads();
+    }
+    // Variant 2 launches separate gate and up planes. In that case the
+    // second half of the grid owns the up plane for all four tiles.
+    const unsigned map = gu ? (fused ? 0 : blockIdx.x / gu_blocks) : 2;
+    const unsigned first = gu ? blockIdx.x % gu_blocks : blockIdx.x;
     for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
-        if (p.start[g] >= p.start[g+1]) continue;
+        const int begin = p.start[g], end = p.start[g+1];
+        if (begin >= end) continue;
         const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
         const auto* base = gu ? blob : down_matrix(blob);
-        if (q4_matrix(base, gu ? 'G' : 'D')) {
-            if constexpr (gu)
-                q4_rows<true, fused>(p, g, blob + map * q4_bytes, p.input, map ? up : mid, row, 1);
-            else
-                q4_rows<false, false>(p, g, base, mid, out, row, 1);
-            continue;
+        const bool q4 = q4_matrix(base, gu ? 'G' : 'D');
+        #pragma unroll 1
+        for (unsigned tile = 0; tile < tiles; ++tile) {
+            const unsigned row = ((first + tile*gu_blocks) * row_waves + lane_row) * rows;
+            if (q4) {
+                if constexpr (gu)
+                    q4_rows<true, fused>(p, g, blob + map * q4_bytes, p.input, map ? up : mid, row, rows);
+                else
+                    q4_rows<false, false>(p, g, base, mid, out, row, rows);
+                continue;
+            }
+            const auto* w = blob + map * matrix_bytes + row * (width / 64) * 18;
+            int e = begin;
+            while (end - e >= 3) {
+                const unsigned live = end - e == 3 ? 3 : 4;
+                apply_rows<gu, fused, 4>(p, w, rotated, mid, up, out, row, map, e, table, live);
+                e += live;
+            }
+            if (end - e == 2)
+                apply_rows<gu, fused, 2>(p, w, rotated, mid, up, out, row, map, e, table);
+            else if (e < end)
+                apply_rows<gu, fused, 1>(p, w, rotated, mid, up, out, row, map, e, table);
         }
-        const auto* w = blob + map * matrix_bytes + row * (width / 64) * 18;
-        int e = p.start[g];
-        const int end = p.start[g+1];
-        for (; e < end - 1; e += 2)
-            apply_rows<gu, fused, 2>(p, w, rotated, mid, up, out, row, map, e, tiles);
-        if (e < end)
-            apply_rows<gu, fused, 1>(p, w, rotated, mid, up, out, row, map, e, tiles);
     }
 }
 
@@ -202,7 +237,8 @@ template<bool gu>
 __device__ inline void matrix_stage(Plan p, const float* rot, float* dst, const float* mid) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const unsigned lane = threadIdx.x & 31;
-    const unsigned first = blockIdx.x * 64 + (threadIdx.x / 32) * 16;
+    // Independent waves. Spread small expert groups over more CUs.
+    const unsigned first = blockIdx.x * 16;
     constexpr unsigned width = gu ? hidden : ff;
     for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
         if (p.start[g] >= p.start[g+1]) continue;
@@ -212,7 +248,26 @@ __device__ inline void matrix_stage(Plan p, const float* rot, float* dst, const 
             q4_rows<gu, gu>(p, g, base, gu ? p.input : mid, dst, first, 16);
             continue;
         }
-        for (int e = p.start[g]; e < p.start[g+1]; ++e) {
+        int e = p.start[g];
+        const int end = p.start[g+1];
+        for (; end - e >= 4; e += 8) {
+            const int r = e + int(lane & 7);
+            const float* x = r < end ? rot + Index(gu ? owner(p, r) : r) * width : nullptr;
+            const auto a = wmma_group_dot<width>(base, x, first, lane);
+            H64Float8 b{};
+            if constexpr (gu) b = wmma_group_dot<width>(base + matrix_bytes, x, first, lane);
+            if (lane < 16) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if (e+j >= end) continue;
+                    if constexpr (gu)
+                        dst[Index(e+j)*ff + first + lane] = (a[j] / (1.f + expf(-a[j]))) * b[j];
+                    else
+                        dst[Index(p.dst[e+j])*hidden + first + lane] = a[j];
+                }
+            }
+        }
+        for (; e < end; ++e) {
             const float* x = rot + Index(gu ? owner(p, e) : e) * width;
             if constexpr (gu) {
                 const float a = wmma_dot<hidden>(blob, x, first, lane);
@@ -256,11 +311,11 @@ inline hipError_t launch_rotated(int variant, Plan p, const float* input, float*
     hipError_t status = hipGetLastError();
     if (status != hipSuccess) return status;
     if (variant == 3)
-        matrix_kernel<true><<<dim3(ff/64, gy), 128, 0, stream>>>(p, rot, mid, nullptr);
+        matrix_kernel<true><<<dim3(ff/16, gy), 32, 0, stream>>>(p, rot, mid, nullptr);
     else if (variant == 4)
-        rows_kernel<true, true><<<dim3(ff/4, gy), 128, 0, stream>>>(p, rot, mid, up, out);
+        rows_kernel<true, true><<<dim3(gu_blocks, gy), row_threads, 0, stream>>>(p, rot, mid, up, out);
     else
-        rows_kernel<true, false><<<dim3(2*ff/4, gy), 128, 0, stream>>>(p, rot, mid, up, out);
+        rows_kernel<true, false><<<dim3(2*gu_blocks, gy), row_threads, 0, stream>>>(p, rot, mid, up, out);
     status = hipGetLastError();
     if (status != hipSuccess) return status;
     if (variant == 2)
@@ -270,8 +325,8 @@ inline hipError_t launch_rotated(int variant, Plan p, const float* input, float*
     status = hipGetLastError();
     if (status != hipSuccess) return status;
     if (variant == 3)
-        matrix_kernel<false><<<dim3(hidden/64, gy), 128, 0, stream>>>(p, rot, out, mid);
+        matrix_kernel<false><<<dim3(hidden/16, gy), 32, 0, stream>>>(p, rot, out, mid);
     else
-        rows_kernel<false, false><<<dim3(hidden/4, gy), 128, 0, stream>>>(p, rot, mid, up, out);
+        rows_kernel<false, false><<<dim3(down_blocks, gy), row_threads, 0, stream>>>(p, rot, mid, up, out);
     return hipGetLastError();
 }

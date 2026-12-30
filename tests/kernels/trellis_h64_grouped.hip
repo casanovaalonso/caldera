@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <random>
 #include <vector>
@@ -258,7 +259,7 @@ void real_layer(const char* path, const char* inputs, const char* dump) {
     std::puts("PASS");
 }
 
-template<class Launch> void benchmark(Launch launch) {
+template<class Launch> void benchmark(Launch launch, int experts = 2, int entries = 5) {
     hipEvent_t start, stop;
     check(hipEventCreate(&start));
     check(hipEventCreate(&stop));
@@ -272,10 +273,116 @@ template<class Launch> void benchmark(Launch launch) {
     check(hipEventElapsedTime(&ms, start, stop));
     require(ms > 0, "event timing");
     const double us = 1000. * ms / reps;
-    std::printf("2 experts, 5 entries mean_us=%.3f packed_payload_GB_s=%.3f\n", us, 6 * packed / (us * 1000.));
+    std::printf("%d experts, %d entries mean_us=%.3f packed_payload_GB_s=%.3f\n",
+                experts, entries, us, experts * 3 * packed / (us * 1000.));
     check(hipEventDestroy(stop));
     check(hipEventDestroy(start));
 }
+
+// Eight routes per token. The histogram gives the number of experts with
+// one, two, ... entries. For example, the eight-row case has 33 experts,
+// 20 of them singletons. A round-robin assignment gives distinct tokens
+// within each group. Split the exact same routes to check every output.
+void resident_window(const gpu::NativeExpertLayout& L, const float* input, int width,
+                     std::initializer_list<int> histogram) {
+    const int entries = width * 8;
+    int groups = 0;
+    for (int n : histogram) groups += n;
+    std::vector<uint8_t> blobs(groups * L.bytes);
+    std::mt19937 random(73);
+    random_experts(blobs, random);
+    Device<uint8_t> weights(blobs.size());
+    weights.upload(blobs.data());
+    Device<unsigned long long> addresses(entries);
+    Device<int32_t> starts(entries+1), count(1), dst(entries), tok(entries);
+    Device<float> scratch(scratch_floats(L, entries)), output(entries*hidden);
+    std::vector<unsigned long long> ptr(entries), single(entries);
+    std::vector<int32_t> offsets(entries+1), ids(entries), scatter(entries);
+    int e = 0, g = 0, size = 0;
+    for (int n : histogram) {
+        ++size;
+        for (int j = 0; j < n; ++j) {
+            require(size <= width && e + size <= entries, "invalid window histogram");
+            ptr[g] = reinterpret_cast<uintptr_t>(weights.p + g * L.bytes);
+            for (int k = 0; k < size; ++k, ++e) {
+                ids[e] = e % width;
+                scatter[e] = ids[e]*8 + e/width;
+                single[e] = ptr[g];
+            }
+            offsets[++g] = e;
+        }
+    }
+    require(e == entries, "incomplete window histogram");
+    dst.upload(scatter.data());
+    tok.upload(ids.data());
+    auto run = [&] {
+        gpu::native_expert_grouped(L, addresses.p, starts.p, count.p, dst.p, tok.p, entries, entries,
+                                   input, scratch.p, output.p, nullptr, 0);
+        return hipGetLastError();
+    };
+    addresses.upload(ptr.data());
+    starts.upload(offsets.data());
+    count.upload(&groups);
+    std::printf("resident T=%d ", width);
+    benchmark(run, groups, entries);
+    std::vector<float> grouped(output.n), split(output.n);
+    output.read(grouped.data());
+    for (int i = 0; i <= entries; ++i) offsets[i] = i;
+    addresses.upload(single.data());
+    starts.upload(offsets.data());
+    count.upload(&entries);
+    check(hipMemset(output.p, 0xff, output.n * sizeof(float)));
+    check(run());
+    output.read(split.data());
+    require(std::all_of(split.begin(), split.end(), [](float v) { return std::isfinite(v); }) &&
+            !std::memcmp(grouped.data(), split.data(), output.n * sizeof(float)), "resident window changed down bits");
+}
+
+#ifdef BASALT_H64_DIAGNOSTICS
+// Eight tokens all choosing the same eight experts, with token-major destinations.
+// A favorable bound for the matrix path, not a typical router distribution.
+void dense_groups(const gpu::NativeExpertLayout& L, const float* input, bool bench) {
+    constexpr int groups = 8, entries = 8 * groups;
+    Device<uint8_t> weights(groups * L.bytes);
+    Device<unsigned long long> addresses(groups);
+    Device<int32_t> starts(groups+1), count(1), dst(entries), tok(entries);
+    Device<float> scratch(scratch_floats(L, entries)), output(entries*hidden);
+    std::vector<uint8_t> blobs(weights.n);
+    std::mt19937 random(419);
+    random_experts(blobs, random);
+    weights.upload(blobs.data());
+    unsigned long long ptr[groups];
+    int32_t offsets[groups+1], ids[entries], scatter[entries];
+    for (int g = 0; g < groups; ++g) {
+        ptr[g] = reinterpret_cast<uintptr_t>(weights.p + g * L.bytes);
+        offsets[g] = 8*g;
+        for (int t = 0; t < 8; ++t) {
+            ids[8*g+t] = t;
+            scatter[8*g+t] = t*groups+g;
+        }
+    }
+    offsets[groups] = entries;
+    count.upload(&groups);
+    addresses.upload(ptr);
+    starts.upload(offsets);
+    dst.upload(scatter);
+    tok.upload(ids);
+    std::vector<float> rows(output.n), matrix_out(output.n);
+    for (int variant : {4, 3}) {
+        auto run = [&] {
+            return trellis_h64::expert_grouped_variant(variant, L, addresses.p, starts.p, count.p, dst.p, tok.p,
+                                                      groups, entries, input, scratch.p, output.p, nullptr, groups);
+        };
+        check(run());
+        output.read((variant == 4 ? rows : matrix_out).data());
+        if (bench) {
+            std::printf("%s ", variant == 4 ? "rows" : "WMMA");
+            benchmark(run, groups, entries);
+        }
+    }
+    compare("WMMA vs rows 8x8 down", rows, matrix_out);
+}
+#endif
 
 #include "trellis_h64_routes.hpp"
 #ifdef BASALT_H64_DIAGNOSTICS
@@ -437,6 +544,61 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("bitwise_groups=1..%d SwiGLU+down\n", cap_entries);
+#ifdef BASALT_H64_DIAGNOSTICS
+        int device = 0;
+        hipDeviceProp_t prop{};
+        check(hipGetDevice(&device));
+        check(hipGetDeviceProperties(&prop, device));
+        if (!std::strncmp(prop.gcnArchName, "gfx1200", 7) || !std::strncmp(prop.gcnArchName, "gfx1201", 7)) {
+            auto wmma = [&]() {
+                return trellis_h64::expert_grouped_variant(3, L, addresses.p, starts.p, count.p, destinations.p, ids.p,
+                                                          cap_groups, cap_entries, input.p, scratch.p, output.p, nullptr, 1);
+            };
+            std::vector<float> ref_mid(mid.size()), ref_out(out.size()), single_mid(mid.size()), single_out(out.size());
+            for (int e = 0; e < cap_entries; ++e) {
+                const int32_t single[] = {e, e + 1};
+                starts.upload(single, 2);
+                check(wmma());
+                const void* src = x.data() + order[e]*hidden;
+                float* h = ref_mid.data() + e*ff;
+                float* y = ref_out.data() + scatter[e]*hidden;
+                const void* act = h;
+                const auto* blob = blobs.data() + f.bytes;
+                cpu::native_gu_rows(f, blob, &src, 1, &h, 0, ff);
+                cpu::native_down_rows(f, blob, &act, 1, &y, 0, hidden);
+            }
+            output.read(single_out.data());
+            scratch.read(single_mid.data(), single_mid.size());
+            for (int n = 4; n <= cap_entries; ++n) {
+                const int32_t group[] = {0, n};
+                starts.upload(group, 2);
+                output.upload(empty.data());
+                scratch.upload(empty_mid.data(), empty_mid.size());
+                check(wmma());
+                output.read(actual.data());
+                scratch.read(actual_mid.data(), actual_mid.size());
+                for (int e = 0; e < cap_entries; ++e) {
+                    const int off = scatter[e]*hidden;
+                    require(!std::memcmp(actual_mid.data()+e*ff, (e<n ? single_mid : empty_mid).data()+e*ff,
+                                         ff*sizeof(float)), "WMMA group changed SwiGLU bits");
+                    require(!std::memcmp(actual.data()+off, (e<n ? single_out : empty).data()+off,
+                                         hidden*sizeof(float)), "WMMA group changed down bits");
+                }
+                if (bench) {
+                    std::printf("WMMA ");
+                    benchmark(wmma, 1, n);
+                    std::printf("rows ");
+                    benchmark([&]() { return launch(1); }, 1, n);
+                }
+            }
+            compare("WMMA vs CPU SwiGLU", ref_mid, actual_mid);
+            compare("WMMA vs CPU down", ref_out, actual);
+            compare("WMMA vs rows SwiGLU", solo_mid, actual_mid);
+            compare("WMMA vs rows down", solo_out, actual);
+            std::puts("bitwise_wmma_groups=4..8 SwiGLU+down");
+            dense_groups(L, input.p, bench);
+        }
+#endif
         count.upload(&active);
         starts.upload(start);
         ids.upload(tok);
@@ -629,6 +791,9 @@ int main(int argc, char** argv) {
     destinations.upload(dst);
     if (bench) {
         benchmark([&] { return launch(0); });
+        resident_window(L, input.p, 1, {8});
+        resident_window(L, input.p, 4, {14, 4, 2, 1});
+        resident_window(L, input.p, 8, {20, 6, 3, 1, 1, 1, 0, 1});
     }
 
     L.swiglu_limit = 1.f;

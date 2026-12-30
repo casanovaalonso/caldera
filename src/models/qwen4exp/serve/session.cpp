@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/trellis_h64.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
@@ -79,6 +80,11 @@ int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {
+    // H64 prompt GEMMs use dequantized FP16 weights. Folding up to 128
+    // prompt rows only for DFlash2 bypasses those GEMMs and can change
+    // the very first target pick. Let slot_read apply the same short-read
+    // limit, including an explicit override, with or without a drafter.
+    if (e_.df_on && basalt::core::has_h64_experts(basalt::kernels::cpu::expert_layout())) return 1;
     return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
 }
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }

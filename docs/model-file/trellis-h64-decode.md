@@ -15,10 +15,10 @@ with `-DBASALT_H64_DECODE=AUTO` and rebuild to adopt the default.
 For exact comparisons use 0 or 1. Only variant 1 matched the control
 bit for bit in the routed GPU replay below.
 
-The [paired H64 update](trellis-h64-pairs.md) shares each decoded weight
-across two entries of one expert in the rows kernels. Its bitwise checks
-compare against the previous fused variant 4. The variant comparisons
-below use a different reference.
+The [verification window update](trellis-h64-verify.md) shares each
+decoded H64 weight across up to four entries of one expert. It extends
+the [paired kernels](trellis-h64-pairs.md). The variant comparisons
+below use an earlier reference.
 
 ## Frequency profile for uniform H64
 
@@ -121,9 +121,9 @@ from evaluations requiring exact continuity.
 |---|---|---|
 | 0 | Serial symbol extraction, inverse transform on weights, double reductions | Control |
 | 1 | Two adjacent 16-bit words, permuted FP32 level table, same inverse transform and reductions | Bitwise identical to 0 required |
-| 2 | Transform inputs, four output rows per block, separate gate and up, FP32 reductions | Rounding changes |
+| 2 | Transform inputs, separate gate and up planes, FP32 reductions | Rounding changes |
 | 3 | Transform inputs, wave32 gfx1200/1201 WMMA, split FP16 operands with FP32 partial sums | Rounding changes |
-| 4 | Same four-row structure as 2, fused gate, up and SwiGLU, shared activation tiles | Rounding changes |
+| 4 | Same row mapping as 2, fused gate, up and SwiGLU, cached gate/up levels | Rounding changes |
 
 These are alternative paths. In particular, 4 uses FP32 dot products and
 does not run WMMA. Compare 1 against 0 to isolate extraction. Compare 4
@@ -153,12 +153,16 @@ entry. The rotation builds reserve 12,288 bytes per entry, including
 intermediate activations. Use the layout-aware scratch query.
 
 **Tiles and fusion.** In [rotated.cuh](../../src/kernels/hip/trellis_h64/rotated.cuh)
-four waves share 256 FP32 values at a time through two alternating 1 KiB
-LDS tiles. Each wave computes one row. The next tile uses vector loads while
-the current tile is consumed. The reduction stays within a wave. Variant 4
-reuses a tile for gate and up and writes only the activated product. All
-rotated paths have four kernel launches compared with two for the control.
-Additional launches, synchronization and register pressure can offset savings.
+four waves stage the 4,096 FP32 levels once in 16 KiB of LDS for gate
+and up. Each block processes four tiles of four rows. Each lane loads
+eight rotated activation values per token into registers for every
+256-channel step. Variant 4 reuses them across gate and up and writes
+only the activated product. The shorter down projection reads the level
+table directly and reuses activations across two adjacent output rows
+per wave, eight rows per block. Each reduction stays within its wave.
+The [resident measurements](trellis-h64-verify.md#resident-experts)
+compare this mapping to the previous four-token implementation.
+Rotated paths still have four kernel launches per layer.
 
 **Matrix instructions.** [wmma.cuh](../../src/kernels/hip/trellis_h64/wmma.cuh)
 maps 16 rows to a wave. A power-of-two scale normalizes the activation

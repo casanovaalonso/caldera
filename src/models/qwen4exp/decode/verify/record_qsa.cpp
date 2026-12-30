@@ -90,6 +90,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
     // multi-row GEMV is the one-row one)
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
+#if defined(BASALT_BACKEND_HIP)
+    // Bound every replay, not just the position seen during graph capture. Resident KV
+    // keeps logical indices unchanged. Still append index keys for snapshots/commit.
+    const bool identity = qsaf_wide && !v_.batch_rec_ && st.kv_mode == 0 &&
+                          st.max_cells > 0 && st.max_cells <= v_.cap_ &&
+                          st.max_cells == ss.qsa_states[ss.qsa_primary()].max_cells;
+    if (!identity) identity_ready = false;
+#endif
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
@@ -103,8 +111,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         // Single-stream execution inside HIP graph avoids 4-stream event barrier stalls
         // and merges paired GEMVs and split kv_post / q_post launches.
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
-                                 (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, cs);
+        if (identity)
+            bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
+        else
+            bf16_gemv_fp32_mmvf_pair(xm, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
+                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, cs);
         stamp(l, 7);
         if (kernels::dense_tc_pair_supported(wk->native_type, wv->native_type, (int) N) &&
             ((uintptr_t) wk->native_data & 15) == 0 && ((uintptr_t) wv->native_data & 15) == 0 &&
@@ -125,8 +136,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         } else {
             dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
         }
-        qsa_dec_q_post(q_post_args(), n, s, rope_scaling(), cs);
-        if (v_.batch_rec_) {
+        auto qp = q_post_args();
+        if (identity) qp.q_idx = nullptr;
+        qsa_dec_q_post(qp, n, s, rope_scaling(), cs);
+        if (identity) {
+            // topk emits [0, n_kv) without reading scores. All layers share steps and sel_.
+            if (!identity_ready) qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+            identity_ready = true;
+        } else if (v_.batch_rec_) {
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         } else {
