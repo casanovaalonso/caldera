@@ -168,6 +168,11 @@ differences against the original FP64 reader (variant 0).
 
 ## Verifier measurements on RX 9070 XT
 
+Source revisions for the [resident control](https://github.com/casanovaalonso/caldera/tree/44eaaf034919fb7fe592de62afea86c969d4f1e2)
+and the [shared verifier](https://github.com/casanovaalonso/caldera/tree/9e96993a71435873b9560f974cb3a2f945b13ca4)
+are available separately. Use the complete [rebuilt models](trellis-h64-mtp.md)
+from the `mtp/` folders in every mode. Load `cal.bin` only for MTP.
+
 The control is the resident build above. The candidate adds INT8
 WMMA and fused Q8_1 output in the shared verifier. Both use AUTO
 (variant 4) for routed experts. Each cell represents a new process
@@ -212,7 +217,7 @@ numerical paths separate when reporting performance.
 
 ### Caldera benchmark at a longer context
 
-For the uniform 2.25 pack, run the following command from the
+For `Pumita-2.25-official-MTP.basalt`, run the following command from the
 repository root after setting `$model` to the local path of the pack.
 Use fresh processes in the same order as above. The prefill cases
 contain 4,191 and 16,676 prompt tokens with the chat template.

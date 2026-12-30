@@ -40,7 +40,34 @@ A generic build without the H64 table cannot load these files.
 
 ## Speculative decoding on RX 9070 XT
 
-### Current reader and published packs
+### Shared verifier on Radeon
+
+| Pumita | Plain | Calibrated MTP | DFlash2 | DFlash2, 512 new tokens |
+| --- | ---: | ---: | ---: | ---: |
+| 2.25 | 121.03 | 243.28 | **292.11** | 235.50 |
+| 2.75 | 116.16 | **241.31** | 227.55 | 206.99 |
+
+Tokens/s on one RX 9070 XT, Windows, HIP 7.2.1, FP16 KV, context 1,024
+and all 10,240 expert slots populated. Each rate averages two fresh
+processes. The first three columns measure streaming after the first
+token on the five Qwen4-HIP tasks. The last measures engine decode on
+four fixed 128-token inputs. Both tests exclude prefill.
+
+We used the complete `mtp/Pumita-*-official-MTP.basalt` file in all modes.
+Only calibrated MTP needs `cal.bin`. For DFlash2 select
+`--spec 8 --drafter dflash2 --suffix-draft 0` with the bank unset.
+All 120 short responses matched the reference token IDs for their pack.
+
+Compared with the [resident reader](https://github.com/casanovaalonso/caldera/tree/44eaaf034919fb7fe592de62afea86c969d4f1e2),
+DFlash2 gained 10.53 tok/s on 2.25 in the short test. On 2.75 it lost
+13.53 tok/s, with wide variation between controls. A second test in
+reverse order was nearly flat (+0.22%). Start with DFlash2 for 2.25
+and calibrated MTP for 2.75 on this setup.
+
+See the [verifier, per-run results and parity tests](docs/model-file/trellis-h64-verify.md)
+and [Windows launch instructions](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md).
+
+### Earlier reader with the serial MTP fix
 
 | Pack | Plain tok/s | Built-in MTP tok/s | Gain in tok/s | Drafts accepted |
 | --- | ---: | ---: | ---: | ---: |
@@ -95,8 +122,10 @@ PLE reads, context 1,024 and all 10,240 experts on the GPU.
 **MTP matched all greedy output IDs on these four prompts for both packs.**
 To use it, replace `--spec 0` in the server command below with
 `--spec 8 --drafter mtp`. The weights are already in each pack.
-Keep `--spec 0` for the published regression. With `--spec 8` alone,
-this setup selects DFlash 2, which changed seven of eight continuations.
+Keep `--spec 0` for the published regression. The earlier reader selected
+DFlash2 with `--spec 8` alone and changed seven of eight continuations.
+The [new reader](docs/model-file/trellis-h64-verify.md) aligns prompt
+processing across modes.
 See the [paired measurements and replay instructions](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_SPEC.md).
 
 ## Calibrated MTP downloads
