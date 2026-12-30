@@ -131,6 +131,14 @@ void Prefill::verify(const uint8_t* blob, int expert) {
     check(trellis_h64::dequant_gu_f16(blob, blob + packed, ff, hidden, fp16.p, nullptr));
     check(trellis_h64::dequant_down_f16(blob + 2 * packed, matrix, fp16.p + 2 * matrix, nullptr));
     fp16.read(actual.data());
+#ifdef BASALT_H64_PREFILL_EXACT
+    std::vector<uint16_t> split(3 * matrix);
+    check(hipMemset(fp16.p, 0xff, split.size() * sizeof(uint16_t)));
+    check(trellis_h64::dequant_gu_f16(blob, blob + packed, ff, hidden, fp16.p, nullptr, true));
+    check(trellis_h64::dequant_down_f16(blob + 2 * packed, matrix, fp16.p + 2 * matrix, nullptr, true));
+    fp16.read(split.data());
+    require(split == actual, "exact H64 prefill disagrees with FP64 expansion");
+#endif
     for (int m = 0; m < 3; ++m) {
         const int width = m == 2 ? ff : hidden;
         check(trellis_h64::decode(blob + m * packed, table.p, matrix / width, width,
@@ -391,8 +399,32 @@ void dense_groups(const gpu::NativeExpertLayout& L, const float* input, bool ben
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && !std::strcmp(argv[1], "--prefill-pack")) {
+#ifndef BASALT_H64_PREFILL_EXACT
+        std::fprintf(stderr, "--prefill-pack requires BASALT_H64_PREFILL_EXACT=ON\n");
+        return 2;
+#else
+        const auto region = load_pack(argv[2], 40, 256);
+        const auto& layout = cpu::expert_layout();
+        std::vector<uint8_t> blob(3 * packed);
+        Device<uint8_t> weights(blob.size());
+        Prefill prompt;
+        std::string err;
+        for (int layer : {3, 18, 33}) {
+            for (int expert : {0, 31, 63, 95, 127, 159, 191, 255}) {
+                if (!basalt::core::read_range_at(region, layout.blob_offset(layer, expert),
+                                                 blob.data(), blob.size(), err))
+                    require(false, err.c_str());
+                weights.upload(blob.data());
+                prompt.verify(weights.p, layer * 256 + expert);
+            }
+        }
+        std::printf("PASS split=on real experts=24 prompt bitwise_fp16=%d\n", 24 * 3 * matrix);
+        return 0;
+#endif
+    }
     if (argc == 6 && !std::strcmp(argv[1], "--routes")) return run_routes(argv[2], argv[3], argv[4], argv[5]);
-    constexpr const char* usage = "usage: trellis_h64_grouped [--bench | --fixture pack | "
+    constexpr const char* usage = "usage: trellis_h64_grouped [--bench | --fixture pack | --prefill-pack pack | "
 #ifdef BASALT_H64_DIAGNOSTICS
                                   "--decode-check | --decode-bench [layer-XX.bin [layer-XX.bf16 layer-XX.ids]] | "
 #endif
@@ -783,6 +815,18 @@ int main(int argc, char** argv) {
     require(std::equal(actual.begin() + hidden, actual.end(), empty.begin() + hidden),
             "single-entry launch overwrote other destinations");
     Prefill().verify(weights.p, 0);
+#ifdef BASALT_H64_PREFILL_EXACT
+    // Exercise every supported scale, including half subnormals and exponent transitions.
+    auto probe = blobs;
+    for (size_t block = 0; block < 3 * packed / 18; ++block) {
+        const unsigned bits = 1 + block % 0x68d5u;
+        probe[18 * block] = static_cast<uint8_t>(bits);
+        probe[18 * block + 1] = static_cast<uint8_t>(bits >> 8);
+    }
+    weights.upload(probe.data());
+    Prefill().verify(weights.p, 0);
+    weights.upload(blobs.data());
+#endif
     std::printf("prompt bitwise_fp16=%d\n", 3 * matrix);
     input.upload(x.data());
     count.upload(&active);
@@ -826,10 +870,21 @@ int main(int argc, char** argv) {
     check(trellis_h64::dequant_down_f16(weights.p + 2 * packed, matrix, half_weights.p + 2 * matrix, nullptr));
     std::vector<uint16_t> prompt(3 * matrix);
     half_weights.read(prompt.data());
+#ifdef BASALT_H64_PREFILL_EXACT
+    check(hipMemset(half_weights.p, 0, prompt.size() * sizeof(uint16_t)));
+    check(trellis_h64::dequant_gu_f16(expert, expert + packed, ff, hidden, half_weights.p, nullptr, true));
+    check(trellis_h64::dequant_down_f16(weights.p + 2 * packed, matrix, half_weights.p + 2 * matrix, nullptr, true));
+    std::vector<uint16_t> exact_prompt(3 * matrix);
+    half_weights.read(exact_prompt.data());
+#endif
     for (int i = 0; i < 3 * matrix; ++i) {
         const bool poisoned = (i < hidden && i % (hidden / 64) == 0) ||
                               (i >= 3 * matrix - ff && (i + 1) % (ff / 64) == 0);
         require(((prompt[i] & 0x7fff) > 0x7c00) == poisoned, "bad prompt scale propagation");
+#ifdef BASALT_H64_PREFILL_EXACT
+        require(poisoned ? (exact_prompt[i] & 0x7fff) > 0x7c00 : exact_prompt[i] == prompt[i],
+                "bad exact prompt scale propagation");
+#endif
     }
     std::puts("PASS");
 }

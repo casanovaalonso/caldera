@@ -389,15 +389,31 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
 
 }
 
-int default_dq_slots() {
+struct DqPlan {
+    int slots;
+    bool exact;
+};
+
+static DqPlan dq_plan() {
+#ifdef BASALT_H64_PREFILL_EXACT
+    // Uniform H64 issues gate/up, down and their consumers serially on m.cs.
+    // Two slots keep dq_batch positive. Mixed and async paths retain their original plan.
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    if (layout.native && layout.version == 7 && layout.n_layers == 40 && layout.n_expert == 256 &&
+        layout.fmt.size() == 40 && layout.expert_gu_type.empty() && layout.expert_up_type.empty() &&
+        layout.expert_d_type.empty() && std::all_of(layout.fmt.begin(), layout.fmt.end(), [](const auto& f) {
+            return f.n_embd == 2048 && f.n_ff == 512 && f.gu_type == basalt::kernels::kTrellisH64 &&
+                   f.up_type == f.gu_type && f.d_type == f.gu_type;
+        })) return {2, true};
+#endif
     int dev = 0;
     cudaDeviceProp prop{};
     if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
         const uint64_t vram = (uint64_t) prop.totalGlobalMem;
-        if (vram >= (14ULL << 30)) return 32;
-        if (vram >= (10ULL << 30)) return 16;
+        if (vram >= (14ULL << 30)) return {32, false};
+        if (vram >= (10ULL << 30)) return {16, false};
     }
-    return 8;
+    return {8, false};
 }
 
 bool Prefill::carve(size_t T, void* alloc) {
@@ -504,7 +520,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    m.dq_slots = default_dq_slots();
+    const DqPlan dq = dq_plan();
+    m.dq_slots = dq.slots;
+    m.h64_exact = dq.exact;
     m.dq_batch = m.dq_slots / 2;
     for (int i = 0; i < m.dq_slots; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
@@ -601,7 +619,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    const int dq_slots = default_dq_slots();
+    const int dq_slots = dq_plan().slots;
     for (int i = 0; i < dq_slots; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();

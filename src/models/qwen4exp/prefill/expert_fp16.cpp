@@ -122,9 +122,9 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                                           ? basalt::kernels::kH64Q4MatrixBytes : f.up_off;
                 // The H64 kernel writes interleaved gate/up rows directly into the FP16 ring.
                 hipError_t status = trellis_h64::dequant_gu_f16(blob_dev, blob_dev + matrix, f.n_ff, f.n_embd,
-                                                                m.dq_gu[q], m.cs);
+                                                                m.dq_gu[q], m.cs, m.h64_exact);
                 if (status == hipSuccess)
-                    status = trellis_h64::dequant_down_f16(blob_dev + 2 * matrix, f.n_embd * f.n_ff, m.dq_d[q], m.cs);
+                    status = trellis_h64::dequant_down_f16(blob_dev + 2 * matrix, f.n_embd * f.n_ff, m.dq_d[q], m.cs, m.h64_exact);
                 if (status != hipSuccess) {
                     err = std::string("prefill: H64 expert dequantization failed: ") + hipGetErrorString(status);
                     return false;

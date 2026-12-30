@@ -10,3 +10,14 @@ function(basalt_h64_mode out)
   endif()
   set(${out} "${mode}" PARENT_SCOPE)
 endfunction()
+
+# The normalized split transform is verified only for this reader and target.
+function(basalt_h64_exact_supported out)
+  basalt_h64_mode(mode)
+  if(BASALT_H64_TABLE AND BASALT_BACKEND STREQUAL "HIP" AND
+     CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1201" AND mode STREQUAL "4")
+    set(${out} TRUE PARENT_SCOPE)
+  else()
+    set(${out} FALSE PARENT_SCOPE)
+  endif()
+endfunction()

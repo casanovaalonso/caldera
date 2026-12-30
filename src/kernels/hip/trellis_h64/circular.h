@@ -36,8 +36,8 @@ hipError_t expert_grouped_variant(int variant, const basalt::kernels::NativeExpe
                           float* out, void* stream, int64_t grid_groups = 0);
 #endif
 hipError_t dequant_gu_f16(const void* gate, const void* up, int64_t n_ff, int64_t n_embd,
-                          uint16_t* dst, void* stream);
-hipError_t dequant_down_f16(const void* down, int64_t n, uint16_t* dst, void* stream);
+                          uint16_t* dst, void* stream, bool exact = false);
+hipError_t dequant_down_f16(const void* down, int64_t n, uint16_t* dst, void* stream, bool exact = false);
 #endif
 
 } // namespace trellis_h64

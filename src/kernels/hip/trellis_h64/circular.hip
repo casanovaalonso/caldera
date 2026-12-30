@@ -300,7 +300,55 @@ __global__ void grouped_kernel(Plan plan, const float* x, float* y) {
     grouped_stage<gu, windows>(plan, x, y);
 }
 
-template<bool gu>
+#if defined(BASALT_H64_PREFILL_EXACT)
+#if BASALT_H64_DECODE != 4 || defined(__FAST_MATH__) || (defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1201__))
+#error "Exact H64 prefill requires gfx1201 mode 4 and strict floating-point operations"
+#endif
+
+template<unsigned width>
+__device__ __forceinline__ void expand_exact(const unsigned char* matrix, unsigned src_row,
+                                              uint16_t* dst, unsigned r) {
+    // Split a normalized, rounded product into multiples of 2^-16 and
+    // a residual on the 2^-35 grid. Both parts sum exactly for the pinned
+    // H64 table. Keep this local to FP16 expansion, not target decode.
+    Row<width, true> row;
+    constexpr unsigned pitch = width / 64;
+    const unsigned lane = threadIdx.x % lanes;
+    #pragma unroll
+    for (unsigned i = 0; i < row.pairs; ++i) {
+        const unsigned b = threadIdx.x / lanes + i * groups;
+        const auto* src = matrix + (src_row * pitch + b) * 18;
+        const float sc = fast::scale16(src);
+        const unsigned bits = __float_as_uint(sc);
+        const float mantissa = __uint_as_float((bits & 0x7fffffu) | 0x3f800000u);
+        const float factor = __uint_as_float((bits & 0x7f800000u) - (3u << 23));
+        const float a = mantissa * fast::symbol(src, lane);
+        const float z = mantissa * fast::symbol(src, lane + lanes);
+        float h = (a + 192.f) - 192.f, l = a - h;
+        float g = (z + 192.f) - 192.f, m = z - g;
+        #pragma unroll
+        for (unsigned bit = 1; bit < lanes; bit *= 2) {
+            const float hp = __shfl_xor(h, bit, lanes);
+            const float lp = __shfl_xor(l, bit, lanes);
+            const float gp = __shfl_xor(g, bit, lanes);
+            const float mp = __shfl_xor(m, bit, lanes);
+            h = (lane & bit) ? hp - h : h + hp;
+            l = (lane & bit) ? lp - l : l + lp;
+            g = (lane & bit) ? gp - g : g + gp;
+            m = (lane & bit) ? mp - m : m + mp;
+        }
+        const float p = (h + g) + (l + m), q = (h - g) + (l - m);
+        const unsigned x = lane * pitch + b + 1, y = x + width / 2;
+        const unsigned sx = (x * 2654435761u) ^ (x * x * 2246822519u);
+        const unsigned sy = (y * 2654435761u) ^ (y * y * 2246822519u);
+        row.weights[i] = {p * ((sx >> 31) ? -factor : factor), q * ((sy >> 31) ? -factor : factor)};
+        if (!(sc > 0)) row.weights[i] = {NAN, NAN};
+    }
+    row.store(dst + r * width);
+}
+#endif
+
+template<bool gu, bool exact = false>
 __global__ void dequant_kernel(const unsigned char* first, const unsigned char* up, uint16_t* dst) {
     constexpr unsigned width = gu ? hidden : ff;
     const unsigned r = blockIdx.x;
@@ -317,6 +365,12 @@ __global__ void dequant_kernel(const unsigned char* first, const unsigned char* 
         }
         return;
     }
+#ifdef BASALT_H64_PREFILL_EXACT
+    if constexpr (exact) {
+        expand_exact<width>(matrix, src_row, dst, r);
+        return;
+    }
+#endif
     Row<width> row;
     row.load(matrix, src_row);
     row.store(dst + r * width);
@@ -393,15 +447,33 @@ hipError_t expert_grouped_variant(int variant, const basalt::kernels::NativeExpe
 #endif
 
 hipError_t dequant_gu_f16(const void* gate, const void* up, int64_t n_ff, int64_t n_embd,
-                          uint16_t* dst, void* stream) {
+                          uint16_t* dst, void* stream, bool exact) {
     if (!gate || !up || !dst || n_ff != ff || n_embd != hidden) return hipErrorInvalidValue;
+    if (exact) {
+#ifdef BASALT_H64_PREFILL_EXACT
+        dequant_kernel<true, true><<<2 * ff, groups * lanes, 0, static_cast<hipStream_t>(stream)>>>(
+            static_cast<const unsigned char*>(gate), static_cast<const unsigned char*>(up), dst);
+        return hipGetLastError();
+#else
+        return hipErrorInvalidValue;
+#endif
+    }
     dequant_kernel<true><<<2 * ff, groups * lanes, 0, static_cast<hipStream_t>(stream)>>>(
         static_cast<const unsigned char*>(gate), static_cast<const unsigned char*>(up), dst);
     return hipGetLastError();
 }
 
-hipError_t dequant_down_f16(const void* down, int64_t n, uint16_t* dst, void* stream) {
+hipError_t dequant_down_f16(const void* down, int64_t n, uint16_t* dst, void* stream, bool exact) {
     if (!down || !dst || n != hidden * ff) return hipErrorInvalidValue;
+    if (exact) {
+#ifdef BASALT_H64_PREFILL_EXACT
+        dequant_kernel<false, true><<<hidden, groups * lanes, 0, static_cast<hipStream_t>(stream)>>>(
+            static_cast<const unsigned char*>(down), nullptr, dst);
+        return hipGetLastError();
+#else
+        return hipErrorInvalidValue;
+#endif
+    }
     dequant_kernel<false><<<hidden, groups * lanes, 0, static_cast<hipStream_t>(stream)>>>(
         static_cast<const unsigned char*>(down), nullptr, dst);
     return hipGetLastError();

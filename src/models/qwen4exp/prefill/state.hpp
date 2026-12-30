@@ -118,6 +118,7 @@ struct Prefill::Impl {
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
+    bool h64_exact = false;
     int dq_slots = 8;
     int dq_batch = 4;
     uint16_t* dq_gu[kMaxDq] = {};
