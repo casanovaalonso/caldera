@@ -38,105 +38,50 @@ experts. The companion repository supplies the BF16 quantizer, the required
 16 KiB level table and the [regression tests](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_H64_WINDOWS.md).
 A generic build without the H64 table cannot load these files.
 
-## Speculative decoding on RX 9070 XT
+## Run the Pumita packs
+
+Choose one complete file from the [download and launch guide](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md).
+Use one user, context 1,024, `--prefill 256`, FP16 KV and `--ple-io direct`.
+The original files above remain supported. The measurements below use
+the rebuilt files in `mtp/`.
+
+| Goal on RX 9070 XT | Model | Build | Decode |
+| --- | --- | --- | --- |
+| Lower time to first token | 2.25 | Optional `-DBASALT_H64_PREFILL_EXACT=ON` | DFlash2, width 8 |
+| Closer match to BF16 | 2.75 | Standard | Calibrated MTP, width 4, with `cal.bin` |
+| Check greedy output | Either | Standard | `--spec 0` |
+
+[Exact prefill](docs/model-file/trellis-h64-prefill.md) changes the expansion
+of uniform H64 weights for prompt processing. It saves 180 MiB of temporary
+storage on the tested GPU. The option defaults to OFF. The mixed reader
+keeps its existing arithmetic and allocation.
+
+In a paired experiment on 164 HumanEval prompts with 2.25 and DFlash2,
+median first-token latency fell from **1,881.21 to 281.50 ms**. Streaming after
+the first token was 328 vs 327 tok/s. All generated IDs matched. These are
+warm engine measurements on one card. See the [experiment, separate
+public build checks and limitations](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#prefill).
 
 ### Shared verifier on Radeon
 
-| Pumita | Plain | Calibrated MTP | DFlash2 | DFlash2, 512 new tokens |
-| --- | ---: | ---: | ---: | ---: |
-| 2.25 | 121.03 | 243.28 | **292.11** | 235.50 |
-| 2.75 | 116.16 | **241.31** | 227.55 | 206.99 |
+The [verifier](docs/model-file/trellis-h64-verify.md) shares work across
+draft tokens during generation. The [decoder comparison](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#decoding)
+uses five short tasks and excludes prefill. The [earlier measurements](https://github.com/casanovaalonso/caldera/blob/dadebf8f428ba0d88175a63fa46690981017ae3a/README.md#earlier-reader-with-the-serial-mtp-fix)
+cover previous readers.
 
-Tokens/s on one RX 9070 XT, Windows, HIP 7.2.1, FP16 KV, context 1,024
-and all 10,240 expert slots populated. Each rate averages two fresh
-processes. The first three columns measure streaming after the first
-token on the five Qwen4-HIP tasks. The last measures engine decode on
-four fixed 128-token inputs. Both tests exclude prefill.
+## Quality
 
-We used the complete `mtp/Pumita-*-official-MTP.basalt` file in all modes.
-Only calibrated MTP needs `cal.bin`. For DFlash2 select
-`--spec 8 --drafter dflash2 --suffix-draft 0` with the bank unset.
-All 120 short responses matched the reference token IDs for their pack.
+| Qwen4-35B-A3B | Routed bpw | KL from BF16 ↓ | Perplexity ↓ | HumanEval pass@1 ↑ | MMLU subset ↑ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 reference | 16 | 0 | 4.88856 | — | — |
+| Pumita H64 | 2.25 | 0.16817 | 4.99997 | 139/164 (84.76%) | 369/456 (80.92%) |
+| Pumita D275 | 2.75 | 0.10889 | 4.97541 | 141/164 (85.98%) | 372/456 (81.58%) |
+| Caldera STQ | 3.038 | 0.07902 | 4.94361 | — | 373/456 (81.80%) |
 
-Compared with the [resident reader](https://github.com/casanovaalonso/caldera/tree/44eaaf034919fb7fe592de62afea86c969d4f1e2),
-DFlash2 gained 10.53 tok/s on 2.25 in the short test. On 2.75 it lost
-13.53 tok/s, with wide variation between controls. A second test in
-reverse order was nearly flat (+0.22%). Start with DFlash2 for 2.25
-and calibrated MTP for 2.75 on this setup.
-
-See the [verifier, per-run results and parity tests](docs/model-file/trellis-h64-verify.md)
-and [Windows launch instructions](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md).
-
-### Earlier reader with the serial MTP fix
-
-| Pack | Plain tok/s | Built-in MTP tok/s | Gain in tok/s | Drafts accepted |
-| --- | ---: | ---: | ---: | ---: |
-| Pumita 2.25 | 106.77 | **165.57** | +58.79 | 359/516 (69.57%) |
-| Pumita 2.75 | 107.76 | **167.61** | +59.85 | 342/495 (69.09%) |
-
-These are local RX 9070 XT results with the paired H64 kernel and the
-serial MTP state fix. We ran the five Qwen4-HIP tasks once per mode,
-greedy, with natural stopping, context 1,024 and all experts resident.
-Rates exclude prefill, the first visible token and stop IDs. Gains use
-unrounded rates. Every generated ID matched plain decoding within each pack.
-
-Use `--spec 4 --drafter mtp --mtp-max-t 4 --suffix-draft 0` for this
-test. Both downloads already contain a drafter. Rebuilding the MTP
-layer from Qwen BF16 and loading a separately calibrated H64 bank
-gave **195.23** and **208.51 tok/s** respectively in the same check.
-The [ready-to-run MTP downloads](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md)
-include the complete rebuilt model and a separate 216 MiB bank.
-See [commands, hashes, acceptance and held-out results](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_MTP.md).
-
-### Earlier paired-kernel comparison
-
-Median decode tok/s for the five Qwen4-HIP greedy tasks, with natural
-stopping and three fresh processes per build. MTP preserved all greedy
-output IDs. Sharing weights across pairs of entries of one H64 expert
-improved speed on all five tasks with both packs.
-
-| Pack | Original MTP | Paired H64 MTP | Gain, tok/s | Change |
-| --- | ---: | ---: | ---: | ---: |
-| Pumita 2.25 | 123.90 | **140.96** | +17.06 | +13.8% |
-| Pumita 2.75 | 135.46 | **145.86** | +10.40 | +7.7% |
-
-See the [kernel, validation and reproduction details](docs/model-file/trellis-h64-pairs.md).
-The original build on these prompts with speculation off measured
-106.39 tok/s for 2.25 and 107.71 for 2.75 in a separate series.
-
-### Earlier fixed-length regression
-
-The older 512-token runs include repeated output that favors speculation.
-Use the five-task test above to estimate performance with natural stopping.
-
-Qwen4-35B-A3B, Windows 11, HIP 7.2.1, gfx1201 (16 GiB), 32 GiB RAM.
-Each rate pools two fresh processes, four 128-token inputs per process,
-512 greedy tokens per input, one request at a time. Both modes used direct
-PLE reads, context 1,024 and all 10,240 experts on the GPU.
-
-| Pack | Decode tok/s, off | Decode tok/s, MTP (spec 8) | Gain in tok/s | Change |
-| --- | ---: | ---: | ---: | ---: |
-| Pumita 2.25 · H64 | 108.44 | **150.16** | +41.72 | +38.5% |
-| Pumita 2.75 · D275 | 108.15 | **182.22** | +74.07 | +68.5% |
-
-**MTP matched all greedy output IDs on these four prompts for both packs.**
-To use it, replace `--spec 0` in the server command below with
-`--spec 8 --drafter mtp`. The weights are already in each pack.
-Keep `--spec 0` for the published regression. The earlier reader selected
-DFlash2 with `--spec 8` alone and changed seven of eight continuations.
-The [new reader](docs/model-file/trellis-h64-verify.md) aligns prompt
-processing across modes.
-See the [paired measurements and replay instructions](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_SPEC.md).
-
-## Calibrated MTP downloads
-
-Choose [Pumita 2.25](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.25bpw/tree/5e4038829f3f8d83bb398ef0e1d9bfaf59db66f0/mtp)
-or [Pumita 2.75](https://huggingface.co/casanovalonso/Qwen4-35B-A3B-Pumita-2.75bpw/tree/09ecdc699bf9fc3da37c81871ecc34e1f95c0733/mtp).
-Download both files from that folder. Use the rebuilt `.basalt` and set
-`BASALT_QWEN4_MTP_BANK` to the absolute path of `cal.bin` for the
-server process. The [Windows instructions](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md) verify
-both files, set the draft flags and show how to check the engine log.
-The standard launch below is for the original downloads.
+KL is in nats. Perplexity and KL use 8,128 scored positions. MMLU covers
+eight questions per subject. HumanEval uses separate greedy runs with the
+rebuilt packs. A dash means we lack a matched result.
+[Evaluation methods, external comparisons and data](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#quality).
 
 ## Start a local chat server
 
@@ -144,7 +89,8 @@ The [Windows walkthrough](https://github.com/casanovaalonso/pumita/blob/main/doc
 sets up Python 3.12, the ROCm/HIP **7.2.1 development SDK**, the H64 build and
 a verified pack. The tested host had an RX 9070 XT (gfx1201, 16 GiB) and
 32 GiB of RAM. Use the walkthrough first. For subsequent launches, from
-this checkout with the same SDK in PATH and the walkthrough's sibling folders:
+this checkout with the same SDK in PATH and the walkthrough's sibling folders,
+use the following example for an original pack.
 
 ```powershell
 $python = (Resolve-Path ../pumita/.venv/Scripts/python.exe).Path
@@ -183,9 +129,10 @@ stdio protocol.
 | --- | --- | --- |
 | Read and validate expert bytes | [Layout contract](include/basalt/core/trellis_h64.hpp) · [mixed converter](tools/convert/trellis_h64_mixed.py) | [Mixed layout tests](tools/convert/test_trellis_h64_mixed.py) |
 | Run on AMD | [HIP kernels](src/kernels/hip/trellis_h64/) · [kernel selection](cmake/trellis_h64_mode.cmake) | [Decode parity](tests/kernels/trellis_h64_parity.hip) · [grouped experts](tests/kernels/trellis_h64_grouped.hip) |
+| Expand H64 for prefill | [HIP transform](src/kernels/hip/trellis_h64/circular.hip) · [buffer sizing](src/models/qwen4exp/prefill/layout.cpp) | [Exactness and checks](docs/model-file/trellis-h64-prefill.md) |
 | Fit the host memory budget | [PLE planner](src/models/qwen4exp/load/pin_plan.hpp) · [CPU decoder](src/kernels/cpu/trellis_h64_avx2.cpp) | [Memory limits](tests/models/qwen4exp/pin_plan_test.cpp) · [CPU parity](tests/kernels/trellis_h64_cpu.cpp) |
 
-[Quality and timing evidence](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_D275.md#development-measurements)
+[Quality and timing evidence](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md)
 · [Build internals](docs/model-file/trellis-h64.md)
 · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
