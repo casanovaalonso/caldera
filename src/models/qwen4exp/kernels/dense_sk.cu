@@ -10,6 +10,7 @@
 // scale last.  Logical warp w = 4 q + h owns blocks 16 c + 4 h .. + 3 of the 512-value chunks c = q, q + Q, .. (Q = 2
 // at K = 2048, the pair kernel; 6 at K = 4096, the one-matrix kernel's 24 logical warps).
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_wmma.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -873,9 +874,87 @@ __global__ void __launch_bounds__(R * 32) dense_sk_t1_direct_kernel(const uint8_
 }
 #endif
 
+#if defined(BASALT_BACKEND_HIP)
+// One wave per Chain<CH> logical warp. Two signed K=16 products form an
+// exact dot over a Q8_1 block. Apply its scale before visiting the next
+// block and reduce q then h in the same order as dense_sk_kernel.
+template<int T, int CH>
+__device__ __forceinline__ void dense_verify_stage(const uint8_t* w0, float* y0, int n0,
+                                                  const uint8_t* w1, float* y1, int n1, const uint8_t* x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using Pair = int __attribute__((ext_vector_type(2)));
+    using Frag = int __attribute__((ext_vector_type(8)));
+    constexpr int K = CH * 512, NB = K / 32;
+    const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32, half = lane / 16;
+    const unsigned g = blockIdx.x * 16;
+    const bool second = g >= n0;
+    const int row = second ? g - n0 : g, rows = second ? n1 : n0;
+    const auto* w = second ? w1 : w0;
+    // A holds the token rows, B holds 16 output channels. Only the
+    // lower half-wave stores results. Repeat a valid row for padding.
+    const unsigned col = (lane & 15) < T ? (lane & 15) : 0;
+    const unsigned r = row + (lane & 15);
+    static_assert(CH == 4 || CH == 8);
+    constexpr int Q = Chain<CH>::Q;
+    const auto* weights = w + size_t(r) * K;
+    float sum[T] = {};
+    pdl_wait();
+    pdl_launch_dependents();
+    x += (size_t(blockIdx.y) * T + col) * NB * kQ81B;
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        // At K=4096 only the first two q chains have a second chunk.
+        if (j >= 4 && wave >= 8) break;
+        const unsigned block = 4 * wave + (j & 3) + 16 * Q * (j / 4);
+        const auto* wb = reinterpret_cast<const int*>(weights + 32 * block) + 2 * half;
+        const auto* xb = x + block * kQ81B;
+        const auto* q = reinterpret_cast<const int*>(xb + 4) + 2 * half;
+        const float scale = __half2float(*reinterpret_cast<const __half*>(xb));
+        const Pair wlo{wb[0], wb[1]}, whi{wb[4], wb[5]}, xlo{q[0], q[1]}, xhi{q[4], q[5]};
+        Frag d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xlo, true, wlo, Frag{}, false);
+        d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xhi, true, whi, d, false);
+        #pragma unroll
+        for (int t = 0; t < T; ++t) sum[t] = fmaf(__shfl(scale, t, 32), float(d[t]), sum[t]);
+    }
+    __shared__ float part[4 * Q][T][16];
+    if (lane < 16) {
+        #pragma unroll
+        for (int t = 0; t < T; ++t) part[wave][t][lane] = sum[t];
+    }
+    __syncthreads();
+    if (tid < T * 16) {
+        const int t = tid / 16;
+        const float scale = reinterpret_cast<const float*>(w + size_t(rows) * K)[r];
+        float h[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = part[j][t][lane & 15];
+            #pragma unroll
+            for (int q = 1; q < Q; ++q) v += part[4 * q + j][t][lane & 15];
+            h[j] = v;
+        }
+        (second ? y1 : y0)[(size_t(blockIdx.y) * T + t) * rows + r] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), scale);
+    }
+#endif
+}
+
+template<int T, int CH>
+__global__ void __launch_bounds__(128 * Chain<CH>::Q)
+dense_verify_kernel(const uint8_t* w0, float* y0, int n0, const uint8_t* w1, float* y1, int n1, const uint8_t* x) {
+    dense_verify_stage<T, CH>(w0, y0, n0, w1, y1, n1, x);
+}
+#endif
+
 template <int T, int CH>
 void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
 #if defined(BASALT_BACKEND_HIP)
+    if constexpr ((CH == 4 && T >= 5) || (CH == 8 && T >= 3)) {
+        if (n0 % 16 == 0 && n1 % 16 == 0 && verify_wmma_supported()) {
+            launch_pdl(dense_verify_kernel<T, CH>, dim3((n0 + n1) / 16, tiles), dim3(128 * Chain<CH>::Q), (size_t) 0,
+                       s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+            return;
+        }
+    }
     if constexpr (T == 1 && (CH == 4 || CH == 8)) {
         static int arch_major[64] = {};
         static int sm_count[64] = {};

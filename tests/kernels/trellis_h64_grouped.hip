@@ -569,7 +569,7 @@ int main(int argc, char** argv) {
             }
             output.read(single_out.data());
             scratch.read(single_mid.data(), single_mid.size());
-            for (int n = 4; n <= cap_entries; ++n) {
+            for (int n = 1; n <= cap_entries; ++n) {
                 const int32_t group[] = {0, n};
                 starts.upload(group, 2);
                 output.upload(empty.data());
@@ -595,7 +595,7 @@ int main(int argc, char** argv) {
             compare("WMMA vs CPU down", ref_out, actual);
             compare("WMMA vs rows SwiGLU", solo_mid, actual_mid);
             compare("WMMA vs rows down", solo_out, actual);
-            std::puts("bitwise_wmma_groups=4..8 SwiGLU+down");
+            std::puts("bitwise_wmma_groups=1..8 SwiGLU+down");
             dense_groups(L, input.p, bench);
         }
 #endif

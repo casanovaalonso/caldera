@@ -237,7 +237,7 @@ template<bool gu>
 __device__ inline void matrix_stage(Plan p, const float* rot, float* dst, const float* mid) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const unsigned lane = threadIdx.x & 31;
-    // Independent waves. Spread small expert groups over more CUs.
+    const unsigned tid = threadIdx.x;
     const unsigned first = blockIdx.x * 16;
     constexpr unsigned width = gu ? hidden : ff;
     for (int64_t g = blockIdx.y; g < *p.count; g += gridDim.y) {
@@ -245,37 +245,23 @@ __device__ inline void matrix_stage(Plan p, const float* rot, float* dst, const 
         const auto* blob = reinterpret_cast<const unsigned char*>(p.ptr[g]);
         const auto* base = gu ? blob : down_matrix(blob);
         if (q4_matrix(base, gu ? 'G' : 'D')) {
-            q4_rows<gu, gu>(p, g, base, gu ? p.input : mid, dst, first, 16);
+            constexpr unsigned rows = gu ? 1 : 2;
+            q4_rows<gu, gu>(p, g, base, gu ? p.input : mid, dst, first + rows * (tid / 32), rows);
             continue;
         }
-        int e = p.start[g];
         const int end = p.start[g+1];
-        for (; end - e >= 4; e += 8) {
+        for (int e = p.start[g]; e < end; e += 8) {
             const int r = e + int(lane & 7);
             const float* x = r < end ? rot + Index(gu ? owner(p, r) : r) * width : nullptr;
             const auto a = wmma_group_dot<width>(base, x, first, lane);
-            H64Float8 b{};
+            float b = 0.f;
             if constexpr (gu) b = wmma_group_dot<width>(base + matrix_bytes, x, first, lane);
-            if (lane < 16) {
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    if (e+j >= end) continue;
-                    if constexpr (gu)
-                        dst[Index(e+j)*ff + first + lane] = (a[j] / (1.f + expf(-a[j]))) * b[j];
-                    else
-                        dst[Index(p.dst[e+j])*hidden + first + lane] = a[j];
-                }
-            }
-        }
-        for (; e < end; ++e) {
-            const float* x = rot + Index(gu ? owner(p, e) : e) * width;
-            if constexpr (gu) {
-                const float a = wmma_dot<hidden>(blob, x, first, lane);
-                const float b = wmma_dot<hidden>(blob + matrix_bytes, x, first, lane);
-                if (lane < 16) dst[Index(e)*ff + first + lane] = (a / (1.f + expf(-a))) * b;
-            } else {
-                const float a = wmma_dot<ff>(blob + 2*matrix_bytes, x, first, lane);
-                if (lane < 16) dst[Index(p.dst[e])*hidden + first + lane] = a;
+            const int j = (tid / 16) & 7;
+            if (tid < 128 && e+j < end) {
+                if constexpr (gu)
+                    dst[Index(e+j)*ff + first + tid % 16] = (a / (1.f + expf(-a))) * b;
+                else
+                    dst[Index(p.dst[e+j])*hidden + first + tid % 16] = a;
             }
         }
     }
@@ -311,7 +297,7 @@ inline hipError_t launch_rotated(int variant, Plan p, const float* input, float*
     hipError_t status = hipGetLastError();
     if (status != hipSuccess) return status;
     if (variant == 3)
-        matrix_kernel<true><<<dim3(ff/16, gy), 32, 0, stream>>>(p, rot, mid, nullptr);
+        matrix_kernel<true><<<dim3(ff/16, gy), 512, 0, stream>>>(p, rot, mid, nullptr);
     else if (variant == 4)
         rows_kernel<true, true><<<dim3(gu_blocks, gy), row_threads, 0, stream>>>(p, rot, mid, up, out);
     else
@@ -325,7 +311,7 @@ inline hipError_t launch_rotated(int variant, Plan p, const float* input, float*
     status = hipGetLastError();
     if (status != hipSuccess) return status;
     if (variant == 3)
-        matrix_kernel<false><<<dim3(hidden/16, gy), 32, 0, stream>>>(p, rot, out, mid);
+        matrix_kernel<false><<<dim3(hidden/16, gy), 256, 0, stream>>>(p, rot, out, mid);
     else
         rows_kernel<false, false><<<dim3(down_blocks, gy), row_threads, 0, stream>>>(p, rot, mid, up, out);
     return hipGetLastError();

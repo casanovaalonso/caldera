@@ -134,6 +134,30 @@ double h2f(uint16_t h) {
     return (h >> 15) ? -v : v;
 }
 
+// I8ROW stores one FP32 scale per output after all the signed codes.
+std::vector<double> cpu_i8row(const Case& c, const std::vector<uint8_t>& w, const std::vector<uint8_t>& xq, int cols) {
+    const int nb = c.n_in / 32;
+    std::vector<double> y((std::size_t) cols * c.n_out);
+    for (int r = 0; r < c.n_out; ++r) {
+        float scale;
+        std::memcpy(&scale, w.data() + (std::size_t) c.n_out * c.n_in + r * sizeof(float), sizeof(float));
+        for (int t = 0; t < cols; ++t) {
+            double sum = 0;
+            for (int b = 0; b < nb; ++b) {
+                const auto* xb = xq.data() + ((std::size_t) t * nb + b) * 36;
+                const auto* wb = w.data() + ((std::size_t) r * nb + b) * 32;
+                uint16_t dx;
+                std::memcpy(&dx, xb, 2);
+                int dot = 0;
+                for (int k = 0; k < 32; ++k) dot += (int8_t) wb[k] * (int8_t) xb[4 + k];
+                sum += h2f(dx) * dot;
+            }
+            y[(std::size_t) t * c.n_out + r] = sum * scale;
+        }
+    }
+    return y;
+}
+
 // float64 reference for Q8_0: sum over blocks of d_w * d_x * (exact integer dot), from the same q8_1 columns
 std::vector<double> cpu_q8_0(const Case& c, const std::vector<uint8_t>& w, const std::vector<uint8_t>& xq, int cols) {
     const int nb = c.n_in / 32;
@@ -254,10 +278,12 @@ bool parity(const Case& c, cudaStream_t s) {
     }
     const double rms = std::sqrt(sd / std::max(sr, 1e-300));
     bool ok = bits == 0 && nonfinite == 0 && rms < 1e-3;
-    if (c.type == 8 || c.type == 21) {   // against float64, for every T's columns; native_mmvq's own error alongside
+    const bool i8 = c.type == 1001 && (c.n_in == 2048 || c.n_in == 4096);
+    if (c.type == 8 || c.type == 21 || i8) {   // against float64, for every T's columns
         std::vector<uint8_t> xh(qcol * TM);
         cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);
-        const std::vector<double> ex = c.type == 8 ? cpu_q8_0(c, w, xh, TM) : cpu_dequant_dot(c, w, xh, TM);
+        const auto ex = i8 ? cpu_i8row(c, w, xh, TM) :
+                        c.type == 8 ? cpu_q8_0(c, w, xh, TM) : cpu_dequant_dot(c, w, xh, TM);
         double dd = 0, dn = 0, rr = 0, mx = 0, max_ref_abs = 0;
         for (std::size_t i = 0; i < ex.size(); ++i) {
             const double de = std::fabs((double) g8[i] - ex[i]);

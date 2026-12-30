@@ -28,6 +28,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_wmma.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include <algorithm>
@@ -336,10 +337,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // its three projections (gate and up side by side), and post's combine applies the gate
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
-    // On HIP at T == 1, the fused hc read quantizes mixed_ into xq_ in the same launch as the up mix,
+    // On HIP at T <= 8, the fused hc read quantizes mixed_ into xq_ in the same launch as the up mix,
     // eliminating the separate native_quantize_q8_1 launch inside shared_expert_multi.
 #if defined(BASALT_BACKEND_HIP)
-    const bool ffn_hc_q8 = dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense() && n == 1;
+    const bool ffn_hc_q8 = dec_hc && read_q8 && !router_hc && !sh_fork && !g.dense() &&
+        (n == 1 || (n <= 8 && verify_wmma_supported() && cpu::expert_layout().native &&
+                    cpu::expert_layout().fmt[(size_t) l].gu_act == cpu::kNativeActF32));
 #else
     constexpr bool ffn_hc_q8 = false;
 #endif

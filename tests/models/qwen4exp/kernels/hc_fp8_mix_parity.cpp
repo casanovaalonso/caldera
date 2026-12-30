@@ -5,6 +5,7 @@
 //
 //     build/hc_fp8_mix_parity
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <basalt/gpu/runtime.hpp>
 
@@ -17,7 +18,7 @@
 namespace K = basalt::kernels;
 
 namespace {
-constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 8, CK = 3;
+constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 17, CK = 3;
 
 template <class V>
 V* upload(const std::vector<V>& v) {
@@ -38,7 +39,9 @@ struct Out {
 };
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool bench = argc == 2 && !std::strcmp(argv[1], "--bench");
+    if (argc != 1 && !bench) return 2;
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {
@@ -80,6 +83,12 @@ int main() {
     cudaMalloc(&d_Ro, (size_t) TM * KT * 4);
     cudaMalloc(&d_mixed, (size_t) TM * H * 4);
     cudaMalloc(&d_io, (size_t) TM * S * 4);
+    const size_t capacity = K::native_q8_1_bytes(H, TM);
+    uint8_t *d_q = nullptr, *d_ref = nullptr;
+    if (cudaMalloc(&d_q, capacity) != cudaSuccess || cudaMalloc(&d_ref, capacity) != cudaSuccess) return 1;
+    cudaStream_t stream;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) return 1;
+    int q_bad = 0;
 
     auto run = [&](int T, int mode, bool inject) {
         K::HcFusedArgs a;
@@ -100,14 +109,39 @@ int main() {
         a.w_inject = inject ? d_wi : nullptr;
         a.inject_out = inject ? d_io : nullptr;
         a.mixed = d_mixed;
+        a.xq = d_q;
+        cudaMemset(d_q, 0xa5, capacity);
         cudaMemset(d_Ro, 0, (size_t) TM * KT * 4);
         cudaMemset(d_mixed, 0, (size_t) TM * H * 4);
         cudaMemset(d_io, 0, (size_t) TM * S * 4);
-        if (!K::hc_fp8_mix_read(a, nullptr)) {
+        if (cudaDeviceSynchronize() != cudaSuccess || !K::hc_fp8_mix_read(a, stream)) {
             std::printf("hc_fp8_mix_parity: no copy\n");
             std::exit(1);
         }
-        cudaDeviceSynchronize();
+        if (cudaDeviceSynchronize() != cudaSuccess) std::exit(1);
+        K::native_quantize_q8_1(d_mixed, d_ref, H, T, stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) std::exit(1);
+        const auto bytes = K::native_q8_1_bytes(H, T);
+        std::vector<uint8_t> got(capacity), ref(capacity, 0xa5);
+        if (cudaMemcpy(got.data(), d_q, capacity, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(ref.data(), d_ref, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) std::exit(1);
+        q_bad += got != ref;
+        if (bench && mode == 2 && inject && T <= 8) {
+            cudaEvent_t start, stop;
+            cudaEventCreate(&start);
+            cudaEventCreate(&stop);
+            for (int i = 0; i < 110; ++i) {
+                if (i == 10) cudaEventRecord(start, stream);
+                if (!K::hc_fp8_mix_read(a, stream)) std::exit(1);
+            }
+            cudaEventRecord(stop, stream);
+            float ms = 0.f;
+            if (cudaEventSynchronize(stop) != cudaSuccess || cudaEventElapsedTime(&ms, start, stop) != cudaSuccess)
+                std::exit(1);
+            std::printf("hc_fp8_mix Q8_1 T=%d %.3f us\n", T, 10.f * ms);
+            cudaEventDestroy(start);
+            cudaEventDestroy(stop);
+        }
         Out o;
         o.r.resize((size_t) TM * KT);
         o.mixed.resize((size_t) TM * H);
@@ -143,5 +177,9 @@ int main() {
         }
     std::printf("hc_fp8_mix_parity: %d window/token mismatches (must be 0), checksum %016llx\n", bad,
                 (unsigned long long) sum);
-    return bad == 0 ? 0 : 1;
+    std::printf("Q8_1 mismatches including guard bytes: %d\n", q_bad);
+    cudaStreamDestroy(stream);
+    cudaFree(d_q);
+    cudaFree(d_ref);
+    return bad == 0 && q_bad == 0 ? 0 : 1;
 }

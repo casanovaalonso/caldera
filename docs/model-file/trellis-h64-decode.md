@@ -125,8 +125,9 @@ from evaluations requiring exact continuity.
 | 3 | Transform inputs, wave32 gfx1200/1201 WMMA, split FP16 operands with FP32 partial sums | Rounding changes |
 | 4 | Same row mapping as 2, fused gate, up and SwiGLU, cached gate/up levels | Rounding changes |
 
-These are alternative paths. In particular, 4 uses FP32 dot products and
-does not run WMMA. Compare 1 against 0 to isolate extraction. Compare 4
+These are alternative paths for routed experts. Variant 4 uses FP32 dot
+products. The verifier's [dense INT8 projections](trellis-h64-verify.md#rdna4-verifier-kernels)
+can use WMMA with any expert path. Compare 1 against 0 to isolate extraction. Compare 4
 against 2 for fusion. A comparison of 2 against 1 changes both data flow
 and arithmetic.
 
@@ -165,13 +166,18 @@ compare this mapping to the previous four-token implementation.
 Rotated paths still have four kernel launches per layer.
 
 **Matrix instructions.** [wmma.cuh](../../src/kernels/hip/trellis_h64/wmma.cuh)
-maps 16 rows to a wave. A power-of-two scale normalizes the activation
-block. Both operands use a half-precision leading value and a rounded
-half-precision residual multiplied by 2048. The kernel combines the main,
-cross and residual terms, undoes the scaling and accumulates in FP32.
-Only selected diagonal results are used. Redundant products make performance
-uncertain at batch size one. CPU layout simulation cannot prove device
-fragment order or device rounding.
+assigns 16 output channels to a workgroup. Each wave computes one or two
+64-channel blocks for up to eight entries. Missing entries use zero
+activations and have no stores. Gate/up uses 16 waves and down uses eight.
+The Q4 branch assigns one or two complete output rows to each wave.
+
+A separate power of two normalizes each activation block. Both operands
+use a half-precision leading value and a rounded half-precision residual
+multiplied by 2048. One constant-table lookup provides both halves of
+each weight. Each wave writes its scaled products and inverse activation
+scales to LDS. After a barrier, 128 threads accumulate the products in
+the original block order in FP32. A second barrier protects the next
+projection or group when the same storage is reused.
 
 ## Reproduction and acceptance
 

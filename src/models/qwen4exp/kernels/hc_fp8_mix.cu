@@ -20,6 +20,7 @@
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_wmma.hpp"
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
 #include "basalt/gpu/runtime.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -90,7 +91,7 @@ HipScratch ensure_hip_scratch() {
         g_hip_scratch[dev].lo_part = reinterpret_cast<float*>(base + xn_bytes + lo_bytes);
         hipDeviceProp_t prop{};
         const bool ok_prop = (hipGetDeviceProperties(&prop, dev) == hipSuccess);
-        g_hip_scratch[dev].is_gfx12 = ok_prop && std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
+        g_hip_scratch[dev].is_gfx12 = ok_prop && verify_wmma_supported();
         g_hip_scratch[dev].is_gfx11 = ok_prop && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
     }
     return g_hip_scratch[dev];
@@ -1219,18 +1220,20 @@ hip_hc_down_inject_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
 }
 
 template <int NT>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(512)
 hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
                                 const float* __restrict__ lo_part,
                                 const std::uint16_t* __restrict__ down_scales,
                                 const std::uint8_t* __restrict__ up_codes,
                                 const std::uint16_t* __restrict__ up_scales,
-                                float* __restrict__ mixed_out,
+                                float* __restrict__ mixed_out, HipQ81Block* __restrict__ xq_out,
                                 int T) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
     using v8f32 = float __attribute__((ext_vector_type(8)));
-    constexpr int COLS = 16;
+    // Two 16-channel tiles share the rank vector. The epilogue owns
+    // a whole Q8_1 block per wave, including the last partial token tile.
+    constexpr int COLS = 32;
     constexpr int kArr = (NT > 0) ? NT : kHipTileT;
     const int d0 = (int) blockIdx.x * COLS;
     const int t0 = (int) blockIdx.y * kHipTileT;
@@ -1245,24 +1248,25 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
     __shared__ float s_part[kHipStreams][kArr][COLS];
     __shared__ float s_g[kArr][kHipStreams][COLS];
 
-    const float dscale = hip_bf16_to_f32(down_scales[tid]) * 0.25f;
+    const float dscale = hip_bf16_to_f32(down_scales[tid % kHipRank]) * 0.25f;
 #pragma unroll
-    for (int ti = 0; ti < kArr; ++ti) {
+    for (int ti = tid / kHipRank; ti < kArr; ti += 2) {
         if (NT == 0 && ti >= nt) break;
         float s = 0.0f;
 #pragma unroll
         for (int ks = 0; ks < kHipDownKSplit; ++ks) {
-            s += lo_part[((std::size_t) ks * kHipMaxCols + (std::size_t) (t0 + ti)) * kHipRank + tid];
+            s += lo_part[((std::size_t) ks * kHipMaxCols + (std::size_t) (t0 + ti)) * kHipRank + tid % kHipRank];
         }
         const float z = s * dscale;
         const __half h = __float2half_rn(z * hip_sigmoid(z));
-        s_lo_f16[ti][tid] = __half_as_ushort(h);
+        s_lo_f16[ti][tid % kHipRank] = __half_as_ushort(h);
     }
     __syncthreads();
 
     const int s = warp & 3;
-    const int kh = warp >> 2;
-    const std::uint8_t* wptr = up_codes + (std::size_t) (s * kHipWidth + d0 + l_row) * kHipRank + kh * 128 + l_hk;
+    const int kh = (warp >> 2) & 1;
+    const int base = (warp >> 3) * 16;
+    const std::uint8_t* wptr = up_codes + (std::size_t) (s * kHipWidth + d0 + base + l_row) * kHipRank + kh * 128 + l_hk;
     v8f32 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int kk = 0; kk < 128; kk += 16) {
@@ -1288,13 +1292,13 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
     }
     if (kh == 1 && l_row < nt) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s_part[s][l_row][l_hk + i] = acc[i];
+        for (int i = 0; i < 8; ++i) s_part[s][l_row][base + l_hk + i] = acc[i];
     }
     __syncthreads();
     if (kh == 0 && l_row < nt) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int dd = l_hk + i;
+            const int dd = base + l_hk + i;
             const int n = s * kHipWidth + d0 + dd;
             const float sum = acc[i] + s_part[s][l_row][dd];
             const float scale = hip_bf16_to_f32(up_scales[n]);
@@ -1307,10 +1311,23 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
         const int ti = tid / COLS;
         const int dd = tid - ti * COLS;
         const float sum = s_g[ti][0][dd] + s_g[ti][1][dd] + s_g[ti][2][dd] + s_g[ti][3][dd];
-        mixed_out[(std::size_t) (t0 + ti) * kHipWidth + d0 + dd] = 0.25f * sum;
+        const float xi = 0.25f * sum;
+        const int offset = (t0 + ti) * kHipWidth + d0;
+        mixed_out[offset + dd] = xi;
+        if (xq_out) {
+            float peak = fabsf(xi), total = xi;
+#pragma unroll
+            for (int delta = 16; delta; delta >>= 1) {
+                peak = fmaxf(peak, __shfl_xor(peak, delta, 32));
+                total += __shfl_xor(total, delta, 32);
+            }
+            const float d = q8_1_finite(peak / 127.f);
+            xq_out[offset / 32].qs[dd] = q8_1_quant(xi, d, peak);
+            if (!dd) xq_out[offset / 32].ds = q8_1_ds(d, total);
+        }
     }
 #else
-    (void) xn; (void) lo_part; (void) down_scales; (void) up_codes; (void) up_scales; (void) mixed_out; (void) T;
+    (void) xn; (void) lo_part; (void) down_scales; (void) up_codes; (void) up_scales; (void) mixed_out; (void) xq_out; (void) T;
 #endif
 }
 
@@ -1569,8 +1586,8 @@ void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipF
             (unsigned) ((kHipRank / 16) * kHipDownKSplit + (a.w_inject != nullptr ? kHipStreams : 0));
         hip_hc_down_inject_wmma_gfx12_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
             sc.xn, down.codes, a.w_inject, sc.lo_part, a.w_inject != nullptr ? a.inject_out : nullptr, a.T);
-        hip_hc_up_mix_wmma_gfx12_kernel<NT><<<dim3((unsigned) (kHipWidth / 16), (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
-            sc.xn, sc.lo_part, down.scales, up.codes, up.scales, a.mixed, a.T);
+        hip_hc_up_mix_wmma_gfx12_kernel<NT><<<dim3((unsigned) (kHipWidth / 32), (unsigned) n_tiles, 1u), dim3(512u), 0, stream>>>(
+            sc.xn, sc.lo_part, down.scales, up.codes, up.scales, a.mixed, reinterpret_cast<HipQ81Block*>(a.xq), a.T);
         return;
     }
     // On gfx11, the SIMT fast kernels avoid 16x16x16 WMMA zero-column waste and
@@ -1674,7 +1691,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
         case 8: launch_hip_down_up<8>(sc, down, up, a, n_tiles, stream); break;
         default: launch_hip_down_up<0>(sc, down, up, a, n_tiles, stream); break;
     }
-    if (a.xq != nullptr && (sc.is_gfx12 || a.T < 1 || a.T > 8)) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.xq != nullptr && (!sc.is_gfx12 && a.T > 8)) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -44,9 +44,9 @@ gfx1201. Run `trellis_h64_grouped`, `trellis_h64_parity` and
 `gdn_hip_rounding`. For the matrix comparison build the grouped test
 in a separate tree with `-DBASALT_H64_DIAGNOSTICS=ON` and run
 `trellis_h64_grouped --bench`. Variant 3 uses RDNA4 WMMA with split
-FP16 operands and FP32 accumulation for groups of four to eight entries.
-Smaller remainders use single-row WMMA. This is a separate numerical
-path. It must match single-row WMMA exactly and pass the CPU tolerance.
+FP16 operands and FP32 accumulation for groups of one to eight entries.
+Larger groups use successive tiles. This is a separate numerical path.
+It must match single-entry WMMA exactly and pass the CPU tolerance.
 AUTO continues to use variant 4 on gfx1201.
 
 For a greedy comparison use the same pack, profile, prompt IDs, EOS
@@ -68,6 +68,34 @@ The [optional GPU parity test](../../tests/models/qwen4exp/h64_verify_parity.py)
 exercises these boundaries on a local pack.
 Use `--profile` in a separate run. On exit it prints the verifier's
 accumulated stage times, which can include short prompt windows.
+
+## RDNA4 verifier kernels
+
+The shared verifier uses two optimizations on gfx1200 and gfx1201.
+Neither requires a new model or a runtime flag.
+
+* [Dense projections](../../src/models/qwen4exp/kernels/dense_sk.cu)
+  use signed INT8 WMMA for I8ROW matrices with output counts divisible
+  by 16. In an eight-token tile or its tail, the threshold is five
+  columns at input width 2048 and three at 4096. Smaller tiles retain
+  the original dot products. The tile computes each Q8_1 block's 32
+  products as two exact integer matrix products. The application of
+  block scales, the order of the FP32 sums and the final row scale
+  follow the same reduction tree as single-token decoding.
+* [Hyper-connection reads](../../src/models/qwen4exp/kernels/hc_fp8_mix.cu)
+  process two adjacent 16-channel tiles together. A wave now owns the
+  complete 32 values needed for a Q8_1 block. When the caller asks for
+  quantized rows, the epilogue writes them alongside the FP32 rows.
+  The shared expert can reuse that output for up to eight tokens when
+  the routed experts take FP32 inputs and the branches use one stream.
+
+For GPU regression tests, build `dense_tc_parity` and
+`hc_fp8_mix_parity` as well as the H64 tests. Run
+`dense_tc_parity --cases I8ROW` for single and paired matrices,
+column position, window widths and the FP64 reference. Run
+`hc_fp8_mix_parity --bench` for the one-to-eight-token timings and
+byte checks against standalone Q8_1 quantization, including partial
+tiles and unused output space. Compare checksums between builds.
 
 ## Initial RX 9070 XT measurements
 
@@ -137,3 +165,75 @@ single entries. With the layer-0 replay described in the
 [paired kernel test](trellis-h64-pairs.md), the previous and current
 AUTO paths produced the same 8,388,608 FP32 values. Expect rounding
 differences against the original FP64 reader (variant 0).
+
+## Verifier measurements on RX 9070 XT
+
+The control is the resident build above. The candidate adds INT8
+WMMA and fused Q8_1 output in the shared verifier. Both use AUTO
+(variant 4) for routed experts. Each cell represents a new process
+on Windows with HIP 7.2.1, the same profiles, KV, prompts and limits
+as the preceding table. Power settings were left unchanged. The power
+limit in watts was unavailable.
+
+| Pumita | Mode | A1 | B1 | B2 | A2 | Mean change in streaming tokens/s |
+|---|---|---:|---:|---:|---:|---:|
+| 2.25 | DFlash2 | 281.97 | 294.74 | 289.47 | 281.19 | +10.53 |
+| 2.75 | DFlash2 | 254.06 | 227.60 | 227.50 | 228.10 | -13.53 |
+| 2.25 | MTP | 243.44 | 243.07 | 243.50 | 240.21 | +1.46 |
+| 2.75 | MTP | 240.47 | 241.43 | 241.20 | 241.16 | +0.50 |
+| 2.25 | Plain | 119.82 | 120.97 | 121.09 | 120.56 | +0.84 |
+| 2.75 | Plain | 116.74 | 115.18 | 117.13 | 115.87 | -0.15 |
+
+The 120 responses matched the reference IDs. With four 128-token
+prompts and 512 new tokens per prompt, native DFlash2 decode changed
+from 230.56 to 235.50 tokens/s for 2.25 and from 211.17 to 206.99 for
+2.75. All 16,384 IDs in these eight processes matched. The comparison
+supports a DFlash2 gain on 2.25. For 2.75, the short DFlash2 panel
+regressed, with a large spread between controls. A separate B-A-A-B
+check gave 222.64 versus 223.12 tokens/s. Across both orders the mean
+change was −2.81%. In the first series Windows reported 13.93 GiB of
+local usage against a 12.32 to 12.39 GiB budget despite all 10,240
+slots being populated. These observations do not identify a cause.
+
+With eight tokens and 20 rotating weight sets, the 2048 × 12288
+projection pair took 63.11 µs before and 44.47 µs after the change,
+about 566 GB/s of useful INT8 codes. The hyper-connection read with
+Q8_1 output went from 14.33 to 10.50 µs. Its output checksum matched
+across builds, with zero byte differences against independent Q8_1
+quantization at widths 1 through 17.
+
+The experimental H64 WMMA reader went from 275.48 to 90.61 µs on
+eight synthetic experts each receiving eight tokens. In the same
+candidate, variant 4 took 114.74 µs there. The old and new WMMA readers
+returned identical bits on 8,388,608 values in the routed layer-0
+replay. A separate end-to-end run forcing variant 3 changed one of
+the five greedy responses on each pack relative to AUTO. Keep these
+numerical paths separate when reporting performance.
+
+### Caldera benchmark at a longer context
+
+For the uniform 2.25 pack, run the following command from the
+repository root after setting `$model` to the local path of the pack.
+Use fresh processes in the same order as above. The prefill cases
+contain 4,191 and 16,676 prompt tokens with the chat template.
+
+```powershell
+./bin/basalt-bench.exe --engine ./bin/basalt.exe --model $model --fixtures ./data/bench --seed 4242 --gpu 0 -t conv,struct -p 4096,16384 --spec 8 -o json -- --expert-profile ./data/profiles/qwen4exp-40x256.prof --max-context 16896 --prefill 1024 --prompt-cache 0 --ple-io direct --suffix-draft 0 --drafter dflash2
+```
+
+| Test | A1 | B1 | B2 | A2 | Control | Candidate | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| tg conv | 189.67 | 197.09 | 194.13 | 197.10 | 193.38 | 195.61 | +1.15% |
+| tg struct | 382.55 | 399.88 | 398.69 | 385.37 | 383.96 | 399.29 | +3.99% |
+| pp4096 | 322.06 | 326.27 | 326.00 | 332.12 | 327.09 | 326.14 | -0.29% |
+| pp16384 | 351.20 | 350.97 | 358.47 | 350.95 | 351.07 | 354.72 | +1.04% |
+
+A Blender process overlapped part of pp16384 in A2, after the other
+three requests finished. Keep this timing as an observation only.
+
+Rates are native decode tokens/s for the two tg rows and engine
+prompt tokens/s for the pp rows. The conversation uses temperature
+0.6. Structured output uses greedy decoding. The benchmark reports
+counts and draft decisions. Use the separate greedy tests for ID
+parity. The four runs matched in window widths, acceptance counts and
+logged confidences for both tasks.
