@@ -28,6 +28,27 @@ on the same stream. Two slots keep the batch count positive and release
 use the same plan. The matrix reader dispatches Q4 before reaching the
 split H64 transform. The EXL3 asynchronous path is unchanged.
 
+On the RX 9070 XT under Windows, the large prompt buffer sometimes sustained
+only 28.6 GB/s of writes. D275 writes 6 MiB of expanded weights per routed
+expert group. In a borrowed layout, the reader attempts a separate 12 MiB
+device allocation for those writes once per prefill instance. This allocation
+survives prompt relayouts and is released with the instance. The two slots
+in the original prompt layout remain available if the device declines the
+allocation. Look for `D275 separate FP16 ring` or `D275 FP16 ring in the prompt
+buffer` at startup. The former reduces the combined storage request by about
+168 MiB at block size 256. The change in peak VRAM use depends on the cache
+and allocator. A device allocation failure can also occur during model load,
+before either prompt path runs.
+
+For the mixed 2.75 MTP-enabled pack at context 1,024, median first-token
+latency over HumanEval fell from 1,904 to 402 ms with calibrated MTP and
+from 1,903 to 286 ms with DFlash2. Streaming after the first token changed
+by −0.04% and +0.31%, respectively. With speculative decoding off, median
+latency fell from 1,840 to 279 ms and streaming slowed by 1.21%.
+The paired runs kept every generated ID and finish reason. These are warm
+engine results from one card. The 2.25 switch alone keeps the original
+reader for mixed packs.
+
 The old expansion rounds the scaled level to FP32 and sums in FP64.
 Simply switching the sums to FP32 changes rounded weights. The exact
 path factors the positive half scale into a mantissa in [1, 2) and a power

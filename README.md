@@ -53,9 +53,9 @@ the rebuilt files in `mtp/`.
 
 [Exact prefill](docs/model-file/trellis-h64-prefill.md) has two independent
 build switches. The uniform switch above targets 2.25. For the 2.75 pack
-use `-DBASALT_H64_PREFILL_D275=ON`. Both default to OFF. Each saves 180 MiB
-of temporary space on the tested GPU when loading its corresponding pack.
-Q4 arithmetic is unchanged.
+use `-DBASALT_H64_PREFILL_D275=ON`. Both default to OFF. Each reduces the
+prompt allocation by 180 MiB on the tested GPU. D275 also tries to keep a
+separate 12 MiB expansion ring for the session. Q4 arithmetic is unchanged.
 
 In a paired experiment on 164 HumanEval prompts with 2.25 and DFlash2,
 median first-token latency fell from **1,881.21 to 281.50 ms**. Streaming after

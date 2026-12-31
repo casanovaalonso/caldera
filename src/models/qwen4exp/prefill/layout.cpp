@@ -395,13 +395,14 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
 struct DqPlan {
     int slots;
     bool exact;
+    bool separate_ring = false;
 };
 
 static DqPlan dq_plan() {
 #ifdef BASALT_H64_PREFILL_D275
     // Mixed H64/Q4 dispatches per matrix on m.cs before the same two GEMMs.
     // The Q4 branch runs before the H64 transform in dequant_kernel.
-    if (is_d275_layout(basalt::kernels::cpu::expert_layout())) return {2, true};
+    if (is_d275_layout(basalt::kernels::cpu::expert_layout())) return {2, true, true};
 #endif
 #ifdef BASALT_H64_PREFILL_EXACT
     // Uniform H64 issues gate/up, down and their consumers serially on m.cs.
@@ -532,7 +533,41 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.dq_slots = dq.slots;
     m.h64_exact = dq.exact;
     m.dq_batch = m.dq_slots / 2;
-    for (int i = 0; i < m.dq_slots; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
+    const auto take_ring = [&](Alloc& region) {
+        for (int i = 0; i < m.dq_slots; ++i) {
+            m.dq_gu[i] = region.take<uint16_t>(2 * FF * N, ok);
+            m.dq_d[i] = region.take<uint16_t>(N * FF, ok);
+        }
+    };
+    const uint64_t ring_start = o.used;
+    take_ring(o);
+    // On Windows a large prompt allocation can sustain only ~29 GB/s of writes.
+    // The D275 path writes 6 MiB per routed group. Keep the hot ring separate
+    // across reads, retaining the original layout as a fallback on a tight card.
+    if (ok && dq.separate_ring && m.borrowed) {
+        const uint64_t bytes = o.used - ring_start;
+        if (!m.d275_ring_tried) {
+            m.d275_ring_tried = true;
+            void* ptr = nullptr;
+            const auto status = cudaMalloc(&ptr, (size_t) bytes);
+            if (status == cudaSuccess) {
+                m.owned.push_back(ptr);
+                m.d275_ring = static_cast<uint8_t*>(ptr);
+                basalt::log::info("basalt prefill", "D275 separate FP16 ring (%llu bytes)", (unsigned long long) bytes);
+            } else if (status == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                basalt::log::info("basalt prefill", "D275 FP16 ring in the prompt buffer");
+            } else {
+                return false;
+            }
+        }
+        if (m.d275_ring) {
+            Alloc hot;
+            hot.base = m.d275_ring;
+            hot.cap = bytes;
+            take_ring(hot);
+        }
+    }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
