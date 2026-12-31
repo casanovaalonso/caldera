@@ -658,7 +658,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {};
     }
     if (stopped == 2) return {Status::Refused, err};
-    if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
+    if (err == "cancelled" && r.stop && r.stop()) return {};   // a device error still fails the request
     return {Status::Error, err};
 }
 

@@ -17,7 +17,19 @@ using namespace detail;
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     Run run(*this, tokens, n, pos0, err);
-    return run.execute();
+    const bool ok = run.execute();
+    if (!ok && err == "cancelled") {
+        // A stop between layers bypasses Run::finish(). The caller may refill
+        // borrowed expert slots on a different stream as soon as we return.
+        // Drain both users without publishing a partial chunk's PLE history.
+        const auto compute = cudaStreamSynchronize(impl_->cs);
+        const auto copy = cudaStreamSynchronize(impl_->copy);
+        if (compute != cudaSuccess || copy != cudaSuccess) {
+            const auto code = compute != cudaSuccess ? compute : copy;
+            err = std::string("prefill: draining cancelled read: ") + cudaGetErrorString(code);
+        }
+    }
+    return ok;
 }
 
 bool Prefill::Run::execute() {

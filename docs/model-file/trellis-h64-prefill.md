@@ -94,3 +94,19 @@ this microbenchmark differs from processing a prompt.
 See the [paired latency and quality measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md).
 The tested deployment uses one user, context 1,024, block 256 and FP16 KV.
 Changing the block size can change greedy outputs even with this option off.
+
+## Interrupting a read
+
+The Qwen4 reader waits for both compute and copy streams on cancellation.
+A partial read can otherwise return borrowed buffers while a layer is still
+using them. This fix also applies with both prefill options off.
+
+With the same HIP environment, run the following from the Caldera checkout
+to exercise this path on a mixed pack. Each test forces a loan, stops a
+688-token read after its first block and compares the next request against
+a fresh process. Stop other GPU jobs first.
+
+~~~powershell
+python tests/prefill/cancel_reuse.py bin/basalt.exe "$mixed"
+python tests/prefill/cancel_reuse.py bin/basalt.exe "$mixed" --direct
+~~~
