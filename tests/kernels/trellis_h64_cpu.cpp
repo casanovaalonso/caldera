@@ -1,5 +1,6 @@
 // Native circular H64 on the CPU, including the real expert layout parser.
 #include "basalt/core/trellis_h64.hpp"
+#include "basalt/models/qwen4exp/prefill/h64_d275.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/trellis_h64.hpp"
 
@@ -480,6 +481,58 @@ void reference_row(const uint8_t* src, int width, float* row) {
     }
 }
 
+void check_d275_policy() {
+    using namespace basalt::kernels;
+    using basalt::prefill::is_d275_layout;
+    cpu::ExpertLayout layout;
+    layout.version = 8;
+    layout.native = true;
+    layout.n_layers = 40;
+    layout.n_expert = 256;
+    layout.fmt.resize(40);
+    for (auto& f : layout.fmt) {
+        f.n_embd = hidden;
+        f.n_ff = ff;
+        f.gu_type = f.up_type = f.d_type = kTrellisH64;
+    }
+    for (int l = 0; l < 40; ++l) {
+        layout.expert_off.emplace_back(256);
+        layout.expert_bytes.emplace_back(256);
+        layout.expert_gu_type.emplace_back(256);
+        layout.expert_up_type.emplace_back(256);
+        layout.expert_d_type.emplace_back(256);
+        uint64_t offset = 0;
+        for (int e = 0; e < 256; ++e) {
+            const int rank = (37 * e + l) % 256;
+            const int gu = rank < 32 ? kH64DownQ4 : kTrellisH64;
+            const int d = rank < 128 ? kH64DownQ4 : kTrellisH64;
+            layout.expert_off[l][e] = offset;
+            layout.expert_gu_type[l][e] = layout.expert_up_type[l][e] = gu;
+            layout.expert_d_type[l][e] = d;
+            layout.expert_bytes[l][e] = h64_v8_blob_bytes(gu, d, gu);
+            offset += layout.expert_bytes[l][e];
+        }
+    }
+    require(is_d275_layout(layout), "D275 policy with non-contiguous Q4 experts");
+    auto reject = [&](auto mutate) {
+        auto other = layout;
+        mutate(other);
+        require(!is_d275_layout(other), "unexpected compact D275 policy");
+    };
+    reject([](auto& v) { v.native = false; });
+    reject([](auto& v) { v.version = 7; });
+    reject([](auto& v) { v.n_layers--; });
+    reject([](auto& v) { v.fmt.back().n_ff++; });
+    reject([](auto& v) { v.expert_d_type.back().pop_back(); });
+    reject([](auto& v) { v.expert_gu_type.clear(); });
+    reject([](auto& v) { v.expert_bytes[1][2]++; });
+    reject([](auto& v) { v.expert_up_type[0][0] = kTrellisH64; });
+    reject([](auto& v) {
+        v.expert_gu_type[0][0] = v.expert_up_type[0][0] = kTrellisH64;
+        v.expert_bytes[0][0] = kH64MixedBlobBytes;
+    });
+}
+
 double dot(const float* w, const float* x, int n) {
     double sum = 0.;
     for (int i = 0; i < n; ++i) sum += double(w[i]) * x[i];
@@ -533,6 +586,7 @@ int main(int argc, char** argv) {
     }
     check_q4_cpu_rows();
     check_mixed_cpu_reuse();
+    check_d275_policy();
     check_mixed_down();
     check_mixed_layout();
     check_layout();

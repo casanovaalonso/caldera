@@ -1,24 +1,32 @@
 # Exact H64 prefill on Radeon
 
-Set `-DBASALT_H64_PREFILL_EXACT=ON` at configure time to enable this experiment.
-The default is OFF. The [Pumita build script](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/build_qwen_caldera.py)
-exposes the same option as `--exact-prefill`. Rebuild without the switch to restore
-the ordinary reader with the script. For a direct CMake rebuild, set
-`-DBASALT_H64_PREFILL_EXACT=OFF` explicitly. The pack and decode algorithm stay the same.
+Choose either or both options in the [Pumita build script](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/build_qwen_caldera.py).
+The defaults are OFF. Omit a switch to reset it on the next scripted build.
+With CMake directly, explicitly set the corresponding cache entry to OFF.
+The model file and decode algorithm stay the same.
 
-The option requires the HIP backend, a single gfx1201 target, H64 mode 4
+| Pack | Build script | CMake |
+| --- | --- | --- |
+| Uniform 2.25, v7 | `--exact-prefill` | `-DBASALT_H64_PREFILL_EXACT=ON` |
+| Mixed 2.75, v8 | `--d275-prefill` | `-DBASALT_H64_PREFILL_D275=ON` |
+
+Both require the HIP backend, a single gfx1201 target, H64 mode 4
 (AUTO on this target) and the pinned 4,096-level table. The smaller ring and
 the split transform are selected together for native, uniform v7 H64 with
-40 layers, 256 experts per layer and 2,048 × 512 projections. A mixed v8
-pack keeps its original expansion and ring even in this build.
+40 layers, 256 experts per layer and 2,048 × 512 projections. For v8 the
+[layout check](../../include/basalt/models/qwen4exp/prefill/h64_d275.hpp)
+also requires 128 H64 experts, 96 with Q4 down and 32 all-Q4 in **each**
+layer, in any order. The loader still validates the original expert data.
+Other supported layouts keep their original expansion and ring.
 
 ## Memory and arithmetic
 
 Gate/up and down occupy 4 MiB and 2 MiB per temporary FP16 slot.
-The uniform H64 branch serializes these operations and their consumers
+The H64 and mixed branches serialize these operations and their consumers
 on the same stream. Two slots keep the batch count positive and release
 180 MiB relative to 32 slots. Both the reservation and the actual allocation
-use the same plan. The EXL3 asynchronous path is unchanged.
+use the same plan. The matrix reader dispatches Q4 before reaching the
+split H64 transform. The EXL3 asynchronous path is unchanged.
 
 The old expansion rounds the scaled level to FP32 and sums in FP64.
 Simply switching the sums to FP32 changes rounded weights. The exact
@@ -43,19 +51,24 @@ in FP32 for this table.
 
 ## Verify on the GPU
 
-From the Pumita build shell, use an exact build and a uniform 2.25 pack for the last command.
-The HIP tests require real hardware.
+From the Pumita build shell, use real hardware and enable the corresponding
+build option before running each pack check. Set `$uniform` and `$mixed`
+to local model paths.
 
 ~~~powershell
 & "$b/trellis_h64_parity.exe" "formats/trellis-h64-v1/levels.f32le"
 & "$b/trellis_h64_grouped.exe"
-& "$b/trellis_h64_grouped.exe" --prefill-pack "$model"
+& "$b/trellis_h64_grouped.exe" --prefill-pack "$uniform"
+& "$b/trellis_h64_grouped.exe" --prefill-d275 "$mixed"
 ~~~
 
 The grouped test checks the original expansion and the compiled split
 path bit for bit against the standalone decoder. The full-pack check
-samples eight experts from each of layers 3, 18 and 33. Ordinary decode
-parity alone does not exercise the prefill transform.
+for v7 samples eight experts from each of layers 3, 18 and 33. The v8
+test samples the first two experts of each precision tier in every layer
+and uses a CPU reference for Q4. Append `--bench` to the v8 check to time
+repeated expansions of one expert per tier from layer 18. Cache reuse in
+this microbenchmark differs from processing a prompt.
 
 See the [paired latency and quality measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md).
 The tested deployment uses one user, context 1,024, block 256 and FP16 KV.

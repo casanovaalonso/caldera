@@ -1,5 +1,8 @@
 #include "state.hpp"
 #include "layout.hpp"
+#ifdef BASALT_H64_PREFILL_D275
+#include "basalt/models/qwen4exp/prefill/h64_d275.hpp"
+#endif
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -395,9 +398,14 @@ struct DqPlan {
 };
 
 static DqPlan dq_plan() {
+#ifdef BASALT_H64_PREFILL_D275
+    // Mixed H64/Q4 dispatches per matrix on m.cs before the same two GEMMs.
+    // The Q4 branch runs before the H64 transform in dequant_kernel.
+    if (is_d275_layout(basalt::kernels::cpu::expert_layout())) return {2, true};
+#endif
 #ifdef BASALT_H64_PREFILL_EXACT
     // Uniform H64 issues gate/up, down and their consumers serially on m.cs.
-    // Two slots keep dq_batch positive. Mixed and async paths retain their original plan.
+    // Two slots keep dq_batch positive. Other layouts and async paths retain their original plan.
     const auto& layout = basalt::kernels::cpu::expert_layout();
     if (layout.native && layout.version == 7 && layout.n_layers == 40 && layout.n_expert == 256 &&
         layout.fmt.size() == 40 && layout.expert_gu_type.empty() && layout.expert_up_type.empty() &&

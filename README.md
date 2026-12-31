@@ -51,10 +51,11 @@ the rebuilt files in `mtp/`.
 | Closer match to BF16 | 2.75 | Standard | Calibrated MTP, width 4, with `cal.bin` |
 | Check greedy output | Either | Standard | `--spec 0` |
 
-[Exact prefill](docs/model-file/trellis-h64-prefill.md) changes the expansion
-of uniform H64 weights for prompt processing. It saves 180 MiB of temporary
-storage on the tested GPU. The option defaults to OFF. The mixed reader
-keeps its existing arithmetic and allocation.
+[Exact prefill](docs/model-file/trellis-h64-prefill.md) has two independent
+build switches. The uniform switch above targets 2.25. For the 2.75 pack
+use `-DBASALT_H64_PREFILL_D275=ON`. Both default to OFF. Each saves 180 MiB
+of temporary space on the tested GPU when loading its corresponding pack.
+Q4 arithmetic is unchanged.
 
 In a paired experiment on 164 HumanEval prompts with 2.25 and DFlash2,
 median first-token latency fell from **1,881.21 to 281.50 ms**. Streaming after

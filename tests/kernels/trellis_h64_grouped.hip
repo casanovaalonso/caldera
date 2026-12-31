@@ -1,4 +1,5 @@
 #include "circular.h"
+#include "basalt/models/qwen4exp/prefill/h64_d275.hpp"
 #include <basalt/core/trellis_h64.hpp>
 #include <basalt/program/model_registry.hpp>
 #include <basalt/kernels/cpu/expert_layout.hpp>
@@ -123,27 +124,41 @@ struct Prefill {
         };
         table.upload(levels);
     }
-    void verify(const uint8_t* blob, int expert);
+    void verify(const uint8_t* blob, int expert, const uint8_t* host = nullptr,
+                bool gu_q4 = false, bool down_q4 = false);
 };
 
-void Prefill::verify(const uint8_t* blob, int expert) {
+void Prefill::verify(const uint8_t* blob, int expert, const uint8_t* host, bool gu_q4, bool down_q4) {
+    const size_t stride = gu_q4 ? gpu::kH64Q4MatrixBytes : packed;
+    check(hipMemset(fp16.p, 0xff, actual.size() * sizeof(uint16_t)));
     check(hipMemset(invalid.p, 0, sizeof(unsigned)));
-    check(trellis_h64::dequant_gu_f16(blob, blob + packed, ff, hidden, fp16.p, nullptr));
-    check(trellis_h64::dequant_down_f16(blob + 2 * packed, matrix, fp16.p + 2 * matrix, nullptr));
+    check(trellis_h64::dequant_gu_f16(blob, blob + stride, ff, hidden, fp16.p, nullptr));
+    check(trellis_h64::dequant_down_f16(blob + 2 * stride, matrix, fp16.p + 2 * matrix, nullptr));
     fp16.read(actual.data());
 #ifdef BASALT_H64_PREFILL_EXACT
     std::vector<uint16_t> split(3 * matrix);
     check(hipMemset(fp16.p, 0xff, split.size() * sizeof(uint16_t)));
-    check(trellis_h64::dequant_gu_f16(blob, blob + packed, ff, hidden, fp16.p, nullptr, true));
-    check(trellis_h64::dequant_down_f16(blob + 2 * packed, matrix, fp16.p + 2 * matrix, nullptr, true));
+    check(trellis_h64::dequant_gu_f16(blob, blob + stride, ff, hidden, fp16.p, nullptr, true));
+    check(trellis_h64::dequant_down_f16(blob + 2 * stride, matrix, fp16.p + 2 * matrix, nullptr, true));
     fp16.read(split.data());
     require(split == actual, "exact H64 prefill disagrees with FP64 expansion");
 #endif
     for (int m = 0; m < 3; ++m) {
         const int width = m == 2 ? ff : hidden;
-        check(trellis_h64::decode(blob + m * packed, table.p, matrix / width, width,
-                                   decoded.p, invalid.p, nullptr));
-        decoded.read(ref.data());
+        if (m == 2 ? down_q4 : gu_q4) {
+            require(host != nullptr, "missing Q4 reference");
+            const auto* base = host + m * stride + 16;
+            for (int i = 0; i < matrix; ++i) {
+                const auto* block = base + (i / 64) * 34;
+                const float scale = ggml_fp16_to_fp32(block[0] | (unsigned(block[1]) << 8));
+                const int code = (block[2 + (i % 64) / 2] >> (4 * (i % 2))) & 15;
+                ref[i] = scale * (code - 8);
+            }
+        } else {
+            check(trellis_h64::decode(blob + m * stride, table.p, matrix / width, width,
+                                       decoded.p, invalid.p, nullptr));
+            decoded.read(ref.data());
+        }
         for (int i = 0; i < matrix; ++i) {
             const int j = m == 2 ? 2 * matrix + i : (2 * (i / width) + m) * width + i % width;
             if ((actual[j] & 0x7c00) == 0x7c00 || actual[j] != ggml_fp32_to_fp16(ref[i])) {
@@ -157,6 +172,74 @@ void Prefill::verify(const uint8_t* blob, int expert) {
     invalid.read(&flag);
     require(!flag, "invalid reference scale");
 }
+
+#ifdef BASALT_TEST_PREFILL_D275
+// Isolate launch plus expansion time, reusing one real expert and one output.
+// The engine's mixed workload has a different cache footprint.
+void bench_expansion(const uint8_t* blob, uint16_t* out, int tier) {
+    const size_t stride = tier == 2 ? gpu::kH64Q4MatrixBytes : packed;
+    auto expand = [&](bool exact) {
+        check(trellis_h64::dequant_gu_f16(blob, blob + stride, ff, hidden, out, nullptr, exact));
+        check(trellis_h64::dequant_down_f16(blob + 2 * stride, matrix, out + 2 * matrix, nullptr, exact));
+    };
+    hipEvent_t start, end;
+    check(hipEventCreate(&start));
+    check(hipEventCreate(&end));
+    constexpr int repeats = 512;
+    for (bool exact : {false, true, true, false}) {
+        for (int i = 0; i < 32; ++i) expand(exact);
+        check(hipEventRecord(start));
+        for (int i = 0; i < repeats; ++i) expand(exact);
+        check(hipEventRecord(end));
+        check(hipEventSynchronize(end));
+        float ms = 0;
+        check(hipEventElapsedTime(&ms, start, end));
+        std::printf("D275 expansion tier=%d exact=%d repeats=%d us=%.4f\n", tier, int(exact), repeats,
+                    ms * 1000 / repeats);
+    }
+    check(hipEventDestroy(end));
+    check(hipEventDestroy(start));
+}
+
+// Sample two experts of each precision tier from every layer. The byte offsets
+// come from the file, never from a fixed maximum slot size.
+void verify_d275_prefill(const char* path, bool bench) {
+    basalt::core::ModelFile model;
+    std::vector<uint8_t> text;
+    std::string err;
+    if (!model.open(path, err) || !model.load_meta(err) || !model.read("experts.layout", text, err) ||
+        !cpu::expert_layout_load_text(std::string(text.begin(), text.end()), 40, 256, err, hidden, ff))
+        require(false, err.c_str());
+    const auto& layout = cpu::expert_layout();
+    const auto region = model.range("experts");
+    require(basalt::program::identify_pack(model).quant == "Trellis-H64-Mixed-Down" &&
+            basalt::prefill::is_d275_layout(layout), "expected a mixed D275 pack");
+    if (!basalt::core::validate_h64_experts(region, layout, err)) require(false, err.c_str());
+    std::vector<uint8_t> blob(gpu::kH64FullQ4BlobBytes);
+    Device<uint8_t> weights(blob.size());
+    Prefill prompt;
+    int count[3] = {};
+    for (int l = 0; l < 40; ++l) {
+        int seen[3] = {};
+        for (int e = 0; e < 256; ++e) {
+            const bool gu = layout.gu_type(l, e) == gpu::kH64DownQ4;
+            const bool down = layout.d_type(l, e) == gpu::kH64DownQ4;
+            const int tier = gu ? 2 : down ? 1 : 0;
+            if (++seen[tier] > 2) continue;
+            const size_t n = layout.blob_size(l, e);
+            if (!basalt::core::read_range_at(region, layout.blob_offset(l, e), blob.data(), n, err))
+                require(false, err.c_str());
+            weights.upload(blob.data(), n);
+            prompt.verify(weights.p, l * 256 + e, blob.data(), gu, down);
+            if (bench && l == 18 && seen[tier] == 1) bench_expansion(weights.p, prompt.fp16.p, tier);
+            ++count[tier];
+        }
+    }
+    for (int n : count) require(n == 80, "incomplete D275 tier coverage");
+    std::printf("PASS D275 H64=%d mixed=%d Q4=%d bitwise_fp16=%d\n",
+                count[0], count[1], count[2], 240 * 3 * matrix);
+}
+#endif
 
 basalt::core::FileRange load_pack(const char* path, int layers, int experts) {
     basalt::core::ModelFile model;
@@ -399,8 +482,18 @@ void dense_groups(const gpu::NativeExpertLayout& L, const float* input, bool ben
 } // namespace
 
 int main(int argc, char** argv) {
+    if ((argc == 3 || (argc == 4 && !std::strcmp(argv[3], "--bench"))) &&
+        !std::strcmp(argv[1], "--prefill-d275")) {
+#ifdef BASALT_TEST_PREFILL_D275
+        verify_d275_prefill(argv[2], argc == 4);
+        return 0;
+#else
+        std::fprintf(stderr, "--prefill-d275 requires BASALT_H64_PREFILL_D275=ON\n");
+        return 2;
+#endif
+    }
     if (argc == 3 && !std::strcmp(argv[1], "--prefill-pack")) {
-#ifndef BASALT_H64_PREFILL_EXACT
+#ifndef BASALT_TEST_PREFILL_UNIFORM
         std::fprintf(stderr, "--prefill-pack requires BASALT_H64_PREFILL_EXACT=ON\n");
         return 2;
 #else
@@ -425,6 +518,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 6 && !std::strcmp(argv[1], "--routes")) return run_routes(argv[2], argv[3], argv[4], argv[5]);
     constexpr const char* usage = "usage: trellis_h64_grouped [--bench | --fixture pack | --prefill-pack pack | "
+                                  "--prefill-d275 pack [--bench] | "
 #ifdef BASALT_H64_DIAGNOSTICS
                                   "--decode-check | --decode-bench [layer-XX.bin [layer-XX.bf16 layer-XX.ids]] | "
 #endif
@@ -666,6 +760,7 @@ int main(int argc, char** argv) {
         const auto down = make_q4(full.data() + 2 * wide, "H64Q4D");
         Device<uint8_t> q4(mixed.size());
         q4.upload(mixed.data());
+        Prefill().verify(q4.p, 0, mixed.data(), false, true);
         Device<uint16_t> half(matrix);
         check(trellis_h64::dequant_down_f16(q4.p + 2 * packed, matrix, half.p, nullptr));
         std::vector<uint16_t> prompt(matrix);
@@ -675,6 +770,7 @@ int main(int argc, char** argv) {
 
         Device<uint8_t> all_q4(full.size());
         all_q4.upload(full.data());
+        Prefill().verify(all_q4.p, 1, full.data(), true, true);
         Device<uint16_t> fp16(3 * matrix);
         check(trellis_h64::dequant_gu_f16(all_q4.p, all_q4.p + wide, ff, hidden, fp16.p, nullptr));
         check(trellis_h64::dequant_down_f16(all_q4.p + 2 * wide, matrix, fp16.p + 2 * matrix, nullptr));
