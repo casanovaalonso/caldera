@@ -48,7 +48,7 @@ the rebuilt files in `mtp/`.
 | Goal on RX 9070 XT | Model | Build | Decode |
 | --- | --- | --- | --- |
 | Lower time to first token | 2.25 | Optional `-DBASALT_H64_PREFILL_EXACT=ON` | DFlash2, width 8 |
-| Closer match to BF16 | 2.75 | Standard | Calibrated MTP, width 4, with `cal.bin` |
+| Closer match to BF16 | 2.75 | Optional `-DBASALT_H64_PREFILL_D275=ON` | DFlash2, width 8 for code, or plain for brief replies |
 | Check greedy output | Either | Standard | `--spec 0` |
 
 [Exact prefill](docs/model-file/trellis-h64-prefill.md) has two independent
@@ -56,6 +56,16 @@ build switches. The uniform switch above targets 2.25. For the 2.75 pack
 use `-DBASALT_H64_PREFILL_D275=ON`. Both default to OFF. Each reduces the
 prompt allocation by 180 MiB on the tested GPU. D275 also tries to keep a
 separate 12 MiB expansion ring for the session. Q4 arithmetic is unchanged.
+
+For 2.75, add `--mmap-experts` to avoid a second resident copy in system
+RAM. Keep all 10,240 expert slots on the GPU. On 164 warm HumanEval
+requests with DFlash2, enabling mixed prefill reduced median first-token
+latency from **1,985.8 to 283.5 ms** and total request time from **401.93
+to 100.62 s**. All generated IDs and stop reasons matched. Streaming
+changed from 252.66 to 252.89 tok/s. Calibrated MTP remains available at
+width 4 with `cal.bin`. See the [mapped measurements and optional 64K
+profile](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-d275.md)
+for memory limits, direct generation and prefix reuse.
 
 In a paired experiment on 164 HumanEval prompts with 2.25 and DFlash2,
 median first-token latency fell from **1,881.21 to 281.50 ms**. Streaming after
