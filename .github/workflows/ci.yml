@@ -49,6 +49,13 @@ jobs:
     # ROCm 7.2.1 Clang conflicts with the MSVC 14.52 cmath overloads on
     # windows-2025. Use VS 2022 and keep the SDK pin used by the reader.
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        exact: [false, true]
+        d275: [false, true]
+    name: HIP gfx1201 (H64 ${{ matrix.exact }}, D275 ${{ matrix.d275 }})
     timeout-minutes: 60
     defaults:
       run:
@@ -61,7 +68,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: casanovaalonso/pumita
-          ref: a0e4ebea003c40e1881087f19e72723c72167dc3
+          ref: 561cd35a93e49d5c258d84ccb6d0beaaf6357278
           path: pumita-ci
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -82,7 +89,10 @@ jobs:
           & $py -I -m pip install --no-cache-dir setuptools==80.10.1 wheel
           & $py -I -m pip install --no-cache-dir --no-deps --no-build-isolation --require-hashes -r pumita-ci/requirements/h64-rocm721-win.lock
           & $py -B -m rocm_sdk init
-      - name: Build reader and parity targets, check imports and run five CPU tests
+      - name: Build reader and parity targets, check imports and run six CPU tests
+        env:
+          EXACT: ${{ matrix.exact }}
+          D275: ${{ matrix.d275 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -93,10 +103,19 @@ jobs:
           $py = (Resolve-Path .venv/Scripts/python.exe).Path
           $sdk = (& $py -B -m rocm_sdk path --root).Trim()
           if ($LASTEXITCODE -or !$sdk) { throw 'SDK discovery failed' }
-          & $py -EBs pumita-ci/experiments/trellis_hip/build_qwen_caldera.py --caldera . --sdk $sdk --out build-hip --jobs 3
+          $options = @()
+          if ($env:EXACT -eq 'true') { $options += '--exact-prefill' }
+          if ($env:D275 -eq 'true') { $options += '--d275-prefill' }
+          & $py -EBs pumita-ci/experiments/trellis_hip/build_qwen_caldera.py --caldera . --sdk $sdk --out build-hip --jobs 3 @options
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $config = Get-Content build-hip/h64-config.json -Raw | ConvertFrom-Json
+          if ($config.exact_prefill -ne ($env:EXACT -eq 'true') -or $config.d275_prefill -ne ($env:D275 -eq 'true')) {
+            throw 'Unexpected prefill configuration'
+          }
+          $flags = & ./bin/basalt.exe --list-flags
+          if ($LASTEXITCODE -or '--require-full-experts' -notin ($flags -split '\s+')) { throw 'Strict residency flag missing' }
           $log = Get-Content build-hip/Testing/Temporary/LastTest.log -Raw
-          foreach ($test in 'expert_layout_test','trellis_h64_cpu','trellis_h64_mode','qwen4exp_mapped_picks_test','qwen4exp_pin_plan_test') {
+          foreach ($test in 'expert_layout_test','trellis_h64_cpu','trellis_h64_mode','qwen4exp_mapped_picks_test','qwen4exp_pin_plan_test','qwen4exp_window_rows_test') {
             if (!$log.Contains("Testing: $test`n") -and !$log.Contains("Testing: $test`r`n")) { throw "Missing CPU test $test" }
           }
 
