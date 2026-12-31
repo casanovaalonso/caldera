@@ -112,6 +112,9 @@ jobs:
           if ($config.exact_prefill -ne ($env:EXACT -eq 'true') -or $config.d275_prefill -ne ($env:D275 -eq 'true')) {
             throw 'Unexpected prefill configuration'
           }
+          # The build helper sets PATH only for its own children. The reader
+          # also needs the SDK's libhipblaslt.dll when listing flags here.
+          $env:PATH = (Resolve-Path "$sdk/bin").Path + ";" + $env:PATH
           $flags = & ./bin/basalt.exe --list-flags
           if ($LASTEXITCODE -or '--require-full-experts' -notin ($flags -split '\s+')) { throw 'Strict residency flag missing' }
           $log = Get-Content build-hip/Testing/Temporary/LastTest.log -Raw
