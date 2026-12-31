@@ -186,10 +186,17 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     std::vector<ELine> elines;
     std::string line;
     int headers = 0, markers = 0;
+    bool u2 = false;
     bool circular = false, q4_k = false, seen_layer = false, mixed_down = false;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.starts_with("# format trellis-h64")) {
+        if (line.starts_with("# format trellis-u2")) {
+            if (line != kU2Marker || ++markers != 1 || L.version != 7 || seen_layer || !elines.empty()) {
+                err = "expert layout: invalid U2 version or codebook";
+                return false;
+            }
+            u2 = true;
+        } else if (line.starts_with("# format trellis-h64")) {
             mixed_down = line == kH64MixedDownMarker;
             if ((!mixed_down && line != kTrellisH64Marker) || ++markers != 1 ||
                 L.version != (mixed_down ? 8 : 7) || seen_layer || !elines.empty()) {
@@ -241,7 +248,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                     err = "expert layout: invalid mixed H64 expert: " + line;
                     return false;
                 }
-            } else if (gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64 ||
+            } else if (gt == kTrellisU2 || dt == kTrellisU2 || ut == kTrellisU2 ||
+                       gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64 ||
                        gt == kH64DownQ4 || dt == kH64DownQ4 || ut == kH64DownQ4) {
                 err = "expert layout: per-expert H64 requires the mixed-down v8 marker";
                 return false;
@@ -276,7 +284,14 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             err = "expert layout: a type id out of range: " + line;
             return false;
         }
-        if (gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64) {
+        if (u2 || gt == kTrellisU2 || dt == kTrellisU2 || ut == kTrellisU2) {
+            if (!u2 || markers != 1 || gt != kTrellisU2 || dt != gt || ut != gt || blob != 884736 ||
+                L.version != 7 || L.n_expert != 256 || n_layers != 40 || !(ss >> std::ws).eof()) {
+                err = "expert layout: U2 needs a uniform marked 40x256 layout";
+                return false;
+            }
+            circular = true;
+        } else if (gt == kTrellisH64 || dt == kTrellisH64 || ut == kTrellisH64) {
 #if !defined(BASALT_TRELLIS_H64)
             err = "expert layout: rebuild the HIP engine with BASALT_H64_TABLE for circular H64";
             return false;

@@ -4,12 +4,13 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/trellis_h64.hpp"
 #include <algorithm>
+#include <cstring>
 
 namespace basalt::core {
 
 inline bool has_h64_experts(const kernels::cpu::ExpertLayout& layout) {
     return layout.native && std::any_of(layout.fmt.begin(), layout.fmt.end(),
-        [](const auto& f) { return f.gu_type == kernels::kTrellisH64; });
+        [](const auto& f) { return f.gu_type == kernels::kTrellisH64 || f.gu_type == kernels::kTrellisU2; });
 }
 
 // Validate a contiguous group of whole experts at a time. Each Q4 matrix header
@@ -103,6 +104,35 @@ inline bool validate_h64_experts(const FileRange& range, const kernels::cpu::Exp
         return false;
     }
     if (layout.version == 8) return validate_h64_mixed_down(range, layout, err);
+    if (layout.fmt.front().gu_type == kernels::kTrellisU2) {
+        constexpr unsigned size = 884736, matrix = size/3;
+        if (layout.n_layers != 40 || layout.n_expert != 256 || layout.total != uint64_t(size)*10240) {
+            err = "U2: invalid bank size";
+            return false;
+        }
+        std::vector<uint8_t> batch(size*16);
+        for (int l=0; l<40; ++l) {
+            auto& f = layout.fmt[l];
+            if (f.gu_type != kernels::kTrellisU2 || f.d_type!=f.gu_type || f.up_type!=f.gu_type ||
+                layout.has_per_expert(l) || layout.layer_offset(l)!=uint64_t(l)*256*size ||
+                f.bytes!=size || layout.blob_bytes(l)!=size) {
+                err = "U2: inconsistent bank layout";
+                return false;
+            }
+            for (int t=0; t<256; t+=16) {
+                if (!read_range_at(range, uint64_t(l*256+t)*size, batch.data(), batch.size(), err)) return false;
+                for (unsigned m=0;m<48;m++) for (unsigned j=262144;j<matrix;j+=4) {
+                    uint32_t bits;
+                    std::memcpy(&bits, batch.data()+m*matrix+j, 4);
+                    if (bits==0 || bits>0x44000000u) {
+                        err = "U2: zero, negative, nonfinite or unsafe scale";
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
     constexpr uint64_t chunk = 18ull << 19;  // whole 18-byte H64 and 144-byte Q4_K blocks
     std::vector<uint8_t> data(static_cast<size_t>(std::min(chunk, layout.total)));
     auto fp16 = [&](size_t j) { return data[j] | (unsigned(data[j + 1]) << 8); };

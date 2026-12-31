@@ -443,6 +443,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 ++e;
             // a layer whose up rows have their own type shows both: gate+up/down
             const bool mixed = f.up_type != f.gu_type;
+            if (f.gu_type == basalt::kernels::kTrellisU2) {
+                basalt::log::info("basalt generate", "experts U2 MAD15, layers %lld-%lld: grouped HIP decode, "
+                                  "FP16 prefill, FP32 CPU activations", (long long) l, (long long) e);
+                l = e + 1;
+                continue;
+            }
             if (f.gu_type == basalt::kernels::kTrellisH64) {
                 basalt::log::info("basalt generate", "experts circular H64, layers %lld-%lld: grouped HIP decode, "
                                   "FP16 prefill, FP32 CPU activations", (long long) l, (long long) e);

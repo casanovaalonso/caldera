@@ -3645,6 +3645,7 @@ bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 3
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
 #ifdef BASALT_TRELLIS_H64
+        case kTrellisU2:
         case kTrellisH64: return n > 0 && n % 64 == 0 ? (size_t) (n / 64) * 18 : 0;
 #endif
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
@@ -3764,6 +3765,9 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
 #ifdef BASALT_TRELLIS_H64
+    if (gu_type == kTrellisU2 || d_type == kTrellisU2 || up_type == kTrellisU2)
+        return gu_type == kTrellisU2 && d_type == gu_type && (up_type == -1 || up_type == gu_type)
+               && n_embd == 2048 && n_ff == 512;
     if (gu_type == kTrellisH64 || d_type == kTrellisH64 || up_type == kTrellisH64)
         return gu_type == kTrellisH64 && d_type == gu_type && (up_type == -1 || up_type == gu_type) &&
                n_embd == 2048 && n_ff == 512;
@@ -3833,7 +3837,7 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
 #ifdef BASALT_H64_ROTATION_SCRATCH
-    if (L.gu_type == kTrellisH64)
+    if (L.gu_type == kTrellisH64 || L.gu_type == kTrellisU2)
         return size_t(cap) * (L.n_embd + 2 * L.n_ff) * sizeof(float);
 #endif
     if (exl3_family(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
@@ -4081,7 +4085,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
 #ifdef BASALT_TRELLIS_H64
-    if (L.gu_type == kTrellisH64) {
+    if (L.gu_type == kTrellisH64 || L.gu_type == kTrellisU2) {
         const auto status = trellis_h64::expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
             cap_groups, cap_entries, x_q8_1, scratch, out, stream, grid_groups);
         if (status != hipSuccess) {

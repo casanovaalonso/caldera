@@ -271,15 +271,22 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk);
         }
         const int entries = (int) (T * K);
-        const int64_t stride = bank_stride_ ? bank_stride_ : cpu::q2_blob_bytes(g.n_embd, g.n_ff);
-        moe_group_resident(ids_, entries, (int) K, experts_, stride, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-        if (bank_stride_) {
-            native_expert_grouped(draft_bank_layout(), grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                  entries, entries, mixed_, hit_scratch_, parts_, cs);
-        } else {
-            quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, entries, entries, hit_xq_,
-                           hit_xs_, hit_scratch_, parts_, cs);
+#if defined(BASALT_BACKEND_HIP)
+        if (u2_bank_) {
+            mtp_u2::forward(experts_, ids_, T, (int)K, mixed_, hit_scratch_, parts_, cs);
+        } else
+#endif
+        {
+            const int64_t stride = bank_stride_ ? bank_stride_ : cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+            moe_group_resident(ids_, entries, (int) K, experts_, stride, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            if (bank_stride_) {
+                native_expert_grouped(draft_bank_layout(), grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                                      entries, entries, mixed_, hit_scratch_, parts_, cs);
+            } else {
+                quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
+                moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, entries, entries, hit_xq_,
+                               hit_xs_, hit_scratch_, parts_, cs);
+            }
         }
         NativeSharedWeights nsw;
         nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");

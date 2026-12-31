@@ -3,6 +3,8 @@
 namespace basalt::kernels {
 // Fork-private native expert type. Never pass it to ggml's type registry.
 inline constexpr int kTrellisH64 = 224;
+inline constexpr int kTrellisU2 = 226;
+inline constexpr char kU2Marker[] = "# format trellis-u2-mad15-vertical8-fwht128-f32-v1";
 // 2474 is a conservative binary16 scale ceiling for the pinned table.
 // The signed H64 inverse has maximum absolute row sum 8.
 inline constexpr unsigned kTrellisH64MaxScale = 0x68d5;

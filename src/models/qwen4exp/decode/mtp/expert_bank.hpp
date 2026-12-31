@@ -4,20 +4,35 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/trellis_h64.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/kernels/mtp_u2.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <vector>
 
 namespace basalt::core::mtp_detail {
 
-// A bank contains exactly 256 consecutive gate/up/down triples. The packed
-// sizes are distinct. A 216 MiB Q2_0 bank is not a valid circular H64 bank.
+// The U2 and H64 banks have the same size, with different symbol order and scales.
 struct DraftBank {
     FileRange file;
     unsigned stride = 0;
+    bool u2 = false;
     bool resolve(const ModelGeometry& g, std::string& err) {
         using namespace kernels;
         const char* path = std::getenv("BASALT_QWEN4_MTP_BANK");
+        const char* alternate = std::getenv("BASALT_QWEN4_MTP_U2_BANK");
+        if (alternate && *alternate) {
+#if defined(BASALT_BACKEND_HIP)
+            if (path && *path) {
+                err = "mtp: select only one of BASALT_QWEN4_MTP_BANK and BASALT_QWEN4_MTP_U2_BANK";
+                return false;
+            }
+            path = alternate;
+            u2 = true;
+#else
+            err = "mtp: U2 L15 requires HIP";
+            return false;
+#endif
+        }
         if (!path || !*path) return true;
         if (g.n_expert != 256 || g.n_embd != 2048 || g.n_ff != 512 ||
             !native_expert_supported(kTrellisH64, kTrellisH64, 2048, 512, kTrellisH64)) {
@@ -26,7 +41,14 @@ struct DraftBank {
         }
         file = FileRange(path);
         const uint64_t n = file.size();
-        if (n == 256ull * 3 * kH64MatrixBytes) stride = 3 * kH64MatrixBytes;
+        if (u2) {
+            if (n != 256ull * mtp_u2::stride) {
+                err = "mtp: missing or incorrectly sized BASALT_QWEN4_MTP_U2_BANK";
+                return false;
+            }
+            stride = mtp_u2::stride;
+        }
+        else if (n == 256ull * 3 * kH64MatrixBytes) stride = 3 * kH64MatrixBytes;
         else if (n == 256ull * kH64FullQ4BlobBytes) stride = kH64FullQ4BlobBytes;
         else {
             err = "mtp: missing or incorrectly sized BASALT_QWEN4_MTP_BANK";
@@ -44,6 +66,15 @@ struct DraftBank {
         std::vector<uint8_t> buf(4 * stride);
         for (unsigned base = 0; base < 256; base += 4) {
             if (!read_range_at(file, uint64_t(base) * stride, buf.data(), buf.size(), err)) return false;
+            if (u2) {
+                for (unsigned i = 0; i < 4; ++i) {
+                    if (!mtp_u2::valid_scales(buf.data() + i * stride)) {
+                        err = "mtp: invalid U2 L15 expert scales in BASALT_QWEN4_MTP_U2_BANK";
+                        return false;
+                    }
+                }
+                continue;
+            }
             for (unsigned i = 0; i < 12; ++i) {
                 const auto* p = buf.data() + i * (stride / 3);
                 if (q4 && !std::equal(headers[i % 3], headers[i % 3] + 16, p)) {

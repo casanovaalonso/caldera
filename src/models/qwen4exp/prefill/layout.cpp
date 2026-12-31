@@ -181,7 +181,7 @@ const MmqPlan& mmq_plan() {
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
 #ifdef BASALT_TRELLIS_H64
             // H64 uses the FP16 ring. Its private type ID is outside ggml_type.
-            if (gt == basalt::kernels::kTrellisH64) {
+            if (gt == basalt::kernels::kTrellisH64 || gt == basalt::kernels::kTrellisU2) {
                 p.fallback = true;
                 continue;
             }

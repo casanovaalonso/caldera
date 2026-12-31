@@ -66,6 +66,30 @@ void h64_decode_row(const uint8_t* src, float (&row)[Width]) {
 
 template<unsigned Width>
 void h64_matrix_row(int type, const uint8_t* matrix, size_t stride, int r, float (&row)[Width]) {
+    if (type == kTrellisU2) {
+        const unsigned g = r / 8, prev = (g & ~15u) | ((g+15)&15u);
+        const unsigned shift = 14-2*(r&7);
+        for (unsigned j=0; j<Width; ++j) {
+            auto load = [&](unsigned group) {
+                auto p = matrix + 2 * (group*Width+j);
+                return unsigned(p[0]) + (unsigned(p[1]) << 8);
+            };
+            const unsigned state = (((load(prev)<<16) | load(g)) >> shift) & 32767;
+            const unsigned h = state*0xB5297Bu + 0x2545F491u;
+            float scale;
+            std::memcpy(&scale, matrix+262144+4*(r*(Width/128)+j/128), 4);
+            row[j] = (int((h&63)+((h>>8)&63)+((h>>16)&63)+((h>>24)&63))-126)*scale;
+        }
+        for (unsigned h=1; h<128; h*=2)
+            for (unsigned b=0; b<Width; b+=2*h)
+                for (unsigned j=b; j<b+h; ++j) {
+                    float a=row[j], z=row[j+h];
+                    row[j]=a+z;
+                    row[j+h]=a-z;
+                }
+        for (float& x : row) x /= 128;
+        return;
+    }
     const auto* src = matrix + size_t(r) * stride;
     if (type == kTrellisH64) {
         h64_decode_row(src, row);
@@ -255,10 +279,12 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
 #if defined(BASALT_TRELLIS_H64)
-    if (gu_type == kTrellisH64 || up_type == kTrellisH64 || d_type == kTrellisH64 ||
+    if (gu_type == kTrellisU2 || up_type == kTrellisU2 || d_type == kTrellisU2 ||
+        gu_type == kTrellisH64 || up_type == kTrellisH64 || d_type == kTrellisH64 ||
         gu_type == kH64DownQ4 || up_type == kH64DownQ4 || d_type == kH64DownQ4) {
         const int up = up_type == -1 ? gu_type : up_type;
-        const auto bytes = h64_v8_blob_bytes(gu_type, d_type, up);
+        const auto bytes = gu_type == kTrellisU2 && d_type == gu_type && up == gu_type
+                         ? 884736u : h64_v8_blob_bytes(gu_type, d_type, up);
         if (!bytes || n_embd != 2048 || n_ff != 512 || swiglu_limit != 0.f) {
             err = "native experts: invalid H64/Q4 geometry or projection types";
             return false;
@@ -466,7 +492,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
 #if defined(BASALT_TRELLIS_H64)
-    if (f.gu_type == kTrellisH64 || f.gu_type == kH64DownQ4) {
+    if (f.gu_type == kTrellisU2 || f.gu_type == kTrellisH64 || f.gu_type == kH64DownQ4) {
         if (f.relu2_cap != 0.f || f.gate_softcap != 0.f || f.up_softcap != 0.f || f.swiglu_limit != 0.f || f.gelu) {
             basalt::log::error("basalt", "native_gu_rows: circular H64 requires plain SwiGLU");
             std::abort();
@@ -617,7 +643,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
 #if defined(BASALT_TRELLIS_H64)
-    if (f.d_type == kTrellisH64 || f.d_type == kH64DownQ4) {
+    if (f.d_type == kTrellisU2 || f.d_type == kTrellisH64 || f.d_type == kH64DownQ4) {
         if (nt <= 0) return;
         float down[512];
         for (int r = r0; r < r1; ++r) {

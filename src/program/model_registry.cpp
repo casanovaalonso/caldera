@@ -83,7 +83,9 @@ std::string experts_quant(const std::string& layout, const core::Json& meta) {
         char* end = nullptr;
         const unsigned long id = std::strtoul(gu.c_str(), &end, 10);
         if (end == gu.c_str() || *end != '\0') continue;
-        const std::string name = id == kernels::kTrellisH64 && layer != "e" &&
+        const std::string name = id == kernels::kTrellisU2 && layout.find(kernels::kU2Marker) != std::string::npos
+                                 ? "Trellis-U2-2.25"
+                                 : id == kernels::kTrellisH64 && layer != "e" &&
                                      layout.find(kernels::kTrellisH64Marker) != std::string::npos
                                  ? "Trellis-H64-2.25"
                                  : ggml_type_name((uint32_t) id);

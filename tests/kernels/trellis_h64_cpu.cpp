@@ -35,6 +35,29 @@ void require(bool ok, const std::string& message) {
     }
 }
 
+void check_u2_layout() {
+    const std::string header = "# experts v7: layer gu_type d_type offset blob_bytes up_type (n_expert 256)\n";
+    const std::string marker = std::string(basalt::kernels::kU2Marker) + "\n";
+    std::string rows, err;
+    for (int layer = 0; layer < 40; ++layer) {
+        rows += std::to_string(layer) + " 226 226 " + std::to_string(226492416ull * layer) + " 884736 226\n";
+    }
+    auto load = [&](const std::string& text) {
+        err.clear();
+        return cpu::expert_layout_load_text(text, 40, 256, err, hidden, ff);
+    };
+    require(load(header + marker + rows), "valid U2 layout");
+    const auto& layout = cpu::expert_layout();
+    require(layout.total == 9059696640ull && layout.fmt.at(39).gu_type == 226 &&
+                layout.blob_offset(39, 255) == layout.total - 884736, "U2 offsets");
+    require(!load(header + rows), "missing U2 marker");
+    require(!load(header + marker + marker + rows), "duplicate U2 marker");
+    require(!load(header + marker + "0 226 224 0 884736 226\n" + rows.substr(rows.find('\n') + 1)),
+            "mixed U2 and H64 projection types");
+    require(!load(header + marker + "0 226 226 0 884735 226\n" + rows.substr(rows.find('\n') + 1)),
+            "short U2 expert");
+}
+
 void check_layout() {
     cpu::NativeFmt f;
     std::string err;
@@ -535,6 +558,7 @@ int main(int argc, char** argv) {
     check_mixed_cpu_reuse();
     check_mixed_down();
     check_mixed_layout();
+    check_u2_layout();
     check_layout();
     const auto& f = cpu::expert_layout().fmt.at(1);
     std::mt19937 rng(173);

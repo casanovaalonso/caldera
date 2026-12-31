@@ -1,5 +1,10 @@
 # Caldera · Pumita for Qwen4 on Radeon
 
+> **Experimental branch.** See [Trellis U2](docs/model-file/trellis-u2.md)
+> for the full-model reader and [U2 draft experts](docs/trellis-u2-mtp.md)
+> for the separate MTP experiment. Use [main](https://github.com/casanovaalonso/caldera/tree/main)
+> for the published H64 packs.
+
 This fork of [Caldera](https://github.com/yassinsolim/caldera) runs the
 two [Pumita](https://github.com/casanovaalonso/pumita)
 Qwen4-35B-A3B packs on a single AMD GPU. One HIP build loads either pack

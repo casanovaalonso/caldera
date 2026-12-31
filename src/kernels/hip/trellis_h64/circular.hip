@@ -377,6 +377,7 @@ __global__ void dequant_kernel(const unsigned char* first, const unsigned char* 
 }
 } // namespace
 
+#include "u2.cuh"
 #if BASALT_H64_DECODE >= 2 || defined(BASALT_H64_DIAGNOSTICS)
 namespace fast {
 #include "rotated.cuh"
@@ -388,7 +389,8 @@ static hipError_t dispatch(int variant, const basalt::kernels::NativeExpertLayou
                           const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x,
                           void* scratch, float* out, void* stream, int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return hipSuccess;
-    if (L.gu_type != basalt::kernels::kTrellisH64 || L.up_type != L.gu_type || L.d_type != L.gu_type ||
+    if ((L.gu_type != basalt::kernels::kTrellisH64 && L.gu_type != basalt::kernels::kTrellisU2) ||
+        L.up_type != L.gu_type || L.d_type != L.gu_type ||
         L.n_embd != hidden || L.n_ff != ff ||
         L.gu_row != hidden / 64 * 18 || L.up_row != L.gu_row || L.d_row != ff / 64 * 18 ||
         L.up_off != matrix_bytes || L.down_off != 2 * matrix_bytes || L.bytes != 3 * matrix_bytes ||
@@ -401,6 +403,14 @@ static hipError_t dispatch(int variant, const basalt::kernels::NativeExpertLayou
     auto s = static_cast<hipStream_t>(stream);
     const auto* input = static_cast<const float*>(x);
     const Plan p{grp_ptr, grp_start, n_groups, ent_dst, ent_tok, input};
+    if (L.gu_type == basalt::kernels::kTrellisU2) {
+#if BASALT_H64_DECODE >= 2
+        if (cap_entries > 0x7fffffff) return hipErrorInvalidValue;
+        return u2::run(p,input,h,out,unsigned(cap_entries),gy,s);
+#else
+        return hipErrorNotSupported;
+#endif
+    }
     if (variant < 2) {
         if (variant == 0) {
             grouped_kernel<true, false><<<dim3(ff, gy), groups * lanes, 0, s>>>(p, input, h);

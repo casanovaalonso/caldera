@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "basalt/models/qwen4exp/kernels/mtp_u2.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 
@@ -87,6 +88,16 @@ void draft_head_hint(int64_t n_tokens, uint64_t bytes) {
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err) {
     const OnDevice on_device(device_);
+#if defined(BASALT_BACKEND_HIP)
+    if (u2_bank_ && !u2_packed_) {
+        if (!kernels::mtp_u2::pack(experts_, (int)g_->n_expert)) {
+            err = "mtp: U2 L15 packing failed";
+            return false;
+        }
+        u2_packed_ = true;
+        basalt::log::info("basalt mtp", "U2 L15 packed, FWHT128, FP32 block scales");
+    }
+#endif
     wt_ = &wt;
     head_ = head;
     window_R_ = window_R;

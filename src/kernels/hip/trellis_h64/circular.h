@@ -6,6 +6,7 @@
 #endif
 
 namespace trellis_h64 {
+hipError_t dequant_u2(const void* blob, uint16_t* gu, uint16_t* down, void* stream);
 
 // Device pointers only. Each row has width/64 contiguous 18-byte blocks.
 // levels contains 4096 FP32 values in encoder order. Zero the device-side

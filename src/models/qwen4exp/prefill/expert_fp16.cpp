@@ -117,6 +117,12 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                 slot = -1;   // the blob is released by the dequantizer's stream, above
                 grouped_run = run;
 #ifdef BASALT_TRELLIS_H64
+            } else if (gt == basalt::kernels::kTrellisU2) {
+                const auto status = trellis_h64::dequant_u2(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
+                if (status != hipSuccess) {
+                    err = std::string("prefill: U2 projection failed: ") + hipGetErrorString(status);
+                    return false;
+                }
             } else if (gt == basalt::kernels::kTrellisH64 || gt == basalt::kernels::kH64DownQ4) {
                 const size_t matrix = gt == basalt::kernels::kH64DownQ4
                                           ? basalt::kernels::kH64Q4MatrixBytes : f.up_off;

@@ -376,7 +376,8 @@ private:
     uint8_t* dense_ = nullptr;
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
-    unsigned bank_stride_ = 0;   // optional H64 or full Q4 expert bank, zero for pack Q2_0
+    unsigned bank_stride_ = 0;   // external bank bytes per expert, zero for pack Q2_0
+    bool u2_bank_ = false, u2_packed_ = false;
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

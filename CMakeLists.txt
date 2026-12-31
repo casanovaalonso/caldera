@@ -3505,6 +3505,12 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME gdn_hip_rounding COMMAND gdn_hip_rounding)
     set_tests_properties(gdn_hip_rounding PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(mtp_u2_parity tests/models/qwen4exp/kernels/mtp_u2_parity.cpp)
+    target_include_directories(mtp_u2_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(mtp_u2_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME mtp_u2_parity COMMAND mtp_u2_parity)
+    set_tests_properties(mtp_u2_parity PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
     target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

@@ -38,10 +38,12 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     DraftBank bank;
     if (!bank.resolve(g, err) || (bank.stride && !bank.validate(err))) return false;
     bank_stride_ = bank.stride;
+    u2_bank_ = bank.u2;
+    u2_packed_ = false;
     const uint64_t expert_bytes = (uint64_t) g.n_expert *
         (bank_stride_ ? bank_stride_ : kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff));
     if (bank_stride_) basalt::log::info("basalt mtp", "external %s expert bank, %u bytes per expert",
-        bank_stride_ == kernels::kH64FullQ4BlobBytes ? "Q4" : "H64", bank_stride_);
+        u2_bank_ ? "U2 L15" : bank_stride_ == kernels::kH64FullQ4BlobBytes ? "Q4" : "H64", bank_stride_);
     if (max_t < 1 || max_t > kMtpChainMax) { err = "mtp: max_t out of range"; return false; }
     // the two reads below are the whole "drafter files" cost; reported apart from the rest of the stage
     const auto t_files = std::chrono::steady_clock::now();
@@ -275,7 +277,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(bank_stride_ ? kernels::native_expert_scratch_bytes(draft_bank_layout(), T * K) :
+        hit_scratch_ = b.take<uint8_t>(u2_bank_ ? kernels::mtp_u2::scratch(T, K) :
+            bank_stride_ ? kernels::native_expert_scratch_bytes(draft_bank_layout(), T * K) :
             kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(basalt::kernels::shared_expert_scratch_bytes(g.n_ff));
         out_ids_ = b.take<int32_t>(T + 4);
