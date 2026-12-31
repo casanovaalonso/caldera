@@ -55,6 +55,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
+            if (o.require_full_experts && (!a3b_pack || gm.n_layers != 40 || gm.n_expert != 256 ||
+                                           o.gpus.mode != basalt::program::GpuMode::One))
+                return fatal_start_error("--require-full-experts: expected Qwen4-35B-A3B (40 x 256 routed experts) on one GPU");
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -490,7 +493,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     // a server on one card: the adaptive round's swaps follow the probed link (their copies share it with the windows)
-    if (o.serve && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+    if (o.serve && !o.require_full_experts && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
         const int swaps = adapt_swaps_for_gbps(main_link_gbps, o.adapt_swaps, 8);
         if (swaps != o.adapt_swaps)
             basalt::log::info("basalt generate", "adaptive tier: at most %d swaps a round (%.1f GB/s link)", swaps, main_link_gbps);

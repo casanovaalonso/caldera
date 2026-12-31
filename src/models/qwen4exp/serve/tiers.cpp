@@ -103,13 +103,17 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
 }
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
-void Engine::res_upload() {
-    if (d_res != nullptr)
-        res_put(d_res);
+bool Engine::res_upload(std::string* err) {
+    if (d_res != nullptr && res_put(d_res) != cudaSuccess && o.require_full_experts) {
+        loan_return_.residency_pending = true;   // retry the upload before any subsequent window
+        if (err) *err = "--require-full-experts: failed to publish GPU expert residency";
+        return false;
+    }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
         res_put(st->d_res);
     }
+    return true;
 }
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier

@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/load/window_rows_test.cpp - auto-sized batch window row bounds (full-resident vs partial-resident)
 #include "models/qwen4exp/load/window_rows.hpp"
+#include "models/qwen4exp/load/full_experts.hpp"
 
 #include <cstdio>
 
@@ -9,7 +10,55 @@ static void check(bool ok, const char* what) {
     if (!ok) ++failures;
 }
 
+static void check_full_experts() {
+    using namespace basalt::models::qwen4exp::generate;
+    constexpr int layers = 40, experts = 256, n = layers * experts;
+    ExpertRanking ranking;
+    std::vector<int32_t> host(n);
+    for (int i = n - 1; i >= 0; --i) {
+        host[(size_t) i] = (int32_t) ranking.size();
+        ranking.emplace_back(i / experts, i % experts);
+    }
+    check(full_profile_error(ranking, layers, experts).empty(), "10240 distinct pairs in non-layer order");
+    const auto last = ranking.back();
+    ranking.back() = ranking.front();
+    check(!full_profile_error(ranking, layers, experts).empty(), "duplicate pair with correct profile length refused");
+    ranking.back() = {0, experts};
+    check(!full_profile_error(ranking, layers, experts).empty(), "out-of-range expert refused");
+    ranking.pop_back();
+    check(!full_profile_error(ranking, layers, experts).empty(), "incomplete ranking refused");
+    ranking.push_back(last);
+    auto device = host;
+    auto complete = [&](int slots, int admitted, int fills) {
+        return full_residency_error(ranking, experts, slots, admitted, fills, host, device).empty();
+    };
+    check(complete(n, n, n), "all GPU slots populated in profile order");
+    check(!complete(n - 1, n, n), "smaller live cache refused");
+    check(!complete(n, n - 1, n), "missing admission refused even with full fill count");
+    check(!complete(n, n, n - 1), "missing fill refused even with full admission count");
+    device[17] = -1;
+    check(!complete(n, n, n), "stale GPU table refused");
+    host[17] = -1;
+    check(!complete(n, n, n), "missing expert refused");
+    host[17] = device[17] = host[18];
+    check(!complete(n, n, n), "duplicate slot refused");
+    host[17] = device[17] = n;
+    check(!complete(n, n, n), "out-of-range slot refused");
+    host.pop_back();
+    device.pop_back();
+    check(!complete(n, n, n), "short tables refused");
+
+    // Padded sizes are 512 and 256. At the exact limit only one maximum-sized blob would fit.
+    const std::vector<int64_t> mixed = {511, 1};
+    constexpr uint64_t guard = 4096, reserve = 700ull << 20, budget = 768 + guard;
+    check(full_experts_fit(mixed, reserve + budget, budget, reserve, guard) == 2, "mixed slots fit exactly");
+    check(full_experts_fit(mixed, reserve + budget, budget - 1, reserve, guard) == 1, "planned budget protects guard and padding");
+    check(full_experts_fit(mixed, reserve + budget - 1, budget, reserve, guard) == 1, "later free-memory drop respected");
+    check(full_experts_fit(mixed, reserve - 1, budget, reserve, guard) == 0, "no room below reserve");
+}
+
 int main() {
+    check_full_experts();
     using basalt::models::qwen4exp::generate::auto_window_rows;
     constexpr int64_t GiB = 1ll << 30;
     constexpr int64_t MiB = 1ll << 20;

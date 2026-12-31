@@ -108,7 +108,8 @@ int prefill(Context& context) {
                 basalt::log::error("basalt generate", "refilling the lent slots failed: %s", err.c_str());
                 return 1;
             }
-            res_put(d_res);
+            if (res_put(d_res) != cudaSuccess && o.require_full_experts)
+                return fatal_start_error("--require-full-experts: failed to restore the GPU residency table after prefill");
             basalt::log::info("basalt generate", "%zu lent slots refilled in %.1f ms", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }

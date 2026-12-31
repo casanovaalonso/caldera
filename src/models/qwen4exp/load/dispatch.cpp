@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "full_experts.hpp"
 #include "basalt/program/expert_spill.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -77,6 +78,20 @@ int dispatch(Context& context) {
     auto& split_cuts = *context.split_cuts;
     auto& split_tuner = *context.split_tuner;
     auto& split_stages = *context.split_stages;
+
+    // place_start and the post-load checks have completed. Read the actual table used by
+    // the verifier, not just the host-side count reported before weight placement.
+    if (o.require_full_experts) {
+        std::vector<int32_t> device_res(host_res.size());
+        if (!xcache.valid() || !d_res || !thits.cache_base || thits.d_res != d_res ||
+            cudaMemcpy(device_res.data(), d_res, device_res.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return fatal_start_error("--require-full-experts: could not read the GPU residency table");
+        const auto reason = full_residency_error(profile, g.n_expert, xcache.slots(), xcache.resident(),
+                                                xcache.fills(), host_res, device_res);
+        if (!reason.empty()) return fatal_start_error(reason);
+        basalt::log::info("basalt generate", "--require-full-experts: %lld/%lld unique expert slots populated on GPU 0 (logical residency)",
+                          (long long) xcache.resident(), (long long) (g.n_layers * g.n_expert));
+    }
 
     // Where the routed experts live, fastest tier first, and a warning when any of them is only in the file (decode
     // reads those from the SSD).  Called once the tiers are final.

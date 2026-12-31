@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "window_rows.hpp"
+#include "full_experts.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
@@ -144,6 +145,12 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
+    uint64_t full_room = 0, full_reserve = 0;
+    if (o.require_full_experts) {
+        if (!auto_cache) return fatal_start_error("--require-full-experts: use --expert-cache auto and a full expert profile");
+        if (const auto reason = full_profile_error(profile, g.n_layers, g.n_expert); !reason.empty())
+            return fatal_start_error(reason);
+    }
     int budget_device = -1;
     if (basalt::platform::kHasLocalGpuBudget && !basalt::core::current_device_integrated()) {
         if (cudaGetDevice(&budget_device) != cudaSuccess) {
@@ -335,6 +342,10 @@ int cache_size(Context& context) {
         o.first_request_bytes = first_b;
         late_b += first_b + extra_pin_b;
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
+        if (o.require_full_experts) {
+            full_reserve = (uint64_t) reserve;
+            full_room = free_b > full_reserve ? free_b - full_reserve : 0;
+        }
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         // chain B needs every expert of the card's layers to have a slot; without them it goes off and its reserve goes back
@@ -352,12 +363,13 @@ int cache_size(Context& context) {
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head, +%lld MiB for what the start loads after, +%lld MiB for the first requests) -> "
-                             "%d slots",
+                             "%d slots%s",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (draft_bind >> 20),
-                     (long long) ((late_b - first_b) >> 20), (long long) (first_b >> 20), o.expert_cache);
+                     (long long) ((late_b - first_b) >> 20), (long long) (first_b >> 20), o.expert_cache,
+                     o.require_full_experts ? " at maximum blob size, before per-expert sizing" : "");
         // The batch slots' sessions came out of the same VRAM: say when that leaves the cache short of the expert set
         // (experts then swap in and out per token) or of half of what it would hold without them.
-        if (slot_kv_cuda0 > 0) {
+        if (slot_kv_cuda0 > 0 && !o.require_full_experts) {
             int64_t without = ((int64_t) free_b + (int64_t) slot_kv_cuda0 - reserve) / blob;
             if (!profile.empty()) without = std::min<int64_t>(without, (int64_t) profile.size());
             const bool swaps = !profile.empty() && o.expert_cache < (int64_t) profile.size() && without >= (int64_t) profile.size();
@@ -379,7 +391,7 @@ int cache_size(Context& context) {
         const int64_t min_chunk = o.prefill_auto ? 256 : explicit_loan_floor(o.prefill_chunk);
         const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, min_chunk) + blob - 1) / blob + 128 : 1;
-        if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
+        if (!o.require_full_experts && o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
             // the largest reserve (in MiB) that still leaves min_slots
             const int64_t fit_mib = ((int64_t) free_b - draft_bind - late_b - min_slots * blob) / (1 << 20) - prefill_mib;
             if (fit_mib >= kSmallReserveMib) {
@@ -393,7 +405,7 @@ int cache_size(Context& context) {
                 o.expert_cache = (int) s2;
             }
         }
-        if (o.expert_cache == 0) {
+        if (o.expert_cache == 0 && !o.require_full_experts) {
             // what is short, and what makes room: the numbers a small card picks from
             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
                                                             : std::min(o.vram_reserve_mib, kSmallReserveMib);
@@ -444,7 +456,7 @@ int cache_size(Context& context) {
     // A native pack's blobs differ per layer, so with a profile its slots are sized per pair: the same VRAM holds more
     // IQ3_XXS experts than slots of the largest blob would.
     std::vector<int64_t> sized_slots;
-    if (o.expert_cache > 0 && !profile.empty()) {
+    if ((o.expert_cache > 0 || o.require_full_experts) && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -465,11 +477,16 @@ int cache_size(Context& context) {
             sized_slots.assign(blobs.begin(), blobs.begin() + asked);
             o.expert_cache = (int) sized_slots.size();
         } else {
-            const int64_t n_sized = basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
+            const int64_t n_sized = o.require_full_experts
+                ? full_experts_fit(blobs, free_b, full_room, full_reserve, basalt::core::ExpertCache::kReadPast)
+                : basalt::core::blobs_within(blobs, std::min<uint64_t>(budget, (uint64_t) free_room));
             sized_slots.assign(blobs.begin(), blobs.begin() + n_sized);
             o.expert_cache = (int) sized_slots.size();
         }
     }
+    if (o.require_full_experts && o.expert_cache != g.n_layers * g.n_expert)
+        return fatal_start_error("--require-full-experts: only " + std::to_string(o.expert_cache) + "/" +
+                                 std::to_string(g.n_layers * g.n_expert) + " slots fit after reserves; close other GPU workloads or lower --max-context");
     // --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU, serve
     // mode: anything else keeps the one cudaMalloc, said once.
     if (o.vram_elastic) {
@@ -531,6 +548,7 @@ int cache_size(Context& context) {
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
             }
             if (!ok) {
+                if (o.require_full_experts) return fatal_start_error("--require-full-experts: allocation failed: " + err);
                 // A device allocation can also be charged to the system commit (RAM + page file), so with a small page
                 // file the cache's one big cudaMalloc fails while the VRAM is free.  An auto cache then tries three
                 // quarters of the size, a few times, instead of stopping the engine.
@@ -544,20 +562,25 @@ int cache_size(Context& context) {
                 return fatal_start_error(err);
             }
             if (!auto_cache || attempt - failed >= 6) break;
-            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
-            cudaDeviceSynchronize();
+            const auto touch = cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+            const auto sync = cudaDeviceSynchronize();
+            if (o.require_full_experts && (touch != cudaSuccess || sync != cudaSuccess))
+                return fatal_start_error("--require-full-experts: could not initialize the GPU cache");
             size_t free_b = 0, total_b = 0;
             basalt::core::gpu_mem_info(&free_b, &total_b);
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
+            const int64_t floor = o.require_full_experts ? want : want - (64ll << 20);
             // Give free-memory accounting time to settle before giving back resident expert slots.
-            for (int settle = 0; settle < 3 && (int64_t) free_b < want - (64ll << 20); ++settle) {
+            for (int settle = 0; settle < 3 && (int64_t) free_b < floor; ++settle) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
                 size_t fb2 = 0, tb2 = 0;
                 basalt::core::gpu_mem_info(&fb2, &tb2);
                 if (fb2 > free_b) free_b = fb2;
                 else if (settle > 0) break;
             }
-            if ((int64_t) free_b >= want - (64ll << 20)) break;
+            if ((int64_t) free_b >= floor) break;
+            if (o.require_full_experts)
+                return fatal_start_error("--require-full-experts: insufficient VRAM after writing the cache; refusing to shrink it");
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (the free figure read before the allocation can run high), later ones a quarter
             int64_t give = want - (int64_t) free_b + (64ll << 20);
@@ -590,11 +613,7 @@ int cache_size(Context& context) {
         basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
                      (long long) xcache.slots(), xcache.gib());
         xcache.set_per_layer_admission(false);
-        // A GPU expert and the CPU's compute the same quantized expert with different float order, so a near-tie can
-        // flip against a cache-off run; neither output is more correct than the other.  (native_expert_parity,
-        // expert_parity and the grouped kernels' tests check the kernels themselves.)
-        basalt::log::info("basalt generate", "the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
-                     "                 so a reply can differ slightly from a run without the cache (same quality).");
+        basalt::log::info("basalt generate", "GPU and CPU expert arithmetic can round differently and change generated tokens.");
         if (profile.empty()) {
             basalt::log::raw("                 compulsory-miss (fills with whatever the run routes first).\n");
         } else {

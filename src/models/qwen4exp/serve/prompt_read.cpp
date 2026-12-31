@@ -132,7 +132,7 @@ bool PromptRead::refill(std::string& e) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
-    if (n_parts > 0) rt_.res_upload();
+    if (n_parts > 0 && !rt_.res_upload(&e)) return false;
     ov_copied = false;
     return true;
 }
@@ -416,7 +416,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 // an earlier part of this prompt was read alone with a loan out: it goes back, table and all
                 if (!p.lent.empty()) {
                     if (!refill_one(p, e)) return false;
-                    rt_.res_upload();
+                    if (!rt_.res_upload(&e)) return false;
                 }
                 if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
                     if (!p.sp->relayout(want, p.own, need, e)) {
@@ -498,7 +498,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
         p.lent_chunk = want;
     }
-    if (any) rt_.res_upload();
+    if (any && !rt_.res_upload(&e)) return false;
     return true;
 }
 

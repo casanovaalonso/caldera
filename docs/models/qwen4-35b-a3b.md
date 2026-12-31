@@ -56,6 +56,24 @@ bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv nvfp4 --max-context
 bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv nvfp4 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
 ```
 
+## Full expert residency
+
+Use `--require-full-experts --expert-cache auto` for one GPU and a complete
+40 × 256 expert profile. In a server configuration, put
+`"require-full-experts": true` in the specific `models` entry so the server
+treats it as mandatory for that model. The loader keeps the automatic memory reserves and refuses a
+smaller cache. Explicit positive cache counts, elastic VRAM, dynamic vision
+and diagnostic modes that bypass GPU expert execution are incompatible.
+Omit the adaptive settings or pass `--adapt-swaps 0 --adapt-every 0`.
+
+After loading the weights, the engine compares all 10,240 GPU residency
+entries with the host mapping and profile order. It reads back one expert's
+weights for a byte comparison. A successful check logs
+`10240/10240 unique expert slots populated on GPU 0 (logical residency)`.
+Prompt processing can borrow slots and restores them before decoding.
+The operating system can still page device memory. The check cannot
+establish physical VRAM placement or output quality.
+
 ## Architecture
 
 40 layers (30 gated delta-net, 10 QSA sparse attention with an indexer), hidden size 2,048, 16 attention heads (2 KV heads of

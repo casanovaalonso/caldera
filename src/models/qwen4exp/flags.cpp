@@ -55,6 +55,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
     }
     else if (a == "--vram-elastic") o.vram_elastic = true;
+    else if (a == "--require-full-experts") o.require_full_experts = true;
     else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(args.next("--vram-segment-mib"));
     else if (a == "--prefill-until") o.prefill_until = std::atoll(args.next("--prefill-until"));
     else if (a == "--dump-final-r") o.dump_final_r = args.next("--dump-final-r");
@@ -163,6 +164,22 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (o.require_full_experts) {
+        const char* why = o.expert_cache > 0 ? "use --expert-cache auto to keep the memory checks"
+                        : o.vram_elastic ? "--vram-elastic can release expert slots"
+                        : o.vision_in_engine ? "dynamic vision can release expert slots"
+                        : o.no_pool || o.no_capture || o.diag_fixed_experts || o.gpu_only_full || o.gpu_stages || o.graph_only
+                            ? "the normal GPU expert path must be enabled"
+                        : (o.adapt_swaps_given && o.adapt_swaps != 0) || (o.adapt_every_given && o.adapt_every != 0)
+                            ? "use --adapt-swaps 0 and --adapt-every 0 or omit both"
+                        : nullptr;
+        if (why) {
+            basalt::log::error("basalt", "--require-full-experts: %s", why);
+            return 2;
+        }
+        // A prompt loan must be returned synchronously before the first decode window.
+        o.adapt_swaps = 0;
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

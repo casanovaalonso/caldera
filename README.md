@@ -11,10 +11,11 @@ and exposes Caldera's chat interface and OpenAI-compatible API.
 
 ## Continuous integration
 
-Each pull request and push to main runs [ci](.github/workflows/ci.yml).
+[CI](.github/workflows/ci.yml) covers pull requests and pushes to main.
 Linux checks the server, tools, converters and migrations. Windows x64
 builds the gfx1201 Qwen4 reader with the pinned Pumita H64 table and
-ROCm 7.2.1, checks the executable imports and runs five CPU tests.
+ROCm 7.2.1 in all four combinations of uniform and mixed prefill.
+Each build checks imports, the strict-residency flag and six CPU tests.
 The hosted runner compiles GPU parity tests. Running them or measuring
 throughput requires a Radeon. No model download is needed for CI.
 
@@ -22,6 +23,17 @@ The upstream [CUDA diagnostic](.github/workflows/cuda-diagnostic.yml)
 is available under Actions → CUDA diagnostic → Run workflow. It checks
 the NVIDIA builds separately and reports their failures independently
 of the HIP reader.
+
+## Require all Qwen4 experts
+
+Use the [paired Windows release candidate](https://github.com/casanovaalonso/pumita/blob/pumita-2026.12-rc1/docs/qwen4-release.md)
+or pass `--require-full-experts --expert-cache auto --adapt-every 0 --adapt-swaps 0`
+to the single-GPU reader. A shortfall now stops a strict load. Check the
+engine log for `10240/10240 unique expert slots populated on GPU 0` after
+the first load. This verifies logical placement by reading back the slot
+map. Windows can still page device memory. Compare generated IDs and scores
+separately before relying on a new build. The general CLI keeps its existing
+automatic cache policy when you omit the flag.
 
 ## Which reader do I need?
 

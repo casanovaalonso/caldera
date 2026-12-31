@@ -220,6 +220,8 @@ void usage() {
                  "  --expert-cache N|auto  keep N expert blobs resident in VRAM and compute their rows on the\n"
                  "                       GPU.  Default auto with an expert profile.  auto = as many as fit in the VRAM\n"
                  "                       left after the weights, the session and --vram-reserve-mib\n"
+                 "  --require-full-experts  Qwen4-35B-A3B, one GPU, --expert-cache auto: refuse startup unless\n"
+                 "                       all 10240 routed experts populate distinct GPU slots for decode\n"
                  "  --vram-reserve-mib N  VRAM left free on the primary GPU for graphs, scratch and the head when\n"
                  "                       --expert-cache auto sizes the tier. The value given is kept on every model (0\n"
                  "                       included); unset, each model leaves its own spare. A model\n"

@@ -40,6 +40,7 @@ bool stage_preflight(int device, std::string& err) {
 // cut counts the sessions at this floor.  Off under --diag-gpu-same (split_same).
 int64_t elastic_kv_floor(Context& context) {
     auto& o = *context.o;
+    if (o.require_full_experts) return 0;   // keep KV growth out of the expert cache
     auto& g = *context.g;
     const bool split_same = *context.split_same;
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
