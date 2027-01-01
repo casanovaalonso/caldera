@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/runtime_figures.hpp - the persistent driver over startup's loaded engine.
 #pragma once
+#include "../prefill/h64_workspace.hpp"
 
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -84,6 +85,7 @@ struct Context {
     const bool& mtp_on;
     basalt::core::Dflash2Drafter& dflash2;   ///< the block drafter, in place of the MTP (df_on)
     const bool& df_on;
+    basalt::prefill::H64Workspace prompt_workspace{};
     const uint64_t window_arena_planned;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     basalt::core::DmtpDrafter& dmtp;   ///< the DMTP drafter: the MTP's T1 plus a block for T2..T7 (dm_on)
     const bool& dm_on;

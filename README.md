@@ -53,9 +53,13 @@ the rebuilt files in `mtp/`.
 
 [Exact prefill](docs/model-file/trellis-h64-prefill.md) has two independent
 build switches. The uniform switch above targets 2.25. For the 2.75 pack
-use `-DBASALT_H64_PREFILL_D275=ON`. Both default to OFF. Each reduces the
-prompt allocation by 180 MiB on the tested GPU. D275 also tries to keep a
-separate 12 MiB expansion ring for the session. Q4 arithmetic is unchanged.
+use `-DBASALT_H64_PREFILL_D275=ON`. Both default to OFF. With the matching
+switch, the expert kernels consume packed weights directly for blocks up to
+4096 tokens. Start with `--prefill 1024`. For longer prompts and enough VRAM,
+try `--prefill 4096`. See [memory, placement and the 256-token
+reference](docs/model-file/trellis-h64-prefill.md#packed-expert-projections).
+
+The latency figures below describe the earlier two-slot reader at block 256.
 
 For 2.75, add `--mmap-experts` to avoid a second resident copy in system
 RAM. Keep all 10,240 expert slots on the GPU. On 164 warm HumanEval

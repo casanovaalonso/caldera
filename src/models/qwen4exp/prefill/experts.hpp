@@ -139,6 +139,10 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
+#if defined(BASALT_H64_PREFILL_EXACT) || defined(BASALT_H64_PREFILL_D275)
+    bool compute_h64(size_t j, const uint8_t* blob, int slot);
+    size_t h64_until = 0;
+#endif
     const uint8_t* resident_blob(size_t j);
     bool walk();
     void wait_issued(size_t k) { experts.wait_issued(k); }
@@ -220,6 +224,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
     const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
+                           (!m.h64_exact || m.dq_slots != 0 || m.cpu_share_now > 0) &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;

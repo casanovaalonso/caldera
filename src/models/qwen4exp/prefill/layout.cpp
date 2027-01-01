@@ -1,4 +1,5 @@
 #include "state.hpp"
+#include "h64_workspace.hpp"
 #include "layout.hpp"
 #ifdef BASALT_H64_PREFILL_D275
 #include "basalt/models/qwen4exp/prefill/h64_d275.hpp"
@@ -393,27 +394,25 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
 }
 
 struct DqPlan {
+    // Zero physical slots for direct H64. Both sizing and binding use this plan.
     int slots;
     bool exact;
     bool separate_ring = false;
 };
 
-static DqPlan dq_plan() {
+static DqPlan dq_plan([[maybe_unused]] size_t tokens) {
 #ifdef BASALT_H64_PREFILL_D275
-    // Mixed H64/Q4 dispatches per matrix on m.cs before the same two GEMMs.
-    // The Q4 branch runs before the H64 transform in dequant_kernel.
-    if (is_d275_layout(basalt::kernels::cpu::expert_layout())) return {2, true, true};
+    if (is_d275_layout(basalt::kernels::cpu::expert_layout()))
+        return tokens <= 4096 ? DqPlan{0, true} : DqPlan{2, true, true};
 #endif
 #ifdef BASALT_H64_PREFILL_EXACT
-    // Uniform H64 issues gate/up, down and their consumers serially on m.cs.
-    // Two slots keep dq_batch positive. Other layouts and async paths retain their original plan.
     const auto& layout = basalt::kernels::cpu::expert_layout();
     if (layout.native && layout.version == 7 && layout.n_layers == 40 && layout.n_expert == 256 &&
         layout.fmt.size() == 40 && layout.expert_gu_type.empty() && layout.expert_up_type.empty() &&
         layout.expert_d_type.empty() && std::all_of(layout.fmt.begin(), layout.fmt.end(), [](const auto& f) {
             return f.n_embd == 2048 && f.n_ff == 512 && f.gu_type == basalt::kernels::kTrellisH64 &&
                    f.up_type == f.gu_type && f.d_type == f.gu_type;
-        })) return {2, true};
+        })) return {tokens <= 4096 ? 0 : 2, true};
 #endif
     int dev = 0;
     cudaDeviceProp prop{};
@@ -423,6 +422,15 @@ static DqPlan dq_plan() {
         if (vram >= (10ULL << 30)) return {16, false};
     }
     return {8, false};
+}
+
+bool h64_direct_workspace(int64_t chunk) {
+#if defined(_WIN32) && (defined(BASALT_H64_PREFILL_EXACT) || defined(BASALT_H64_PREFILL_D275))
+    return chunk >= 512 && chunk <= 4096 && chunk % 256 == 0 && dq_plan(chunk).slots == 0;
+#else
+    (void) chunk;
+    return false;
+#endif
 }
 
 bool Prefill::carve(size_t T, void* alloc) {
@@ -529,7 +537,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    const DqPlan dq = dq_plan();
+    const DqPlan dq = dq_plan(T);
     m.dq_slots = dq.slots;
     m.h64_exact = dq.exact;
     m.dq_batch = m.dq_slots / 2;
@@ -662,7 +670,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    const int dq_slots = dq_plan().slots;
+    const int dq_slots = dq_plan(T).slots;
     for (int i = 0; i < dq_slots; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();

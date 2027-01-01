@@ -285,7 +285,7 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     const basalt::core::OnDevice on(p.dev);
     const int64_t want = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
     const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
-    if (need == 0 || p.own_bytes >= need) return 0;
+    if (need == 0 || p.own_bytes >= need || prompt_workspace.bytes >= need) return 0;
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -349,6 +349,11 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
                                                            rt_.o.prefill_auto_fit);
+    // The exact H64 path processes the short tail separately. Balance the
+    // full 256-token windows alone to avoid an extra pass over the experts
+    // when the tail is the only part beyond the chunk limit.
+    if (rt_.prompt_workspace.data && !head_tok && tokens > cap && cap % 256 == 0)
+        want_full = serve_loans::one_card_chunks(tokens / 256 * 256, cap, false, false).first;
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
     const int64_t fixed_chunk = chunk > 0 ? chunk : (resumed_chunk > 0 && resumed_chunk <= cap) ? resumed_chunk : 0;
     if (fixed_chunk > 0) {
@@ -390,7 +395,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
-            if (p.own_bytes < need) {
+            const auto& reserved = rt_.prompt_workspace;
+            void* fixed = reserved.bytes >= need ? reserved.data : nullptr;
+            if (!fixed && p.own_bytes < need) {
                 void* ptr = nullptr;
                 mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
@@ -409,7 +416,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                                       (double) need / 1073741824.0);
                 }
             }
-            if (p.own != nullptr) {   // the region holds this chunk: the layout sits on it
+            if (fixed || p.own != nullptr) {   // the region holds this chunk: the layout sits on it
                 // the adaptive tier's copies in flight land before the read starts, as on the loan path
                 rt_.ba_join();
                 if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
@@ -418,12 +425,14 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                     if (!refill_one(p, e)) return false;
                     rt_.res_upload();
                 }
-                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
-                    if (!p.sp->relayout(want, p.own, need, e)) {
+                if (fixed || !p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
+                    if (!p.sp->relayout(want, fixed ? fixed : p.own, need, e)) {
                         // the layout did not bind on the region: the read lends cache slots below
                         basalt::log::warn("basalt batch", "a read cannot lay its buffers "
                                              "out in memory of its own (%s): lending cache slots", e.c_str());
                         free_own(p);
+                        p.own_now = false;
+                        p.first_now = -1;
                         e.clear();
                     } else {
                         p.own_now = true;
@@ -485,6 +494,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
             if (!p.sp->relayout(want, p.cache->device_slot(first), span, e)) return false;
             free_own(p);   // the layout has left its own memory
+            p.own_now = false;
             p.first_now = first;
         }
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only

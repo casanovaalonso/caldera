@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "h64_chunks.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -125,12 +126,17 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
             if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         m.off[(size_t) m.g->n_expert] = r;
     }
-    std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
-    for (int64_t i = 0; i < T * K; ++i) {
-        const int32_t e = ids_h[(size_t) i];
-        const int32_t p = fill[(size_t) e]++;
-        slot_h[(size_t) i] = p;
-        src_h[(size_t) p] = (int32_t) (i / K);
+    if (run.split_prompt && T > 256 && T <= 4096 && K == 8 && m.g->n_expert == 256 &&
+        !ppc && on_cpu.empty() && !use_mmq && !mx8_l && !fp4_l) {
+        h64_route_rows((int) T, ids_h, m.off.data(), slot_h, src_h);
+    } else {
+        std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
+        for (int64_t i = 0; i < T * K; ++i) {
+            const int32_t e = ids_h[(size_t) i];
+            const int32_t p = fill[(size_t) e]++;
+            slot_h[(size_t) i] = p;
+            src_h[(size_t) p] = (int32_t) (i / K);
+        }
     }
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);

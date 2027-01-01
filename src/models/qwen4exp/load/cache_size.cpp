@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -127,6 +128,12 @@ int cache_size(Context& context) {
         const int64_t split = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
         basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, std::min(split, outside));
     }
+    // On WDDM the last allocation can land outside local VRAM. Keep the
+    // scratch accessed by all layers ahead of the much larger expert arena.
+    struct Scratch {
+        void* data = nullptr;
+        ~Scratch() { if (data) (void) cudaFree(data); }
+    } scratch;
     basalt::core::ExpertCache xcache;
     // the sessions' unbacked KV, what their cells beyond the floor would take: the KV's part of the cache's elastic tail
     uint64_t kv_unbacked = 0;
@@ -157,6 +164,27 @@ int cache_size(Context& context) {
             });
         }
     }
+    // The draft head's buffers bind after sizing, for both automatic and
+    // fixed full expert caches.
+    const auto draft_bytes = [&]() -> uint64_t {
+        const auto& head = multi_gpu ? mtp_head : native_head;
+        return ((!o.mtp.empty() && head.loaded()) ? mtp.bind_bytes(head.row_bytes(), head.type(), n_vocab) : 0) +
+               ((o.serve && *context.df_on && native_head.loaded()) ? context.dflash2->bind_bytes(native_head, n_vocab) : 0) +
+               ((o.serve && *context.dm_on && native_head.loaded()) ? context.dmtp->bind_bytes(native_head, n_vocab) : 0);
+    };
+    // Both sizing modes must leave room for the same verifier windows,
+    // including the session buffers of an explicitly requested single slot.
+    const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    const auto arena_b = [&](int rows) -> int64_t {
+        return o.serve ? (int64_t) basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr,
+                                                                       rows)
+                       : 0;
+    };
+    const auto window_b = [&](int rows) -> int64_t {
+        if (!o.serve) return 0;
+        const int slots = slot_windows ? (int) bslot_ss[0].size() : 0;
+        return arena_b(rows) + (int64_t) basalt::core::Verifier::slots_arena_bytes(g, ss, slots, rows);
+    };
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
@@ -169,16 +197,7 @@ int cache_size(Context& context) {
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-        // the draft layer's head and logits, and the block drafter's head buffers, are allocated when they bind, after
-        // this
-        const basalt::core::NativeHead& draft_head = multi_gpu ? mtp_head : native_head;
-        const int64_t draft_bind =
-            ((!o.mtp.empty() && draft_head.loaded())
-                 ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0) +
-            ((o.serve && *context.df_on && native_head.loaded())
-                 ? (int64_t) context.dflash2->bind_bytes(native_head, n_vocab) : 0) +
-            ((o.serve && *context.dm_on && native_head.loaded())
-                 ? (int64_t) context.dmtp->bind_bytes(native_head, n_vocab) : 0);
+        const int64_t draft_bind = (int64_t) draft_bytes();
         // What loads after the cache is sized.  The reserve is the VRAM this card keeps free while the engine serves, so
         // everything the card still allocates is counted here, beside the reserve: what the rest of the start
         // allocates, and what the first requests add (`first_b` of it).  A buffer is counted from its shape by the code
@@ -186,19 +205,6 @@ int cache_size(Context& context) {
         // counted as measured (runtime_figures.hpp).
         int64_t late_b = 0, first_b = 0;
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
-        const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
-        // the verify window's arena as init lays it out for windows of `rows` rows
-        const auto arena_b = [&](int rows) -> int64_t {
-            return o.serve ? (int64_t) basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr,
-                                                                           rows)
-                           : 0;
-        };
-        // and with it the device buffers of the slots' sessions under those windows (init_slots)
-        const auto window_b = [&](int rows) -> int64_t {
-            if (!o.serve) return 0;
-            const int slots = slot_windows ? (int) bslot_ss[0].size() : 0;
-            return arena_b(rows) + (int64_t) basalt::core::Verifier::slots_arena_bytes(g, ss, slots, rows);
-        };
         if (o.serve) {
             late_b += (int64_t) serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) first_b += (int64_t) serve::kPromptLateBytes;
@@ -521,6 +527,30 @@ int cache_size(Context& context) {
         // graph spun on a host flag would never finish.  So the slots are zeroed and the free figure read again; while
         // it is short of the reserve the cache is reopened smaller.
         xcache.set_allow_overcommit(!auto_cache);
+        if (o.serve && o.batch <= 1 && pf_borrow && !multi_gpu && o.peer_device < 1 && !auto_cache &&
+            !o.no_capture && !o.no_pool && !o.vram_elastic && kv_floor <= 0 && !profile.empty() &&
+            o.expert_cache == g.n_layers * g.n_expert && !o.prefill_auto &&
+            basalt::prefill::h64_direct_workspace(o.prefill_chunk) && !basalt::core::exp_flag("beside_loan")) {
+            const uint64_t bytes = basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk);
+            const int rows = basalt::kernels::verify_window_rows(o.batch, o.spec);
+            uint64_t keep = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
+            keep += draft_bytes() + serve::kStartRuntimeBytes + serve::kPromptLateBytes +
+                    serve::kSoloGraphBytes * (slot0_is_solo ? 2 : 1) + serve::kHistSlots * sizeof(int32_t) +
+                    basalt::kernels::sampler_wide_bytes((int) n_vocab) + window_b(rows);
+            if (*context.mtp_on) keep += serve::kDraftGraphBytes;
+            if (o.prompt_cache > 0) keep += basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;
+            keep = std::max<uint64_t>(keep, (std::max<int64_t>(0, o.vram_reserve_mib) + 384) << 20);
+            if (!sized_slots.empty()) keep += basalt::core::ExpertCache::kReadPast;
+            size_t free = 0, total = 0;
+            if (basalt::core::gpu_mem_info(&free, &total) == cudaSuccess && bytes &&
+                free >= bytes + keep + cache_bytes() && cudaMalloc(&scratch.data, bytes) == cudaSuccess) {
+                context.prompt_workspace = {scratch.data, bytes};
+                basalt::log::info("basalt generate", "H64 prefill before expert cache: %llu MiB",
+                                  (unsigned long long) (bytes >> 20));
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         int failed = 0;
         int zero_reads = 0;
         for (int attempt = 0;; ++attempt) {
@@ -529,6 +559,15 @@ int cache_size(Context& context) {
                 ok = sized_slots.empty()
                     ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) basalt::kernels::cpu::expert_layout().max_blob, err)
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+            }
+            if (!ok && scratch.data) {
+                basalt::log::warn("basalt generate", "retrying expert cache without the H64 prefill reservation");
+                (void) cudaFree(scratch.data);
+                scratch.data = nullptr;
+                context.prompt_workspace = {};
+                (void) cudaGetLastError();
+                err.clear();
+                continue;
             }
             if (!ok) {
                 // A device allocation can also be charged to the system commit (RAM + page file), so with a small page

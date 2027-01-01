@@ -11,16 +11,58 @@ The model file and decode algorithm stay the same.
 | Mixed 2.75, v8 | `--d275-prefill` | `-DBASALT_H64_PREFILL_D275=ON` |
 
 Both require the HIP backend, a single gfx1201 target, H64 mode 4
-(AUTO on this target) and the pinned 4,096-level table. The smaller ring and
-the split transform are selected together for native, uniform v7 H64 with
+(AUTO on this target) and the pinned 4,096-level table. The uniform switch
+selects the native v7 H64 layout with
 40 layers, 256 experts per layer and 2,048 × 512 projections. For v8 the
 [layout check](../../include/basalt/models/qwen4exp/prefill/h64_d275.hpp)
 also requires 128 H64 experts, 96 with Q4 down and 32 all-Q4 in **each**
 layer, in any order. The loader still validates the original expert data.
 Other supported layouts keep their original expansion and ring.
 
-## Memory and arithmetic
+## Packed expert projections
 
+For blocks of up to 4096 tokens, the exact reader dispatches batches of
+expert projections from the packed H64 or Q4 blobs. Each workgroup decodes
+just the weights it needs for WMMA. A 16-row H64 tile occupies 64 KiB of
+shared memory for gate/up or 16 KiB for down. The planner allocates **zero**
+global FP16 weight slots. Activations and projection results still use
+global memory. A streamed expert stays live until its down projection ends.
+
+On one GPU, use a multiple of 256 for the block limit. At 1024 or 4096 the
+reader counts routes per expert in each original 256-token window. For
+gate/up, groups of 1–32, 33–64 and 65–256 rows use 8, 4 and 1 contiguous K
+ranges respectively. Down uses 4 ranges through 32 rows and 1 above that.
+Rows with the same reduction order can share a tile across windows. The
+inverse map keeps the original top-8 summation order. A final partial window
+is processed separately so that it follows the same dense GEMM path as a
+256-token read.
+
+For a single Windows server on gfx1201 with the full expert cache, append
+these arguments to the normal `--serve` launch from the Caldera root.
+
+~~~text
+--expert-profile data/profiles/qwen4exp-40x256.prof --expert-cache 10240 --mmap-experts --kv fp16 --prefill 1024
+~~~
+
+For long prompts try `--prefill 4096` if memory allows. These limits apply
+to the block, independently of `--max-context`. The loader tries to place
+the prompt workspace before the expert cache on Windows. The larger block
+needs more workspace. Check the startup line `H64 prefill before expert
+cache` for its size. A later `retrying expert cache without the H64 prefill
+reservation` warning means the reservation was released. If memory is
+tight or the cache is automatic or partial, the usual allocation and
+slot borrowing policy applies. Check throughput with the actual driver
+and other applications running. A full slot count alone does not establish
+physical VRAM residency under WDDM.
+
+On a 16 GB RX 9070 XT, the mixed pack with DFlash2 at width 8 could
+reserve a 2048-token block but could miss the 4096-token reservation.
+Try `--prefill 2048` with that combination and check the log. Different
+context limits, draft buffers or background applications can change the fit.
+
+## Large-block fallback and arithmetic
+
+For blocks above 4096 the exact reader keeps the earlier two-slot path.
 Gate/up and down occupy 4 MiB and 2 MiB per temporary FP16 slot.
 The H64 and mixed branches serialize these operations and their consumers
 on the same stream. Two slots keep the batch count positive and release
@@ -70,9 +112,9 @@ in FP32 for this table.
   round-to-nearest-even, unchanged operation order and the checked table.
   The build disables fast math and contraction for this target.
 
-## Small expert projections
+## Small expert projections in the two-slot reader
 
-On gfx1201 the two exact readers also use a single workgroup per
+On gfx1201 the two-slot readers use a single workgroup per
 16 × 16 output tile for groups of 1–32 tokens. Each wave computes one
 contiguous range of K with FP16 WMMA inputs and an FP32 accumulator.
 Gate/up uses eight ranges and down uses four. Their partial sums stay
@@ -112,11 +154,17 @@ to local model paths.
 & "$b/trellis_h64_grouped.exe"
 & "$b/trellis_h64_grouped.exe" --prefill-pack "$uniform"
 & "$b/trellis_h64_grouped.exe" --prefill-d275 "$mixed"
-cmake --build "$b" --target h64_gemm
+cmake --build "$b" --target h64_gemm h64_tile qwen4exp_h64_chunks_test
+& "$b/qwen4exp_h64_chunks_test.exe"
+& "$b/h64_tile.exe"
 & "$b/h64_gemm.exe" --bench
 ~~~
 
-The grouped test checks the original expansion and the compiled split
+The host test checks the 256-token reference partition, chunk tails and
+inverse mapping. The tile test compares packed projections, activation
+bits and layer outputs against the original expansion followed by GEMM.
+It covers H64 and Q4, mixed experts, queue boundaries and groups up to
+4096 rows. The grouped test checks the original expansion and the compiled split
 path bit for bit against the standalone decoder. The full-pack check
 for v7 samples eight experts from each of layers 3, 18 and 33. The v8
 test samples the first two experts of each precision tier in every layer
@@ -131,8 +179,14 @@ against CPU FP64. With `--bench` it also times ABBA runs with one
 weight matrix and a rotating set of 128 MiB. On Windows include the
 HIP SDK's `bin` directory in `PATH` for the runtime libraries.
 
+To compare complete FP32 log-probability rows on a real model, run
+`python tests/prefill/h64_parity.py bin/basalt.exe "$mixed"` from the
+Caldera root. Repeat with `"$uniform"`. This checks 1024 and 4096 against
+256 at 14 prompt lengths. Use `--reference` with an earlier executable to
+also check the old reader. Use `--slots 4096` to exercise expert transfers.
+
 See the [paired latency and quality measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md).
-The tested deployment uses one user, context 1,024, block 256 and FP16 KV.
+Those historical runs used one user, context 1,024, block 256 and FP16 KV.
 Changing the block size can change greedy outputs even with this option off.
 
 ## Interrupting a read
@@ -142,11 +196,15 @@ A partial read can otherwise return borrowed buffers while a layer is still
 using them. This fix also applies with both prefill options off.
 
 With the same HIP environment, run the following from the Caldera checkout
-to exercise this path on a mixed pack. Each test forces a loan, stops a
-688-token read after its first block and compares the next request against
+to exercise this path on a mixed pack. The first two commands force a loan, stop a
+688-token read after its first block and compare the next request against
 a fresh process. Stop other GPU jobs first.
 
 ~~~powershell
 python tests/prefill/cancel_reuse.py bin/basalt.exe "$mixed"
 python tests/prefill/cancel_reuse.py bin/basalt.exe "$mixed" --direct
+python tests/prefill/cancel_reuse.py bin/basalt.exe "$mixed" --prefill 1024 --full-cache
 ~~~
+
+The last command cancels a 2224-token read after its first block and allows
+the early workspace reservation. Omit `--full-cache` to force a loan.

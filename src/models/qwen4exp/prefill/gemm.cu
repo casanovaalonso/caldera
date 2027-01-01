@@ -2519,3 +2519,7 @@ void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_
 }
 
 }  // namespace basalt::prefill
+
+#if defined(BASALT_H64_PREFILL_EXACT) || defined(BASALT_H64_PREFILL_D275)
+#include "grouped_h64.cuh"
+#endif

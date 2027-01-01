@@ -1,6 +1,7 @@
 #pragma once
 
 #include "state.hpp"
+#include "h64_chunks.hpp"
 #include "layout.hpp"
 #include "stream_copy.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -34,7 +35,11 @@ struct Prefill::Run {
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
-    int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
+    int64_t chunk_len(int64_t at) const {
+        const int64_t len = std::min(at == 0 && head > 0 ? head : m.T, n - at);
+        // Keep a short final GEMM on the same reduction path as a 256-token read.
+        return h64_chunk_length(len, split_prompt);
+    }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
     Prefill& owner;
@@ -56,9 +61,11 @@ struct Prefill::Run {
     // the first stage embeds the tokens; a later one reads the previous stage's rows (handed on, or in its own buffers)
     const bool rows_in_place = owner.rows_in_place_;
     const bool first_stage = owner.hand_in_ == nullptr && !rows_in_place;
-    const bool single_chunk = first_stage ? n <= m.T : owner.single_chunk_;
     // the first chunk may be shorter (head_chunk_); the rest are m.T long
     const int64_t head = first_stage && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
+    const bool split_prompt = m.h64_exact && first_stage && !owner.next_ && !head &&
+                              m.T > 256 && m.T <= 4096 && m.T % 256 == 0;
+    const bool single_chunk = first_stage ? n <= chunk_len(0) : owner.single_chunk_;
     const cudaStream_t cs = (cudaStream_t) m.cs;
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)

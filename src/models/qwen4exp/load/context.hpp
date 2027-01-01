@@ -1,4 +1,5 @@
 #pragma once
+#include "../prefill/h64_workspace.hpp"
 
 #include "basalt/core/loader.hpp"
 #include "basalt/model/stage_tuner.hpp"
@@ -82,6 +83,7 @@ struct Context {
     const bool* mtp_on = nullptr;
     basalt::core::Dflash2Drafter* dflash2 = nullptr;
     const bool* df_on = nullptr;
+    basalt::prefill::H64Workspace prompt_workspace{};
     uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory
     basalt::core::DmtpDrafter* dmtp = nullptr;
