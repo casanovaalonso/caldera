@@ -68,6 +68,11 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
+    /// One expert projection, ldy = N and beta = 0. Exact H64 readers use
+    /// the same FP32 split reduction in LDS for small groups on gfx1201.
+    void f16_expert(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                    bool h64_exact);
+
     /// Up to 4 FP16 GEMMs sharing (N, K), beta = 0, ldy = N. On gfx11, packs compatible items into grouped WMMA launches.
     struct F16GroupItem {
         const uint16_t* X;

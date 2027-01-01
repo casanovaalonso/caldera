@@ -70,6 +70,37 @@ in FP32 for this table.
   round-to-nearest-even, unchanged operation order and the checked table.
   The build disables fast math and contraction for this target.
 
+## Small expert projections
+
+On gfx1201 the two exact readers also use a single workgroup per
+16 × 16 output tile for groups of 1–32 tokens. Each wave computes one
+contiguous range of K with FP16 WMMA inputs and an FP32 accumulator.
+Gate/up uses eight ranges and down uses four. Their partial sums stay
+in shared memory (8 KiB and 4 KiB per workgroup respectively). After
+one barrier, the waves add them in the same order as the generic
+split-K reducer and write the final rows directly.
+
+This removes two reduction launches per eligible expert. Expansion,
+SwiGLU, routing and decode stay unchanged. Larger groups, unaligned
+inputs and other layouts retain the generic path. The workspace check
+ensures the generic path would have chosen the same split.
+
+On one RX 9070 XT (Windows, HIP 7.2.1), a replay with one layer in
+VRAM at a time measured the following mean times per layer and block.
+Each layer used two 256-token BF16 calibration captures with fixed
+routes. Each ABBA interval timed six runs through stream completion.
+
+| Pack | Generic | Shared reduction | Time saved |
+|---|---:|---:|---:|
+| Uniform 2.25 | 5.794 ms | 4.762 ms | 17.8% |
+| Mixed 2.75 | 5.384 ms | 4.377 ms | 18.7% |
+
+The replay covers expansion, both projections and SwiGLU. All 80 windows
+per pack matched bitwise. It excludes transfers, attention, routing and
+other model work. A separate short end-to-end run with 3,072 of 10,240
+experts cached on a busy card showed no clear improvement. Full-residency
+end-to-end performance remains unmeasured for this change.
+
 ## Verify on the GPU
 
 From the Pumita build shell, use real hardware and enable the corresponding
@@ -81,6 +112,8 @@ to local model paths.
 & "$b/trellis_h64_grouped.exe"
 & "$b/trellis_h64_grouped.exe" --prefill-pack "$uniform"
 & "$b/trellis_h64_grouped.exe" --prefill-d275 "$mixed"
+cmake --build "$b" --target h64_gemm
+& "$b/h64_gemm.exe" --bench
 ~~~
 
 The grouped test checks the original expansion and the compiled split
@@ -90,6 +123,13 @@ test samples the first two experts of each precision tier in every layer
 and uses a CPU reference for Q4. Append `--bench` to the v8 check to time
 repeated expansions of one expert per tier from layer 18. Cache reuse in
 this microbenchmark differs from processing a prompt.
+
+The GEMM test calls the engine's generic and optimized projections at
+every group size from 1 to 32. It rotates the same tokens across both
+tiles, checks FP32 output bits and guard regions, and reports errors
+against CPU FP64. With `--bench` it also times ABBA runs with one
+weight matrix and a rotating set of 128 MiB. On Windows include the
+HIP SDK's `bin` directory in `PATH` for the runtime libraries.
 
 See the [paired latency and quality measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md).
 The tested deployment uses one user, context 1,024, block 256 and FP16 KV.

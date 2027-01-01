@@ -6,6 +6,7 @@
 #include <basalt/kernels/trellis_h64.hpp>
 #include <basalt/ggml/ggml.h>
 #include <basalt/kernels/cpu/native_expert.hpp>
+#include <basalt/kernels/cpu/trellis_h64.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -109,6 +110,20 @@ void compare(const char* label, const std::vector<float>& expected, const std::v
     if (!total) local.report(label);
 }
 
+// Independently check all lanes, both halves and both ends of each
+// projection against the scalar FP64 transform, including the row layout.
+template<unsigned width>
+void check_scalar_rows(const uint8_t* src, const uint16_t* out, int projection) {
+    constexpr unsigned rows = matrix / width;
+    for (unsigned r : {0u, rows / 2, rows - 1}) {
+        float row[width];
+        cpu::h64_decode_row_scalar(src + r * (width / 64) * 18, row);
+        const unsigned offset = projection == 2 ? 2 * matrix + r * width : (2 * r + projection) * width;
+        for (unsigned c = 0; c < width; ++c)
+            require(out[offset + c] == ggml_fp32_to_fp16(row[c]), "prefill row differs from scalar FP64");
+    }
+}
+
 // Compare the native prompt layouts to the standalone decoder, whose FP32
 // weights are checked bitwise against the serial CPU decoder in trellis_h64_parity.
 struct Prefill {
@@ -141,7 +156,13 @@ void Prefill::verify(const uint8_t* blob, int expert, const uint8_t* host, bool 
     check(trellis_h64::dequant_gu_f16(blob, blob + stride, ff, hidden, fp16.p, nullptr, true));
     check(trellis_h64::dequant_down_f16(blob + 2 * stride, matrix, fp16.p + 2 * matrix, nullptr, true));
     fp16.read(split.data());
-    require(split == actual, "exact H64 prefill disagrees with FP64 expansion");
+    if (split != actual) {
+        const auto first = std::mismatch(split.begin(), split.end(), actual.begin());
+        std::fprintf(stderr, "expert=%d index=%zu split=%04x FP64=%04x gu_q4=%d down_q4=%d\n",
+                     expert, size_t(first.first - split.begin()), unsigned(*first.first), unsigned(*first.second),
+                     int(gu_q4), int(down_q4));
+        require(false, "exact H64 prefill disagrees with FP64 expansion");
+    }
 #endif
     for (int m = 0; m < 3; ++m) {
         const int width = m == 2 ? ff : hidden;
@@ -158,6 +179,10 @@ void Prefill::verify(const uint8_t* blob, int expert, const uint8_t* host, bool 
             check(trellis_h64::decode(blob + m * stride, table.p, matrix / width, width,
                                        decoded.p, invalid.p, nullptr));
             decoded.read(ref.data());
+            if (host) {
+                if (m == 2) check_scalar_rows<ff>(host + m * stride, actual.data(), m);
+                else check_scalar_rows<hidden>(host + m * stride, actual.data(), m);
+            }
         }
         for (int i = 0; i < matrix; ++i) {
             const int j = m == 2 ? 2 * matrix + i : (2 * (i / width) + m) * width + i % width;
@@ -509,7 +534,7 @@ int main(int argc, char** argv) {
                                                  blob.data(), blob.size(), err))
                     require(false, err.c_str());
                 weights.upload(blob.data());
-                prompt.verify(weights.p, layer * 256 + expert);
+                prompt.verify(weights.p, layer * 256 + expert, blob.data());
             }
         }
         std::printf("PASS split=on real experts=24 prompt bitwise_fp16=%d\n", 24 * 3 * matrix);
@@ -910,7 +935,7 @@ int main(int argc, char** argv) {
             "single-entry output changed");
     require(std::equal(actual.begin() + hidden, actual.end(), empty.begin() + hidden),
             "single-entry launch overwrote other destinations");
-    Prefill().verify(weights.p, 0);
+    Prefill().verify(weights.p, 0, blobs.data());
 #ifdef BASALT_H64_PREFILL_EXACT
     // Exercise every supported scale, including half subnormals and exponent transitions.
     auto probe = blobs;
@@ -920,7 +945,7 @@ int main(int argc, char** argv) {
         probe[18 * block + 1] = static_cast<uint8_t>(bits >> 8);
     }
     weights.upload(probe.data());
-    Prefill().verify(weights.p, 0);
+    Prefill().verify(weights.p, 0, probe.data());
     weights.upload(blobs.data());
 #endif
     std::printf("prompt bitwise_fp16=%d\n", 3 * matrix);

@@ -922,6 +922,61 @@ wmma_splitk_reduce_kernel(const float* __restrict__ part, float* __restrict__ Y,
     }
 }
 
+#if defined(BASALT_H64_PREFILL_EXACT) || defined(BASALT_H64_PREFILL_D275)
+// H64 experts with T <= 32. One wave owns exactly the same contiguous K
+// range as one block of the generic split-K kernel. Each fragment is used
+// once, so load it directly into registers and reserve LDS for reduction.
+template <int N, int K, int SK>
+__device__ __forceinline__ void h64_splitk_stage(const uint16_t* __restrict__ X,
+                                                const uint16_t* __restrict__ W,
+                                                float* __restrict__ Y, int T) {
+#if defined(__gfx1201__)
+    static_assert((N == 1024 && K == 2048 && SK == 8) || (N == 2048 && K == 512 && SK == 4));
+    using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
+    using v8f32 = float __attribute__((ext_vector_type(8)));
+    __shared__ float part[SK][8][32];
+    const int lane = threadIdx.x & 31, split = threadIdx.x >> 5;
+    const int row = lane & 15, hi = lane >> 4;
+    const int col = 16 * blockIdx.x + row;
+    const int token = 16 * blockIdx.y + row;
+    const int k0 = split * (K / SK) + hi * 8;
+    v8f32 acc{};
+#pragma unroll 4
+    for (int k = 0; k < K / SK; k += 16) {
+        const v8f16 a = token < T ? *reinterpret_cast<const v8f16*>(X + token * K + k0 + k) : v8f16{};
+        const v8f16 b = *reinterpret_cast<const v8f16*>(W + col * K + k0 + k);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, acc);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[split][i][lane] = acc[i];
+    __syncthreads();
+
+    // Every wave now owns one or two fragment rows. Lane stays contiguous
+    // in LDS for both phases. Match the FP32 addition order of the generic
+    // reduction exactly, including the initial addition to +0.
+#pragma unroll
+    for (int i = 0; i < 8; i += SK) {
+        const int r = split + i;
+        const int t = 16 * blockIdx.y + hi * 8 + r;
+        if (t < T) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int s = 0; s < SK; ++s) sum += part[s][r][lane];
+            Y[t * N + col] = sum;
+        }
+    }
+#else
+    (void) X; (void) W; (void) Y; (void) T;
+#endif
+}
+
+template <int N, int K, int SK>
+__global__ void __launch_bounds__(SK * 32)
+h64_splitk_kernel(const uint16_t* X, const uint16_t* W, float* Y, int T) {
+    h64_splitk_stage<N, K, SK>(X, W, Y, T);
+}
+#endif
+
 bool hip_is_gfx12(int dev);
 
 template <bool IsBF16>
@@ -1893,6 +1948,29 @@ const uint16_t* Gemm::bf16_rows(const uint16_t* W, int64_t N, int64_t K) {
     if (v.rows != N || v.cols != K || scratch_ == nullptr || N * K > scratch_elems_) return nullptr;
     basalt::kernels::hc8_dequant_bf16(v, 0, N, scratch_, stream_);
     return scratch_;
+}
+
+void Gemm::f16_expert(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                      bool h64_exact) {
+#if defined(BASALT_H64_PREFILL_EXACT) || defined(BASALT_H64_PREFILL_D275)
+    // The exact H64 build targets gfx1201 alone. Preserve the generic split
+    // choice even if a future workspace layout cannot fit the old partials.
+    const bool gu = N == 1024 && K == 2048;
+    const bool down = N == 2048 && K == 512;
+    if (h64_exact && T > 0 && T <= 32 && (gu || down) && hip_is_gfx12(device_) &&
+        ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
+        workspace_ && ws_bytes_ >= (size_t) T * N * (gu ? 8 : 4) * sizeof(float)) {
+        const cudaStream_t s = (cudaStream_t) stream_;
+        if (gu)
+            h64_splitk_kernel<1024, 2048, 8><<<dim3(64, (T + 15) / 16), 256, 0, s>>>(X, W, Y, (int) T);
+        else
+            h64_splitk_kernel<2048, 512, 4><<<dim3(128, (T + 15) / 16), 128, 0, s>>>(X, W, Y, (int) T);
+        return;
+    }
+#else
+    (void) h64_exact;
+#endif
+    f16(X, W, Y, T, N, K);
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
