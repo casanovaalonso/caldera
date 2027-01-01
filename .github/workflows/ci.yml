@@ -82,7 +82,7 @@ jobs:
           & $py -I -m pip install --no-cache-dir setuptools==80.10.1 wheel
           & $py -I -m pip install --no-cache-dir --no-deps --no-build-isolation --require-hashes -r pumita-ci/requirements/h64-rocm721-win.lock
           & $py -B -m rocm_sdk init
-      - name: Build reader and parity targets, check imports and run five CPU tests
+      - name: Build reader and parity targets, check imports and run CPU tests
         run: |
           $ErrorActionPreference = 'Stop'
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -99,6 +99,9 @@ jobs:
           foreach ($test in 'expert_layout_test','trellis_h64_cpu','trellis_h64_mode','qwen4exp_mapped_picks_test','qwen4exp_pin_plan_test') {
             if (!$log.Contains("Testing: $test`n") -and !$log.Contains("Testing: $test`r`n")) { throw "Missing CPU test $test" }
           }
+          cmake --build build-hip --target qwen4exp_h64_chunks_test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build-hip -R '^qwen4exp_h64_chunks_test$' --no-tests=error --output-on-failure
 
   ci-ok:
     if: always()

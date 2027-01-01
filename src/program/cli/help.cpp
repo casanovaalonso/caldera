@@ -182,6 +182,8 @@ void usage() {
                  "                       exceed 1.5 MiB, such as NVFP4), within\n"
                  "                       what the expert cache can lend (with --resident-experts the lent slots the\n"
                  "                       RAM copy backs, else 8192); auto:N (8192, 16384, 32768) sets the ceiling\n"
+                 "                       Single-user Qwen4 packed H64: auto uses up to 4096 based on available VRAM,\n"
+                 "                       context, expert cache and active drafter. An explicit size overrides auto.\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --dump-mixed PATH    write the post-attention residual (n_embd, f32)\n"
                  "  --stage-timing       per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\n"

@@ -151,6 +151,11 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
+    const bool solo_prompt = o.serve && o.batch <= 1 && pf_borrow && !multi_gpu && o.peer_device < 1 && !profile.empty();
+    const bool h64_auto = solo_prompt && o.prefill_auto && o.prefill_auto_fit &&
+                          basalt::prefill::h64_direct_workspace(basalt::prefill::kH64MaxChunk);
+    if (h64_auto) o.prefill_chunk = o.prefill_auto_max = basalt::prefill::h64_auto_limit(o.max_context);
+    uint64_t auto_late = 0;
     int budget_device = -1;
     if (basalt::platform::kHasLocalGpuBudget && !basalt::core::current_device_integrated()) {
         if (cudaGetDevice(&budget_device) != cudaSuccess) {
@@ -287,7 +292,8 @@ int cache_size(Context& context) {
                 const size_t fit = ranked_fill(pf.profile_blobs, 0, pf.cache_room);
                 const bool experts_fit = !pf.profile_blobs.empty() && blob_sum(pf.profile_blobs, 0, fit) >= expert_total_bytes;
                 const int64_t max_chunk = max_auto_prefill_chunk(o.gpus.cards.size(), experts_fit, stq_dequant, ex_lay.max_blob);
-                const int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+                const int64_t ceiling = h64_auto ? o.prefill_auto_max :
+                    std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
                 const int64_t cap_chunk = std::min<int64_t>(ceiling, max_chunk);
                 const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, ss, cap_chunk);
                 pf.loan_slot_cap = (int64_t) ((need + cache_slot_bytes - 1) / cache_slot_bytes);
@@ -340,6 +346,7 @@ int cache_size(Context& context) {
         }
         o.first_request_bytes = first_b;
         late_b += first_b + extra_pin_b;
+        auto_late = (uint64_t) (draft_bind + late_b);
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -527,33 +534,63 @@ int cache_size(Context& context) {
         // graph spun on a host flag would never finish.  So the slots are zeroed and the free figure read again; while
         // it is short of the reserve the cache is reopened smaller.
         xcache.set_allow_overcommit(!auto_cache);
-        if (o.serve && o.batch <= 1 && pf_borrow && !multi_gpu && o.peer_device < 1 && !auto_cache &&
-            !o.no_capture && !o.no_pool && !o.vram_elastic && kv_floor <= 0 && !profile.empty() &&
-            o.expert_cache == g.n_layers * g.n_expert && !o.prefill_auto &&
-            basalt::prefill::h64_direct_workspace(o.prefill_chunk) && !basalt::core::exp_flag("beside_loan")) {
-            const uint64_t bytes = basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk);
-            const int rows = basalt::kernels::verify_window_rows(o.batch, o.spec);
-            uint64_t keep = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
-            keep += draft_bytes() + serve::kStartRuntimeBytes + serve::kPromptLateBytes +
-                    serve::kSoloGraphBytes * (slot0_is_solo ? 2 : 1) + serve::kHistSlots * sizeof(int32_t) +
-                    basalt::kernels::sampler_wide_bytes((int) n_vocab) + window_b(rows);
-            if (*context.mtp_on) keep += serve::kDraftGraphBytes;
-            if (o.prompt_cache > 0) keep += basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;
-            keep = std::max<uint64_t>(keep, (std::max<int64_t>(0, o.vram_reserve_mib) + 384) << 20);
-            if (!sized_slots.empty()) keep += basalt::core::ExpertCache::kReadPast;
-            size_t free = 0, total = 0;
-            if (basalt::core::gpu_mem_info(&free, &total) == cudaSuccess && bytes &&
-                free >= bytes + keep + cache_bytes() && cudaMalloc(&scratch.data, bytes) == cudaSuccess) {
-                context.prompt_workspace = {scratch.data, bytes};
-                basalt::log::info("basalt generate", "H64 prefill before expert cache: %llu MiB",
-                                  (unsigned long long) (bytes >> 20));
-            } else {
-                (void) cudaGetLastError();
+        const bool fixed_h64 = solo_prompt && !o.prefill_auto && o.prefill_chunk >= 512 &&
+                               basalt::platform::kHasLocalGpuBudget && basalt::prefill::h64_direct_workspace(o.prefill_chunk);
+        uint64_t prompt_late = auto_late;
+        const auto reserve_prompt = [&](int64_t limit) -> int64_t {
+            if (!limit || (!h64_auto && !fixed_h64) || o.no_capture || o.no_pool || o.vram_elastic || kv_floor > 0 ||
+                o.expert_cache != g.n_layers * g.n_expert || basalt::core::exp_flag("beside_loan")) return 0;
+            // The sizes above include the actual pack, KV context, active
+            // draft head, verifier and pinned mappings. With a fixed cache
+            // only the solo server's late allocations need to be priced here.
+            if (!auto_cache) {
+                const int rows = basalt::kernels::verify_window_rows(o.batch, o.spec);
+                prompt_late = draft_bytes() + serve::kStartRuntimeBytes + serve::kPromptLateBytes +
+                              serve::kSoloGraphBytes * (slot0_is_solo ? 2 : 1) + serve::kHistSlots * sizeof(int32_t) +
+                              basalt::kernels::sampler_wide_bytes((int) n_vocab) + window_b(rows);
+                if (*context.mtp_on) prompt_late += serve::kDraftGraphBytes;
+                if (o.prompt_cache > 0)
+                    prompt_late += basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;
             }
-        }
+            const uint64_t keep = ((uint64_t) std::max(0, o.vram_reserve_mib) << 20) +
+                                  std::max<uint64_t>(prompt_late, 384ull << 20);
+            const uint64_t cache = cache_bytes() + (sized_slots.empty() ? 0 : basalt::core::ExpertCache::kReadPast);
+            size_t free = 0, total = 0;
+            if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return 0;
+            }
+            return basalt::prefill::h64_reserve_chunk(limit, h64_auto, free, cache, keep,
+                [&](int64_t n) { return basalt::prefill::Prefill::bytes_needed(g, ss, n); },
+                [&](uint64_t bytes) {
+                    void* data = nullptr;
+                    if (cudaMalloc(&data, bytes) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                    scratch.data = data;
+                    context.prompt_workspace = {data, bytes};
+                    return true;
+                });
+        };
+        int64_t reserved_chunk = reserve_prompt(o.prefill_chunk);
+        const auto reduce_prompt = [&]() {
+            xcache.close();
+            (void) cudaFree(scratch.data);
+            scratch.data = nullptr;
+            context.prompt_workspace = {};
+            (void) cudaGetLastError();
+            reserved_chunk = h64_auto ? reserve_prompt(basalt::prefill::h64_smaller_chunk(reserved_chunk)) : 0;
+            if (reserved_chunk)
+                basalt::log::warn("basalt generate", "retrying expert cache with a smaller H64 prefill (%lld tokens)",
+                                  (long long) reserved_chunk);
+            else
+                basalt::log::warn("basalt generate", "retrying expert cache without the H64 prefill reservation");
+        };
         int failed = 0;
         int zero_reads = 0;
-        for (int attempt = 0;; ++attempt) {
+        int shrinks = 0;
+        for (;;) {
             bool ok = false;
             {
                 ok = sized_slots.empty()
@@ -561,11 +598,7 @@ int cache_size(Context& context) {
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
             }
             if (!ok && scratch.data) {
-                basalt::log::warn("basalt generate", "retrying expert cache without the H64 prefill reservation");
-                (void) cudaFree(scratch.data);
-                scratch.data = nullptr;
-                context.prompt_workspace = {};
-                (void) cudaGetLastError();
+                reduce_prompt();
                 err.clear();
                 continue;
             }
@@ -582,21 +615,30 @@ int cache_size(Context& context) {
                 }
                 return fatal_start_error(err);
             }
-            if (!auto_cache || attempt - failed >= 6) break;
-            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
-            cudaDeviceSynchronize();
+            if ((!auto_cache && !(h64_auto && scratch.data)) || shrinks >= 6) break;
+            // open() has already zeroed the cache. Synchronize before
+            // checking residency, also for auto prefill with a fixed cache.
+            if (auto_cache) (void) cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+            (void) cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
             basalt::core::gpu_mem_info(&free_b, &total_b);
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
+            const int64_t floor = scratch.data ? want + (int64_t) prompt_late : want - (64ll << 20);
             // Give free-memory accounting time to settle before giving back resident expert slots.
-            for (int settle = 0; settle < 3 && (int64_t) free_b < want - (64ll << 20); ++settle) {
+            for (int settle = 0; settle < 3 && (int64_t) free_b < floor; ++settle) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
                 size_t fb2 = 0, tb2 = 0;
                 basalt::core::gpu_mem_info(&fb2, &tb2);
                 if (fb2 > free_b) free_b = fb2;
                 else if (settle > 0) break;
             }
-            if ((int64_t) free_b >= want - (64ll << 20)) break;
+            if ((int64_t) free_b >= floor) break;
+            if (scratch.data) {
+                // Preserve the expert set if the driver charged more than
+                // expected once its pages were touched.
+                reduce_prompt();
+                continue;
+            }
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (the free figure read before the allocation can run high), later ones a quarter
             int64_t give = want - (int64_t) free_b + (64ll << 20);
@@ -609,7 +651,18 @@ int cache_size(Context& context) {
             cudaDeviceSynchronize();
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             if (!shrink_to(keep_bytes)) break;
+            ++shrinks;
         }
+        if (reserved_chunk) {
+            if (h64_auto) o.prefill_chunk = o.prefill_auto_max = reserved_chunk;
+            basalt::log::info("basalt generate", "H64 prefill before expert cache: %llu MiB",
+                              (unsigned long long) (context.prompt_workspace.bytes >> 20));
+        }
+        if (h64_auto)
+            basalt::log::info("basalt generate", "H64 prefill auto: cap %lld, drafter %s, %s",
+                              (long long) o.prefill_auto_max,
+                              *context.dm_on ? "DMTP" : *context.df_on ? "DFlash2" : *context.mtp_on ? "MTP" : "off",
+                              reserved_chunk ? "reserved workspace" : "cache loan planner");
         if (failed > 0 && o.expert_cache > 0)
             basalt::log::warn("basalt generate", "expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM",

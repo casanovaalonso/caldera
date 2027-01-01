@@ -1,5 +1,6 @@
 // Host-only check of the split-K choice for each routed row against separate 256-token reads.
 #include "models/qwen4exp/prefill/h64_chunks.hpp"
+#include "models/qwen4exp/prefill/h64_workspace.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -45,6 +46,50 @@ static bool check_routes(const std::vector<int>& counts) {
         CHECK(h64_segments(nullptr, rows, false, gu, [&](int first, int size, int sk) {
             return first == 0 && size == rows && sk == expected(rows);
         }));
+    }
+    return true;
+}
+
+static bool check_workspace() {
+    using basalt::prefill::h64_auto_limit;
+    using basalt::prefill::h64_reserve_chunk;
+    CHECK(h64_auto_limit(127) == 256);
+    CHECK(h64_auto_limit(1024) == 1024);
+    CHECK(h64_auto_limit(3100) == 3072);
+    CHECK(h64_auto_limit(65536) == 4096);
+    CHECK(basalt::prefill::h64_smaller_chunk(3072) == 2048);
+    CHECK(basalt::prefill::h64_smaller_chunk(2048) == 1024);
+    CHECK(basalt::prefill::h64_smaller_chunk(256) == 0);
+
+    // Illustrative sizes in MiB. The same headroom fits a larger block on
+    // a smaller pack. A drafter or a larger operator reserve costs room.
+    const auto bytes = [](int64_t n) -> uint64_t { return 128 + n / 4; };
+    const auto accept = [](uint64_t) { return true; };
+    CHECK(h64_reserve_chunk(4096, true, 12000, 9512, 1536, bytes, accept) == 3072);
+    CHECK(h64_reserve_chunk(4096, true, 12000, 8000, 1536, bytes, accept) == 4096);
+    CHECK(h64_reserve_chunk(4096, true, 12000, 9512, 1336, bytes, accept) == 4096);
+    CHECK(h64_reserve_chunk(4096, true, 12000, 9512, 1337, bytes, accept) == 3840);
+    CHECK(h64_reserve_chunk(4096, true, 12000, 9512, 1848, bytes, accept) == 2048);
+    CHECK(h64_reserve_chunk(4096, false, 12000, 9512, 1337, bytes, accept) == 0);
+    CHECK(h64_reserve_chunk(3072, true, 12000, 8000, 1536, bytes, accept) == 3072);
+    CHECK(h64_reserve_chunk(3072, false, 12000, 8000, 1536, bytes, accept) == 3072);
+    int allocations = 0;
+    const auto refuse = [&](uint64_t) { ++allocations; return false; };
+    CHECK(h64_reserve_chunk(4096, true, 100, 101, 100, bytes, refuse) == 0);
+    CHECK(h64_reserve_chunk(4096, true, 100, 90, 20, bytes, refuse) == 0);
+    CHECK(h64_reserve_chunk(4096, true, 291, 80, 20, bytes, refuse) == 0);
+    CHECK(allocations == 0);
+    CHECK(h64_reserve_chunk(4096, true, 292, 80, 20, bytes, accept) == 256);
+    CHECK(h64_reserve_chunk(4096, true, 1800, 80, 20, bytes, refuse) == 0);
+    CHECK(allocations == 5);
+    allocations = 0;
+    const auto retry = [&](uint64_t) { return ++allocations == 2; };
+    CHECK(h64_reserve_chunk(1024, true, 1800, 80, 20, bytes, retry) == 512);
+    CHECK(allocations == 2);
+    for (uint64_t room = 0; room <= 1200; ++room) {
+        const auto n = h64_reserve_chunk(4096, true, room, 0, 0, bytes, accept);
+        CHECK(!n || (n % 256 == 0 && n <= 4096 && bytes(n) <= room));
+        CHECK(n == 4096 || bytes(n + 256) > room);
     }
     return true;
 }
@@ -125,7 +170,7 @@ static bool check_inverse_route(int length) {
 }
 
 int main() {
-    if (!check_chunks() || !check_stop()) return 1;
+    if (!check_workspace() || !check_chunks() || !check_stop()) return 1;
     for (int n : {1, 255, 256, 257, 512, 768, 1024, 1025, 2048, 4095, 4096})
         if (!check_inverse_route(n)) return 1;
     if (!check_routes({1}) || !check_routes({32, 32, 32, 32}) ||

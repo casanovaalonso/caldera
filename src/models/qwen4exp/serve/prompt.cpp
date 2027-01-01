@@ -176,7 +176,7 @@ int Engine::init_prompt() {
             borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
             borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
         } else if (o.prefill_auto) {
-            o.prefill_chunk = 1024;   // nothing lendable: small buffers of its own
+            o.prefill_chunk = std::min<int64_t>(1024, auto_ceiling);   // nothing lendable: small buffers of its own
         } else if (pf_parts.size() > 1) {
             // An explicit chunk no stage can lend in full.  main falls back to the prompt path's own buffers
             // here and so do we, rather than refusing to start - but say what every stage has, because a split
@@ -191,7 +191,7 @@ int Engine::init_prompt() {
                              (long long) part_slots(p, o.prefill_chunk));
         }
     } else if (o.prefill_auto && d_res == nullptr) {
-        o.prefill_chunk = 1024;   // no expert cache at all: small buffers of its own
+        o.prefill_chunk = std::min<int64_t>(1024, auto_ceiling);   // no expert cache at all: small buffers of its own
     }
     any_loan = borrow != nullptr;
     for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;

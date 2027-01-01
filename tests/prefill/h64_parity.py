@@ -13,11 +13,17 @@ VOCAB = 248320
 LENGTHS = (255, 256, 257, 511, 512, 513, 768, 1023, 1024, 1025, 2048, 4095, 4096, 4097)
 
 
-def wait_for(proc, name):
+def wait_for(proc, name, *, max_chunk=None):
+    last = 0
     for line in proc.stdout:
         fields = line.split()
         if fields and fields[0] == "ERR":
             raise RuntimeError(line.strip())
+        if max_chunk and fields and fields[0] == "PP":
+            at = int(fields[1])
+            if at - last > max_chunk:
+                raise RuntimeError(f"prompt advanced by {at - last} tokens, limit {max_chunk}")
+            last = at
         if fields and fields[0] == name:
             return fields
     raise RuntimeError(f"server exited before {name}")
@@ -26,10 +32,13 @@ def wait_for(proc, name):
 def read(engine, model, chunk, slots, ids, path):
     command = [str(engine.resolve()), "--serve", "--model", str(model.resolve()), "--gpu", "0",
                "--expert-profile", str(ROOT / "data/profiles/qwen4exp-40x256.prof"),
-               "--max-context", "4608", "--prefill", str(chunk), "--prompt-cache", "0",
+               "--max-context", "4608", "--prompt-cache", "0",
                "--spec", "0", "--suffix-draft", "0", "--ple-io", "direct", "--kv", "fp16",
                "--eos-ids", "248044,248046", "--mmap-experts", "--expert-cache", str(slots),
                "--adapt-every", "0", "--adapt-swaps", "0", "--ppl-out", str(path)]
+    if chunk is not None:
+        command.extend(["--prefill", str(chunk)])
+    max_chunk = chunk if isinstance(chunk, int) else 4096
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8") as proc:
         timer = threading.Timer(600, proc.kill)
@@ -41,7 +50,7 @@ def read(engine, model, chunk, slots, ids, path):
                 # The last input goes through decode. Append one dummy score target.
                 seq = ",".join(ids[:n + 1])
                 print(f"GEN 1 score={n} score_top=0 ppl_t=16 {seq},0", file=proc.stdin, flush=True)
-                done = wait_for(proc, "DONE")
+                done = wait_for(proc, "DONE", max_chunk=max_chunk)
                 if done[1:3] != ["1", str(n + 1)] or done[8] != "0":
                     raise RuntimeError(f"unexpected score count or reuse at {n}: {done}")
             print("QUIT", file=proc.stdin, flush=True)
@@ -78,7 +87,7 @@ def main():
         raise RuntimeError("short Qwen4 benchmark fixture")
     with tempfile.TemporaryDirectory() as tmp:
         control = read(args.reference or args.engine, args.model, 256, args.slots, ids, Path(tmp) / "256.bin")
-        for chunk in (1024, 4096):
+        for chunk in (1024, 4096, None, "auto"):
             actual = read(args.engine, args.model, chunk, args.slots, ids, Path(tmp) / f"{chunk}.bin")
             for n, x, y in zip(LENGTHS, control, actual):
                 if x != y:

@@ -403,7 +403,7 @@ struct DqPlan {
 static DqPlan dq_plan([[maybe_unused]] size_t tokens) {
 #ifdef BASALT_H64_PREFILL_D275
     if (is_d275_layout(basalt::kernels::cpu::expert_layout()))
-        return tokens <= 4096 ? DqPlan{0, true} : DqPlan{2, true, true};
+        return tokens <= kH64MaxChunk ? DqPlan{0, true} : DqPlan{2, true, true};
 #endif
 #ifdef BASALT_H64_PREFILL_EXACT
     const auto& layout = basalt::kernels::cpu::expert_layout();
@@ -412,7 +412,7 @@ static DqPlan dq_plan([[maybe_unused]] size_t tokens) {
         layout.expert_d_type.empty() && std::all_of(layout.fmt.begin(), layout.fmt.end(), [](const auto& f) {
             return f.n_embd == 2048 && f.n_ff == 512 && f.gu_type == basalt::kernels::kTrellisH64 &&
                    f.up_type == f.gu_type && f.d_type == f.gu_type;
-        })) return {tokens <= 4096 ? 0 : 2, true};
+        })) return {tokens <= kH64MaxChunk ? 0 : 2, true};
 #endif
     int dev = 0;
     cudaDeviceProp prop{};
@@ -425,8 +425,8 @@ static DqPlan dq_plan([[maybe_unused]] size_t tokens) {
 }
 
 bool h64_direct_workspace(int64_t chunk) {
-#if defined(_WIN32) && (defined(BASALT_H64_PREFILL_EXACT) || defined(BASALT_H64_PREFILL_D275))
-    return chunk >= 512 && chunk <= 4096 && chunk % 256 == 0 && dq_plan(chunk).slots == 0;
+#if defined(BASALT_H64_PREFILL_EXACT) || defined(BASALT_H64_PREFILL_D275)
+    return chunk >= 256 && chunk <= kH64MaxChunk && chunk % 256 == 0 && dq_plan(chunk).slots == 0;
 #else
     (void) chunk;
     return false;

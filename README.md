@@ -14,7 +14,8 @@ and exposes Caldera's chat interface and OpenAI-compatible API.
 Each pull request and push to main runs [ci](.github/workflows/ci.yml).
 Linux checks the server, tools, converters and migrations. Windows x64
 builds the gfx1201 Qwen4 reader with the pinned Pumita H64 table and
-ROCm 7.2.1, checks the executable imports and runs five CPU tests.
+ROCm 7.2.1, checks the executable imports and runs six CPU tests,
+including the H64 chunk and workspace planner.
 The hosted runner compiles GPU parity tests. Running them or measuring
 throughput requires a Radeon. No model download is needed for CI.
 
@@ -41,7 +42,8 @@ A generic build without the H64 table cannot load these files.
 ## Run the Pumita packs
 
 Choose one complete file from the [download and launch guide](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md).
-Use one user, context 1,024, `--prefill 256`, FP16 KV and `--ple-io direct`.
+Use one user, FP16 KV and `--ple-io direct`. Leave `--prefill` unset for
+automatic sizing with the packed reader.
 The original files above remain supported. The measurements below use
 the rebuilt files in `mtp/`.
 
@@ -55,8 +57,11 @@ the rebuilt files in `mtp/`.
 build switches. The uniform switch above targets 2.25. For the 2.75 pack
 use `-DBASALT_H64_PREFILL_D275=ON`. Both default to OFF. With the matching
 switch, the expert kernels consume packed weights directly for blocks up to
-4096 tokens. Start with `--prefill 1024`. For longer prompts and enough VRAM,
-try `--prefill 4096`. See [memory, placement and the 256-token
+4096 tokens. To enable both packs in the Pumita build script, pass
+`--exact-prefill --d275-prefill`. On one GPU the server chooses a block
+limit from the context, available VRAM, expert cache and active drafter.
+Remove `--prefill 256` from older launch commands to use this default.
+See [memory, placement and the 256-token
 reference](docs/model-file/trellis-h64-prefill.md#packed-expert-projections).
 
 The latency figures below describe the earlier two-slot reader at block 256.
@@ -112,7 +117,7 @@ $python = (Resolve-Path ../pumita/.venv/Scripts/python.exe).Path
 $model = (Resolve-Path ../pumita/weights/Qwen4-35B-A3B-Pumita-2.75bpw.basalt).Path
 $experts = (Resolve-Path data/profiles/qwen4exp-40x256.prof).Path
 $env:HIP_VISIBLE_DEVICES = '0' # Replace with the physical HIP ordinal of the Radeon.
-& ./bin/basalt.exe serve $model --python $python --host 127.0.0.1 --port 8080 --gpu 0 --expert-profile $experts --max-context 1024 --prefill 256 --prompt-cache 0 --spec 0 --ple-io direct --alias qwen4
+& ./bin/basalt.exe serve $model --python $python --host 127.0.0.1 --port 8080 --gpu 0 --expert-profile $experts --max-context 1024 --prompt-cache 0 --spec 0 --ple-io direct --alias qwen4
 ```
 
 For uniform H64, change the model filename to the first row above.

@@ -37,28 +37,38 @@ inverse map keeps the original top-8 summation order. A final partial window
 is processed separately so that it follows the same dense GEMM path as a
 256-token read.
 
-For a single Windows server on gfx1201 with the full expert cache, append
-these arguments to the normal `--serve` launch from the Caldera root.
+### Automatic block size
+
+For a single user on one gfx1201 GPU, omit `--prefill` or pass
+`--prefill auto`. The server caps the packed reader at 4096 tokens and
+limits it to the context on the 256-token grid. Smaller prompts use a
+smaller layout. For example, append these arguments to the normal
+`--serve` launch from the Caldera root.
 
 ~~~text
---expert-profile data/profiles/qwen4exp-40x256.prof --expert-cache 10240 --mmap-experts --kv fp16 --prefill 1024
+--expert-profile data/profiles/qwen4exp-40x256.prof --kv fp16 --prefill auto
 ~~~
 
-For long prompts try `--prefill 4096` if memory allows. These limits apply
-to the block, independently of `--max-context`. The loader tries to place
-the prompt workspace before the expert cache on Windows. The larger block
-needs more workspace. Check the startup line `H64 prefill before expert
-cache` for its size. A later `retrying expert cache without the H64 prefill
-reservation` warning means the reservation was released. If memory is
-tight or the cache is automatic or partial, the usual allocation and
-slot borrowing policy applies. Check throughput with the actual driver
-and other applications running. A full slot count alone does not establish
-physical VRAM residency under WDDM.
+With a full expert cache, the loader first budgets the actual expert
+blobs and the remaining allocations for the verifier, draft head, graphs
+and first requests. It tries to place the workspace ahead of the expert
+cache, leaving the VRAM reserve intact. It prices smaller blocks in steps
+of 256. If an allocation fails despite the reported free memory, it retries
+with smaller powers of two before falling back to loans. A change of
+pack, DFlash2 or MTP width, context or free VRAM can change the choice.
+The loader uses the sizes of the live buffers at startup. It does not time
+candidate kernels or continuously resize the reservation between requests.
 
-On a 16 GB RX 9070 XT, the mixed pack with DFlash2 at width 8 could
-reserve a 2048-token block but could miss the 4096-token reservation.
-Try `--prefill 2048` with that combination and check the log. Different
-context limits, draft buffers or background applications can change the fit.
+Look for `H64 prefill auto` in the startup log. It reports the cap, active
+drafter and whether the workspace was reserved. The `prompt chunk auto`
+line shows the block the cache can fund. Partial caches and configurations
+without a reservation retain the regular loan limits. A full slot count
+alone does not establish physical VRAM residency under WDDM.
+
+A numeric argument such as `--prefill 1024` keeps the existing manual
+policy. The generic `auto:N` modes retain their own ceilings and can
+exceed the packed path's limit. An existing command with `--prefill 256`
+will still request 256 until that argument is removed.
 
 ## Large-block fallback and arithmetic
 
@@ -181,8 +191,8 @@ HIP SDK's `bin` directory in `PATH` for the runtime libraries.
 
 To compare complete FP32 log-probability rows on a real model, run
 `python tests/prefill/h64_parity.py bin/basalt.exe "$mixed"` from the
-Caldera root. Repeat with `"$uniform"`. This checks 1024 and 4096 against
-256 at 14 prompt lengths. Use `--reference` with an earlier executable to
+Caldera root. Repeat with `"$uniform"`. This checks 1024, 4096, the default
+and explicit auto against 256 at 14 prompt lengths. Use `--reference` with an earlier executable to
 also check the old reader. Use `--slots 4096` to exercise expert transfers.
 
 See the [paired latency and quality measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md).
