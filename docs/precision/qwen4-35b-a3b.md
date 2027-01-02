@@ -1,10 +1,18 @@
 # Qwen4-35B-A3B precision
 
+The rounding and identity results below describe the upstream builds
+and packs tested there. For [Pumita on Radeon](../models/qwen4-35b-a3b.md#pumita-on-radeon),
+see the [historical BF16 comparisons](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#quality)
+and the [Radeon comparison](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md).
+The [packed prefill checks](../model-file/trellis-h64-prefill.md#what-the-256-token-control-checks)
+compare block limits within one mode. They do not establish greedy
+identity across drafters or concurrent slots.
+
 What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where each stage rounds is Flash-Next's
 ([compute detail](qwen38-flash-next.md#where-each-stage-rounds)) at this model's widths; the method is the
 [quality suite](quality-suite.md).
 
-- **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
+- **Drafting.** In the upstream test, both drafters matched plain greedy output bit for bit. The DFlash 2 drafter with
   the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
   the drafts change, never what verify keeps. When a request starts from another slot's checkpoint, DFlash 2 leaves out
   the draft history that was not copied; a prompt chunk that commits only its tail moves that floor past the gap. One-slot
@@ -16,7 +24,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
   width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
   every draft, so the output is unchanged.
-- **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
+- **Batching.** In the upstream `tools/batch_identity.py` test at 2, 8, 16 and 64 slots, each slot matched its solo token sequence.
 
 ## Where each stage rounds
 

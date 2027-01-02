@@ -1,6 +1,10 @@
 # Building and testing
 
 For Pumita Qwen4 packs on Radeon, use the [Windows H64 build](model-file/trellis-h64.md#build-and-test).
+It supplies the pinned H64 table. To read packed tiles during prefill on
+gfx1201, add `--exact-prefill` for 2.25 and `--d275-prefill` for 2.75 to the
+companion build script. These [independent options](model-file/trellis-h64-prefill.md)
+default to OFF.
 For other packs, see the [general HIP quick start](caldera.md#quick-start) and
 [platform requirements](platforms.md#amd-radeon).
 The main executables go in `bin/` at the repository root. The test executables

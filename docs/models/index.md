@@ -1,5 +1,9 @@
 # Models
 
+For the fork's Pumita packs, see [Qwen4-35B-A3B on Radeon](qwen4-35b-a3b.md#pumita-on-radeon).
+Both H64 formats use the `qwen4exp` architecture and require the H64 table.
+The general pack list below includes the original NVFP4 release.
+
 A model is one `.basalt` file, mixture-of-experts or dense. The server reads the architecture from the
 file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)).
 [models.json](models.json) lists the registered models for programs to read.

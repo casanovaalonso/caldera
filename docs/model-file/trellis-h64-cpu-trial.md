@@ -1,7 +1,10 @@
 # Circular H64 CPU parity and AVX2 trial
 
-Build the `trellis_h64_cpu` test with the pinned H64 table. The engine
-continues to use its original CPU reader. The test binary adds a diagnostic
+This page describes the isolated CPU trial. The engine now has a separate
+[optional AVX2 reader](trellis-h64.md#build-and-test) for host experts,
+enabled by `-DBASALT_H64_CPU_AVX2=ON`. The portable reader remains the default.
+
+Build the `trellis_h64_cpu` test with the pinned H64 table. The test binary adds a diagnostic
 comparison on x86-64 Clang or GCC when runtime AVX2 detection succeeds.
 Pass `--bench-avx2` to require AVX2. A normal test on other targets
 can pass without exercising the trial.

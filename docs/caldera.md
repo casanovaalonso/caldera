@@ -1,6 +1,9 @@
 # Caldera overview and other models
 
-For the Qwen4 H64 and D275 packs, use the [fork guide](../README.md). The general build recipes and benchmarks below describe the wider Caldera project.
+For Qwen4 H64 and D275, use the [fork guide](../README.md), the
+[automatic prefill guide](model-file/trellis-h64-prefill.md#automatic-block-size)
+and the [Radeon measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md).
+The general build recipes and benchmarks below describe the wider Caldera project.
 
 [![Hugging Face Collection](https://img.shields.io/badge/Hugging%20Face-Caldera%20Models-FFD21E?style=for-the-badge&logo=huggingface&logoColor=000)](https://huggingface.co/collections/yassinsolim/caldera-models) [![Hugging Face Profile](https://img.shields.io/badge/Hugging%20Face-yassinsolim-FFD21E?style=for-the-badge&logo=huggingface&logoColor=000)](https://huggingface.co/yassinsolim)
 

@@ -1,5 +1,10 @@
 # Sharing H64 weights inside a verification window
 
+This page records the earlier two-entry implementation. The
+[current verifier](trellis-h64-verify.md) extends sharing to four entries.
+The fixed blocks below belong to these historical controls. For serving,
+see [automatic prompt sizing](trellis-h64-prefill.md#automatic-block-size).
+
 On gfx1201 the resident plan already ranks routes by expert and keeps
 entries in token order. An expert can have several entries in a single
 window. Previously each wave in `rows_stage` loaded the same circular

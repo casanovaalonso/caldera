@@ -46,6 +46,22 @@ Set `$build` to the directory containing the compiled test executables.
 For the encoder use `--premium 128 --full 32`. Pass `--premium 128` to
 the converter. The assembly example below uses the D275 quotas.
 
+## Prompt processing on Radeon
+
+The mixed reader requires the pinned H64 table. To read packed H64 and
+Q4 projections directly on gfx1201, add `--d275-prefill` to the
+[build recipe](model-file/trellis-h64.md#build-and-test) or set
+`-DBASALT_H64_PREFILL_D275=ON`. The uniform `--exact-prefill` option
+covers 2.25 only. Both default to OFF and can be enabled together.
+
+For one client, provide `data/profiles/qwen4exp-40x256.prof` via
+`--expert-profile` and omit `--prefill`. See [automatic sizing](model-file/trellis-h64-prefill.md#automatic-block-size).
+The [long-context run](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md)
+used the rebuilt `mtp/Pumita-2.75-official-MTP.basalt` with speculation
+off. Its hash differs from the original release checked above. For
+[calibrated MTP](model-file/trellis-h64-mtp.md), use the matching
+draft bank with that rebuilt file.
+
 ## Assembly and verification
 
 Use the H64-enabled build with the pinned table. First produce a directory

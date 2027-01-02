@@ -6,13 +6,17 @@ chain fix and greedy regression checks on both Pumita packs.
 These changes affect the grouped HIP reader for Qwen4 routed experts.
 The pack stays at 18 bytes per 64 weights (2.25 bits per weight **inside
 these matrices**). The encoder, scales, model file, router, shared experts,
-standalone decoder and prompt FP16 conversion stay unchanged.
+standalone decoder and prompt conversion stayed unchanged in those experiments.
+The [packed prefill reader](trellis-h64-prefill.md) is a separate build
+option. See the [Radeon measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md)
+for the current comparison.
 
 Fresh builds use `BASALT_H64_DECODE=AUTO`. With a pinned H64 table and
 HIP targeting only `gfx1201`, CMake selects fused variant 4. Otherwise
 it selects 0. Existing caches retain their numeric selection. Reconfigure
 with `-DBASALT_H64_DECODE=AUTO` and rebuild to adopt the default.
-For exact comparisons use 0 or 1. Only variant 1 matched the control
+For exact comparisons use 0 or 1 with both packed prefill switches OFF.
+Only variant 1 matched the control
 bit for bit in the routed GPU replay below.
 
 The [verification window update](trellis-h64-verify.md) shares each
@@ -38,11 +42,11 @@ if ((Get-FileHash $profile).Hash -ne "cf3d8f1ef47fa05a28e37450821ef5f10a17850f20
 .\bin\basalt.exe --model $model --gpu 0 --expert-profile $profile --tokens "1,2,3" --max-new 64 --temperature 0 --max-context 1024 --prompt-cache 0 --spec 0 --ple-io direct
 ```
 
-Omit `--expert-profile` to restore the normal order for this model.
-For a controlled comparison pass `data/profiles/qwen4exp-40x256.prof`
-explicitly as the control. Use a fresh process for each order. Check that
-the log names the requested file and reports all 10,240 slots filled and
-10,240 resident experts.
+For the regular placement and automatic prefill comparison, pass
+`--expert-profile data/profiles/qwen4exp-40x256.prof`. Omitting the
+profile also changes prompt memory planning. Use a fresh process for
+each order. Check that the log names the requested file and reports
+all 10,240 slots filled. Check the Windows memory budget separately.
 
 In a Windows RX 9070 XT pilot, the frequency order generated 96.68 tokens/s
 versus 91.03 with the original order. Both runs used the same fused reader

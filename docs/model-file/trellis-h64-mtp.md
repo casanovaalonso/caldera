@@ -8,8 +8,10 @@ while normalizing a row of the target window gives an inconsistent pair.
 
 The default MTP path reads Q2_0 experts from the pack. With the HIP
 H64 build, an absolute path in `BASALT_QWEN4_MTP_BANK` selects a
-separate bank for the draft layer only. Leave it unset for published
-packs. Use an external bank with its matching rebuilt MTP layer.
+separate bank for the draft layer only. Leave it unset for the original
+root-level packs. The published `mtp/` downloads pair the rebuilt layer
+with `cal.bin`. Plain generation and DFlash2 require only the complete
+model. Calibrated MTP uses both files.
 [Download the ready-made pair and start chat](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-mtp.md).
 The [Pumita replay tool](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/QWEN_MTP.md)
 checks SHA-256 for the pack and bank, then sets the variable for its
@@ -22,6 +24,12 @@ with a role-specific header. The reader accounts for the selected
 stride in VRAM planning, checks sizes, Q4 headers and scale bounds at
 load time and uses grouped native expert dispatch. These format checks
 cannot establish provenance. Verify the digest before manual use.
+
+For one client on gfx1201, enable the matching [packed prefill option](trellis-h64-prefill.md)
+at build time and let the server choose the block limit. The workspace
+budget changes when MTP is active. The [Radeon comparison](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md)
+labels runs by decoding mode. A file named `official-MTP.basalt` can
+also run with `--spec 0`.
 
 ## Where the state lives
 
@@ -59,6 +67,10 @@ matched the previous residual (maximum error 1.04e-7). The step count
 changes because the scheduler and verifier see different proposals.
 
 ## Five-prompt results
+
+This historical experiment isolates the serial-state correction. See the
+[earlier decoder results](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#decoding)
+for related tests.
 
 Both executions of each build gave the same proposal counts. The second
 and third position columns count matches only where all earlier proposals

@@ -10,6 +10,12 @@ not in it.
   [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), without a download. What changed:
   [file format changes](basalt-file-changelog.md).
 
+For Pumita Qwen4, see [uniform H64](model-file/trellis-h64.md) and
+[mixed D275](trellis-h64-mixed.md). Their v7 and v8 designations refer
+to `experts.layout` inside the version 2 model file. The H64 reader
+requires a pinned level table at build time. The [calibrated MTP](model-file/trellis-h64-mtp.md)
+configuration adds an external bank for the draft expert layer.
+
 ## Build a pack from a GGUF
 
 ```sh

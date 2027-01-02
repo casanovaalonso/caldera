@@ -11,8 +11,10 @@ Caldera uses HIP on Linux and Windows x64. Pick the build for your pack.
 
 Both Pumita packs require the [H64 reader](model-file/trellis-h64.md#build-and-test)
 with the matching 16 KiB level table. The general HIP presets omit this table.
-The [fork guide](../README.md) gives the tested 1,024-token configuration
-and the size of each routed expert section.
+On gfx1201 the [packed reader](model-file/trellis-h64-prefill.md) is optional.
+Its single-client planner can choose blocks up to 4,096 tokens within a
+larger context. The [fork guide](../README.md#long-prompts-on-rx-9070-xt)
+reports measurements at 66,560 tokens of configured context.
 
 For manual builds, select `-DBASALT_BACKEND=HIP` explicitly. A fresh CMake
 configuration defaults to CUDA. See [building and testing](building.md)

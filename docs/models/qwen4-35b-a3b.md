@@ -6,6 +6,23 @@ The [uniform H64](../model-file/trellis-h64.md) and [D275 mixed](../trellis-h64-
 packs share one HIP build with a pinned level table. STQ uses PAIR1.
 See the [model index](index.md) for other models.
 
+## Pumita on Radeon
+
+For one client on gfx1201, use the [H64 build](../model-file/trellis-h64.md#build-and-test).
+The pinned table enables loading. The optional build flags `--exact-prefill`
+for 2.25 and `--d275-prefill` for 2.75 enable packed prompt processing.
+Pass both to the Pumita build script to enable both formats in one binary.
+
+Use `--expert-profile data/profiles/qwen4exp-40x256.prof`, FP16 KV
+and `--ple-io direct`. Omit `--prefill` to let the [single-client planner](../model-file/trellis-h64-prefill.md#automatic-block-size)
+budget the active drafter and context against available VRAM. A manual
+block size from an earlier benchmark overrides this choice.
+
+The [Radeon comparison](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md)
+includes long prompts and concurrency. The [historical quality and timing
+tests](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md)
+record the earlier readers and evaluation sets.
+
 ## Pack
 
 The following NVFP4 recipe and [precision results](../precision/qwen4-35b-a3b.md)
@@ -137,13 +154,14 @@ structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 On by default (`--spec` default 8; `--spec 0` turns it off): on one card or beside a peer with the pack's DFlash 2 block drafter when it has
 one (below), else, and with a layer split, with its MTP drafter.
 The upstream greedy parity result does not extend to every reader.
-On the [Pumita HIP path](../../README.md#speculative-decoding-on-rx-9070-xt),
+In an earlier [Pumita HIP test](../model-file/trellis-h64-mtp.md),
 MTP matched the plain run on both packs across four fixed prefixes.
 DFlash 2 changed seven of the eight continuations. Use
 `--spec 8 --drafter mtp` for that MTP configuration and `--spec 0` for
 the published Pumita regression fixtures. The five-task test uses
 `--spec 4 --drafter mtp --mtp-max-t 4 --suffix-draft 0` with natural stopping.
-See [serial MTP state and optional expert banks](../model-file/trellis-h64-mtp.md).
+For current use, see [draft modes](../../README.md#speculative-decoding-on-rx-9070-xt)
+and [serial MTP state and optional expert banks](../model-file/trellis-h64-mtp.md).
 
 The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list

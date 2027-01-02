@@ -1,5 +1,9 @@
 # Qwen4-35B-A3B pack
 
+This recipe covers the NVFP4 pack. The [Pumita Radeon guide](../models/qwen4-35b-a3b.md#pumita-on-radeon)
+describes the separate [uniform H64](trellis-h64.md) and
+[mixed D275](../trellis-h64-mixed.md) layouts.
+
 `Qwen4-35B-A3B-NVFP4.basalt` is built from Qwen's official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)) and
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)). Five
 steps, each reading what the one before wrote:

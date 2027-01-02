@@ -6,7 +6,11 @@ explicit H64 level table. Regular STQ packs still select PAIR1.
 Use one Radeon. Peer and split placement are rejected for H64.
 For a first run follow the [Windows setup](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-amd-windows.md).
 
-The [full-model pilot](trellis-h64-decode.md#full-model-pilot-on-rx-9070-xt)
+The [current Radeon measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md)
+cover both packs. The [historical quality and timing data](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md)
+include earlier readers and fixed block sizes.
+
+The earlier [full-model pilot](trellis-h64-decode.md#full-model-pilot-on-rx-9070-xt)
 measured 98.32 tokens/s with fused decode and 15.60 with the original
 reader on the same RX 9070 XT and H64 pack. Greedy continuations differed
 on three of four prompts. The pilot cannot establish equivalent quality.
@@ -22,6 +26,12 @@ table, and the reference (0) otherwise. To switch an existing build,
 add `-DBASALT_H64_DECODE=AUTO` when reconfiguring and rebuild. Set
 `-DBASALT_H64_DECODE=0` to reproduce the original reader or
 `-DBASALT_H64_DECODE=1` for the bitwise-matching extraction path.
+
+Packed prompt processing is a separate build choice. The example below
+enables it for both packs on gfx1201. Both options default to OFF.
+Use `--exact-prefill` for uniform 2.25 and `--d275-prefill` for mixed 2.75.
+The build script resets omitted options to OFF. For a reference build
+with decode mode 0 or 1, leave both prefill switches off.
 
 For hybrid inference, `-DBASALT_H64_CPU_AVX2=ON` enables the circular
 row decoder on supported x64 CPUs. It needs the table above and defaults
@@ -43,9 +53,16 @@ PowerShell set HIP_PATH to the initialized SDK root and run from Caldera.
 $q = (Resolve-Path ../pumita).Path
 $b = Join-Path $PWD build-h64-721
 $env:PATH = "$env:HIP_PATH\bin;$env:HIP_PATH\lib\llvm\bin;$env:PATH"
-python -EBs "$q/experiments/trellis_hip/build_qwen_caldera.py" --caldera $PWD --out $b --sdk $env:HIP_PATH
+python -EBs "$q/experiments/trellis_hip/build_qwen_caldera.py" --caldera $PWD --out $b --sdk $env:HIP_PATH --exact-prefill --d275-prefill
 if ($LASTEXITCODE) { throw 'Caldera H64 build or CPU checks failed' }
 ```
+
+For one client, use `--expert-profile data/profiles/qwen4exp-40x256.prof`
+and leave `--prefill` unset. The [automatic planner](trellis-h64-prefill.md#automatic-block-size)
+can reserve a block of up to 4,096 tokens. The matching packed reader
+decodes tiles in the workgroup and avoids the global FP16 weight buffer
+for these blocks. The [GPU checks](trellis-h64-prefill.md#verify-on-the-gpu)
+cover both the packed and expansion paths.
 
 The recipe builds the server and tests, stages the selected HIP runtime
 beside each executable, and records DLL and binary hashes. It runs the
@@ -150,7 +167,7 @@ Changing the number of GPU workgroups or replaying one entry alone
 preserved the output bits. The maximum absolute CPU/HIP difference
 was 1.20e-7 or less. The tolerance was `2e-6 + 2e-6 * abs(reference)`.
 The FP16 prefill check matched 3,145,728 values bit for bit. It checks
-the interleaved weight buffer before GEMM.
+the interleaved weight buffer before GEMM in the expansion path.
 
 The pack test builds a two-layer synthetic file. It passes the second
 layer through Caldera's native expert dispatch and checks that a corrupt

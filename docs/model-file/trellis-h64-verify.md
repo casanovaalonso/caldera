@@ -12,8 +12,10 @@ in the model. They require no conversion or new checkpoints.
   operation after the draft head. The graph key separates these replays
   from draws with a per-round position and seed. The full target still
   verifies the proposed prefix, stopping at the first mismatch.
-* **Prompt processing.** H64 prefill uses FP16 weights and the decode
-  kernels read packed weights directly. Folding prompts of up to 128
+* **Prompt processing.** The optional [packed reader](trellis-h64-prefill.md)
+  decodes H64 and Q4 weights directly into tiles for blocks up to 4,096.
+  The fallback expands them into an FP16 weight buffer. The decode kernels
+  read packed weights directly. Folding prompts of up to 128
   tokens into decode for DFlash2 alone could change the first target
   prediction. The H64 session now delegates that choice to the same
   short-read policy as plain generation and MTP.
@@ -50,8 +52,12 @@ It must match single-entry WMMA exactly and pass the CPU tolerance.
 AUTO continues to use variant 4 on gfx1201.
 
 For a greedy comparison use the same pack, profile, prompt IDs, EOS
-set and limits with `--max-context 1024 --prefill 256 --prompt-cache 0
---ple-io direct --suffix-draft 0`. Use a fresh process for each mode.
+set and limits. Use a fresh process for each mode. For one client, leave
+`--prefill` unset to exercise [automatic sizing](trellis-h64-prefill.md#automatic-block-size).
+Record the block limits and cache slots selected in each run.
+
+To reproduce the earlier fixed-size comparison, use the corresponding
+build and `--max-context 1024 --prefill 256 --prompt-cache 0 --ple-io direct --suffix-draft 0`.
 
 | Mode | Additional arguments |
 |---|---|
@@ -98,6 +104,11 @@ byte checks against standalone Q8_1 quantization, including partial
 tiles and unused output space. Compare checksums between builds.
 
 ## Initial RX 9070 XT measurements
+
+The following tables document earlier verifier experiments. Their fixed
+prefill sizes are controls. See the [historical decoder results](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#decoding)
+and the [Radeon comparison](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md)
+for the separate measurements of client latency and long prompts.
 
 These measurements predate the [resident update](#resident-experts).
 The control was Caldera `28db1e3` with the prompt processing correction
@@ -217,6 +228,8 @@ numerical paths separate when reporting performance.
 
 ### Caldera benchmark at a longer context
 
+This verifier control predates the packed prompt reader. Its explicit
+`--prefill 1024` reproduces the block size on the corresponding builds.
 For `Pumita-2.25-official-MTP.basalt`, run the following command from the
 repository root after setting `$model` to the local path of the pack.
 Use fresh processes in the same order as above. The prefill cases

@@ -3,7 +3,8 @@
 Choose either or both options in the [Pumita build script](https://github.com/casanovaalonso/pumita/blob/main/experiments/trellis_hip/build_qwen_caldera.py).
 The defaults are OFF. Omit a switch to reset it on the next scripted build.
 With CMake directly, explicitly set the corresponding cache entry to OFF.
-The model file and decode algorithm stay the same.
+The model file and decode algorithm stay the same. Both packs require
+the pinned H64 table even when both prefill options are off.
 
 | Pack | Build script | CMake |
 | --- | --- | --- |
@@ -39,15 +40,24 @@ is processed separately so that it follows the same dense GEMM path as a
 
 ### Automatic block size
 
-For a single user on one gfx1201 GPU, omit `--prefill` or pass
-`--prefill auto`. The server caps the packed reader at 4096 tokens and
-limits it to the context on the 256-token grid. Smaller prompts use a
-smaller layout. For example, append these arguments to the normal
-`--serve` launch from the Caldera root.
+For one client on one gfx1201 GPU, enable the matching packed reader,
+supply an expert profile and omit `--prefill` or pass `--prefill auto`.
+The server rounds the context down to a multiple of 256 and clamps the
+block limit to 256–4,096 tokens. Smaller prompts can use a smaller layout.
+For the long-prompt results below, the native `--serve` command used these
+arguments in addition to `--model` and the pack path.
 
 ~~~text
---expert-profile data/profiles/qwen4exp-40x256.prof --kv fp16 --prefill auto
+--gpu 0 --expert-profile data/profiles/qwen4exp-40x256.prof --max-running 1
+--max-context 66560 --kv fp16 --ple-io direct --eos-ids 248044,248046
+--prompt-cache 0 --prompt-cache-every 0 --conversation-cache-mib 0
+--spec 0 --suffix-draft 0
 ~~~
+
+For DFlash2, replace `--spec 0` with `--spec 8 --drafter dflash2`.
+For [calibrated MTP](trellis-h64-mtp.md#selecting-mtp-experts), use the
+rebuilt model and bank with `--spec 4 --drafter mtp --mtp-max-t 4`.
+Keep the block limit automatic and check the new startup log.
 
 With a full expert cache, the loader first budgets the actual expert
 blobs and the remaining allocations for the verifier, draft head, graphs
@@ -68,7 +78,48 @@ alone does not establish physical VRAM residency under WDDM.
 A numeric argument such as `--prefill 1024` keeps the existing manual
 policy. The generic `auto:N` modes retain their own ceilings and can
 exceed the packed path's limit. An existing command with `--prefill 256`
-will still request 256 until that argument is removed.
+will still request 256 until that argument is removed. Additional concurrent
+slots use the regular cache and prompt planner. A build without the matching
+switch uses the expansion path even at a block size of 256.
+
+### Observed limits on RX 9070 XT
+
+The two [Radeon runs](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md)
+used [34b974a](https://github.com/casanovaalonso/caldera/commit/34b974aca9b96f469eff3a380ab0b5b67aff9e55),
+Windows, HIP 7.2.1, a 16 GiB RX 9070 XT and the rebuilt `mtp/` packs.
+Both left `--prefill` unset and reported all 10,240 expert slots.
+With a 66,560-token context and no speculation, three 65,536-token
+retrieval prompts per pack gave the following client times. The request
+timer starts after warmup and includes the first generated token.
+
+| Pack | Chosen limit | Reserved workspace | Median time to first token | Range |
+|---|---:|---:|---:|---:|
+| 2.25 | 4,096 | 1,164 MiB | 11.10 s | 11.10–11.14 s |
+| 2.75 | 1,024 | 468 MiB | 18.47 s | 18.42–18.52 s |
+
+A separate development run used a 17,408-token context with the same
+two pack variants on this card. Uniform H64 selected 4,096 with plain
+generation, DFlash2 at width 8 and MTP at width 4. D275 selected 4,096,
+1,792 and 2,560 respectively. These are examples from one startup per
+configuration. The [planner](../../src/models/qwen4exp/prefill/h64_workspace.hpp)
+evaluates memory costs, so the same command can pick another size as
+available memory changes.
+
+### What the 256-token control checks
+
+During development, 157 comparisons against 256-token blocks matched
+bit for bit. Each comparison covered one row of 248,320 FP32 log
+probabilities. The cases included both packs, explicit 1,024 and 4,096,
+an omitted limit, bare auto, boundary lengths and partial expert caches.
+In 28 separate generation requests, including warmups, DFlash2 and MTP
+matched the IDs and stop reasons of their **own** 256-token controls.
+This checks block sizing within a given decoding mode. Equality between
+different drafters or quantizations requires a separate test.
+
+The [historical HumanEval runs](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#prefill)
+used the earlier expansion reader at 256 tokens. To reproduce them,
+use the corresponding reader revision and configuration. Setting
+`--prefill 256` on a packed build changes only the requested block size.
 
 ## Large-block fallback and arithmetic
 
@@ -87,19 +138,19 @@ device allocation for those writes once per prefill instance. This allocation
 survives prompt relayouts and is released with the instance. The two slots
 in the original prompt layout remain available if the device declines the
 allocation. Look for `D275 separate FP16 ring` or `D275 FP16 ring in the prompt
-buffer` at startup. The former reduces the combined storage request by about
-168 MiB at block size 256. The change in peak VRAM use depends on the cache
-and allocator. A device allocation failure can also occur during model load,
-before either prompt path runs.
+buffer` when this fallback runs. The earlier reader also used it at 256.
+In that historical configuration the separate allocation left about
+168 MiB of savings compared with 32 slots. Peak VRAM use depends on the
+cache and allocator.
 
-For the mixed 2.75 MTP-enabled pack at context 1,024, median first-token
-latency over HumanEval fell from 1,904 to 402 ms with calibrated MTP and
-from 1,903 to 286 ms with DFlash2. Streaming after the first token changed
-by −0.04% and +0.31%, respectively. With speculative decoding off, median
-latency fell from 1,840 to 279 ms and streaming slowed by 1.21%.
-The paired runs kept every generated ID and finish reason. These are warm
-engine results from one card. The 2.25 switch alone keeps the original
-reader for mixed packs.
+In the [earlier paired HumanEval tests](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md#prefill)
+on 2.75 at context 1,024 and block 256, median first-token latency fell
+from 1,904 to 402 ms with calibrated MTP and from 1,903 to 286 ms with
+DFlash2. Streaming after the first token changed by −0.04% and +0.31%,
+respectively. With speculation off, median latency fell from 1,840 to
+279 ms and streaming slowed by 1.21%. The paired runs kept every
+generated ID and finish reason. These are warm engine results from one
+card. They predate the packed reader.
 
 The old expansion rounds the scaled level to FP32 and sums in FP64.
 Simply switching the sums to FP32 changes rounded weights. The exact
@@ -124,6 +175,7 @@ in FP32 for this table.
 
 ## Small expert projections in the two-slot reader
 
+The measurements in this section isolate the earlier expansion path.
 On gfx1201 the two-slot readers use a single workgroup per
 16 × 16 output tile for groups of 1–32 tokens. Each wave computes one
 contiguous range of K with FP16 WMMA inputs and an FP32 accumulator.
@@ -151,16 +203,17 @@ The replay covers expansion, both projections and SwiGLU. All 80 windows
 per pack matched bitwise. It excludes transfers, attention, routing and
 other model work. A separate short end-to-end run with 3,072 of 10,240
 experts cached on a busy card showed no clear improvement. Full-residency
-end-to-end performance remains unmeasured for this change.
+end-to-end performance was not isolated for this change.
 
 ## Verify on the GPU
 
-From the Pumita build shell, use real hardware and enable the corresponding
-build option before running each pack check. Set `$uniform` and `$mixed`
-to local model paths.
+Use the [H64 build shell](trellis-h64.md#build-and-test) with both
+packed options enabled. Start at the Caldera root, with `$b` set to the
+build directory, `$q` to the Pumita checkout, and `$uniform` and `$mixed`
+to the local model paths.
 
 ~~~powershell
-& "$b/trellis_h64_parity.exe" "formats/trellis-h64-v1/levels.f32le"
+& "$b/trellis_h64_parity.exe" "$q/formats/trellis-h64-v1/levels.f32le"
 & "$b/trellis_h64_grouped.exe"
 & "$b/trellis_h64_grouped.exe" --prefill-pack "$uniform"
 & "$b/trellis_h64_grouped.exe" --prefill-d275 "$mixed"
@@ -195,9 +248,9 @@ Caldera root. Repeat with `"$uniform"`. This checks 1024, 4096, the default
 and explicit auto against 256 at 14 prompt lengths. Use `--reference` with an earlier executable to
 also check the old reader. Use `--slots 4096` to exercise expert transfers.
 
-See the [paired latency and quality measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-results.md).
-Those historical runs used one user, context 1,024, block 256 and FP16 KV.
-Changing the block size can change greedy outputs even with this option off.
+The tests compare like-for-like builds and expert placement. Changing
+the block size outside the supported layouts or using another numerical
+path can still change greedy output.
 
 ## Interrupting a read
 

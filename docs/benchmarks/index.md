@@ -1,5 +1,11 @@
 # Caldera Multi-GPU Benchmarks
 
+For the fork's single-card RX 9070 XT tests with Pumita and other engines,
+see the [Radeon comparison](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md).
+It reports client latency, generation and concurrency by configuration.
+The tables below are the upstream Caldera benchmark series. Their prompt
+rates use the engine's prefill timer.
+
 All numbers below were measured on real AMD Radeon hardware with `bin/caldera-bench` (tokens/second). Columns report prompt processing at 4K and 16K (`pp4096`, `pp16384`), token generation on conversational and structured fixtures (`tg conv`, `tg struct`), and **Peak VRAM** / **Peak DRAM** where logged.
 
 ```sh

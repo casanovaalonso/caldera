@@ -12,7 +12,8 @@ It is ported from [Basalt](https://github.com/jesdga95/basalt) (MIT), founded by
 
 ## Where to find Caldera
 
-For this fork's Qwen4 packs, see the [Pumita downloads and calibrated MTP setup](../README.md#calibrated-mtp-downloads).
+For this fork's Qwen4 packs, see the [Pumita downloads and calibrated MTP setup](../README.md#calibrated-mtp-downloads)
+and [Radeon measurements](https://github.com/casanovaalonso/pumita/blob/main/docs/qwen4-radeon.md).
 
 - Code and releases: [github.com/yassinsolim/caldera](https://github.com/yassinsolim/caldera)
 - Models: [Caldera Models on Hugging Face](https://huggingface.co/collections/yassinsolim/caldera-models-6b207be73ce4a32cf3c4767b)
